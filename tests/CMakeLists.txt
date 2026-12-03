@@ -168,6 +168,27 @@ target_link_libraries(${TEST_TARGET} PRIVATE ggml Threads::Threads)
 add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
 
+if (GGML_ALLSPARK)
+    # test-allspark
+    set(TEST_TARGET test-allspark)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+    add_test(NAME test-allspark-registration COMMAND $<TARGET_FILE:${TEST_TARGET}> --registration-only)
+    set_property(TEST test-allspark-registration PROPERTY LABELS "backend")
+    set_property(TEST test-allspark-registration PROPERTY ENVIRONMENT "LLVM_PROFILE_FILE=${TEST_TARGET}.profraw")
+
+    if (GGML_CPU)
+        # test-allspark-add (requires an AllSpark device)
+        set(TEST_TARGET test-allspark-add)
+        add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+        target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-allspark)
+        target_include_directories(${TEST_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
+        target_include_directories(${TEST_TARGET} SYSTEM PRIVATE
+            "${ALLSPARK_ACE_ROOT}/include"
+            "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
+    endif()
+endif()
+
 
 if (NOT GGML_BACKEND_DL)
     #
