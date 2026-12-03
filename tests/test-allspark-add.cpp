@@ -5,10 +5,12 @@
 #include "ggml-allspark/common.h"
 #include "ggml-allspark/op_tensor.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 static void print_test(ggml_backend_dev_t dev, const char * test, const char * status) {
     printf("AllSpark ADD: test=%s backend=%s device=%s %s\n", test, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), status);
@@ -51,6 +53,7 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
     auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
     auto * narrow = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 1);
     auto * half = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 4, 2);
+    auto * integer = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 4, 2);
     auto * storage = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 2);
     auto * strided = ggml_view_2d(ctx.get(), storage, 4, 2, 32, 0);
     auto * transposed = ggml_transpose(ctx.get(), a);
@@ -58,11 +61,14 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
     auto * reshaped = ggml_reshape_1d(ctx.get(), a, 8);
     auto * permuted = ggml_permute(ctx.get(), a, 1, 0, 2, 3);
     if (!ggml_backend_dev_supports_op(dev, a) || !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, b)) ||
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, narrow)) ||
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, half)) ||
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), strided, strided)) ||
-        ggml_backend_dev_supports_op(dev, ggml_add_inplace(ctx.get(), a, b)) ||
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), transposed, transposed)) ||
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, narrow)) ||
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, half)) ||
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), strided, strided)) ||
+        !ggml_backend_dev_supports_op(dev, ggml_add_inplace(ctx.get(), a, b)) ||
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), transposed, transposed)) ||
+        ggml_backend_dev_supports_op(dev, ggml_add_inplace(ctx.get(), strided, strided)) ||
+        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a)) ||
+        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), integer, integer)) ||
         ggml_backend_dev_supports_op(dev, ggml_sqr(ctx.get(), a))) {
         return false;
     }
@@ -96,51 +102,62 @@ static bool test_roundtrip(ggml_backend_dev_t dev, ggml_tensor * tensor, const s
     return success;
 }
 
-static bool test_overlap(ggml_backend_t backend, size_t offset) {
+static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, size_t b_offset, size_t y_offset) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
-    auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
-    auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
+    auto * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, count);
+    auto * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, count);
     auto * y = ggml_add(ctx.get(), a, b);
     ggml_cgraph * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, y);
     ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
-    const size_t alignment = ggml_backend_buft_get_alignment(buft);
-    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(buft, 3 * alignment + 64));
+    const size_t total = std::max({ a_offset, b_offset, y_offset }) + count + 8;
+    auto * whole = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, total);
+    ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(buft, total * sizeof(float)));
     if (!buffer) {
         return false;
     }
     char * base = (char *) ggml_backend_buffer_get_base(buffer.get());
-    if (ggml_backend_tensor_alloc(buffer.get(), a, base) != GGML_STATUS_SUCCESS ||
-        ggml_backend_tensor_alloc(buffer.get(), b, base + 2 * alignment + 32) != GGML_STATUS_SUCCESS ||
-        ggml_backend_tensor_alloc(buffer.get(), y, base + offset) != GGML_STATUS_SUCCESS) {
+    if (ggml_backend_tensor_alloc(buffer.get(), whole, base) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(buffer.get(), a, base + a_offset * sizeof(float)) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(buffer.get(), b, base + b_offset * sizeof(float)) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(buffer.get(), y, base + y_offset * sizeof(float)) != GGML_STATUS_SUCCESS) {
         return false;
     }
-    const std::array<float, 8> input = { 1, -2, 3, 0, 10, 20, -5, 7 };
-    std::array<float, 8> output;
-    ggml_backend_tensor_set(a, input.data(), 0, sizeof(input));
-    ggml_backend_tensor_set(b, input.data(), 0, sizeof(input));
-    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
-        return false;
-    }
-    ggml_backend_tensor_get(y, output.data(), 0, sizeof(output));
-    for (size_t i = 0; i < output.size(); i++) {
-        if (output[i] != input[i] + input[i]) {
+    const auto & pool = static_cast<ggml_backend_allspark_context *>(backend->context)->pool;
+    size_t blocks = 0;
+    for (int round = 0; round < 2; ++round) {
+        std::vector<float> input(total), result(total);
+        for (size_t i = 0; i < total; ++i) {
+            input[i] = float(int(i % 31) - 15 + round);
+        }
+        auto expected = input;
+        for (size_t i = 0; i < count; ++i) {
+            expected[y_offset + i] = input[a_offset + i] + input[b_offset + i];
+        }
+        ggml_backend_tensor_set(whole, input.data(), 0, total * sizeof(float));
+        if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
             return false;
         }
+        ggml_backend_tensor_get(whole, result.data(), 0, total * sizeof(float));
+        if (result != expected || (round && blocks != pool.blocks.size())) {
+            return false;
+        }
+        blocks = pool.blocks.size();
     }
     return true;
 }
 
-static bool test_stream_pool_reuse(ggml_backend_t backend) {
+static bool test_stream_pool_reuse(ggml_backend_t backend, bool strided_rhs) {
     const auto & pool = static_cast<ggml_backend_allspark_context *>(backend->context)->pool;
-    GGML_ASSERT(pool.blocks.empty());
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
     auto * output = input;
     std::array<ggml_tensor *, 3> addends;
-    for (auto & addend : addends) {
-        addend = ggml_dup_tensor(ctx.get(), input);
-        output = ggml_add(ctx.get(), output, addend);
+    std::array<ggml_tensor *, 3> roots;
+    for (size_t i = 0; i < addends.size(); ++i) {
+        roots[i] = strided_rhs ? ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 8, 2) : ggml_dup_tensor(ctx.get(), input);
+        addends[i] = strided_rhs ? ggml_view_2d(ctx.get(), roots[i], 4, 2, roots[i]->nb[1], 0) : roots[i];
+        output = ggml_add(ctx.get(), output, addends[i]);
     }
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
@@ -158,12 +175,13 @@ static bool test_stream_pool_reuse(ggml_backend_t backend) {
         expected.fill(float(round));
         ggml_backend_tensor_set(input, expected.data(), 0, sizeof(expected));
         for (size_t i = 0; i < addends.size(); ++i) {
-            std::array<float, 8> values;
-            for (size_t j = 0; j < values.size(); ++j) {
-                values[j] = float((i + 1) * (j + 1));
-                expected[j] += values[j];
+            std::array<float, 16> values{};
+            for (size_t j = 0; j < expected.size(); ++j) {
+                const float value = float((i + 1) * (j + 1));
+                values[strided_rhs ? 8 * (j / 4) + j % 4 : j] = value;
+                expected[j] += value;
             }
-            ggml_backend_tensor_set(addends[i], values.data(), 0, sizeof(values));
+            ggml_backend_tensor_set(roots[i], values.data(), 0, ggml_nbytes(roots[i]));
         }
         if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
             return false;
@@ -179,13 +197,111 @@ static bool test_stream_pool_reuse(ggml_backend_t backend) {
             workspace_blocks += block->alignment == GGML_ALLSPARK_WORKSPACE_ALIGNMENT;
             raw_bytes += block->capacity + (uintptr_t(block->data) - uintptr_t(block->raw));
         }
-        printf("AllSpark ADD: pool round=%d graph_bytes=%zu output_blocks=%zu workspace_blocks=%zu raw_bytes=%zu\n",
-               round, ggml_gallocr_get_buffer_size(alloc.get(), 0), output_blocks, workspace_blocks, raw_bytes);
-        if (result != expected || output_blocks != 1 || workspace_blocks > 1) {
+        printf("AllSpark ADD: pool strided_rhs=%d round=%d graph_bytes=%zu output_blocks=%zu workspace_blocks=%zu raw_bytes=%zu\n",
+               strided_rhs, round, ggml_gallocr_get_buffer_size(alloc.get(), 0), output_blocks, workspace_blocks, raw_bytes);
+        const size_t expected_output_blocks = GGML_ALLSPARK_HAS_ADD_INPLACE && !strided_rhs ? 0 : 1;
+        if (result != expected || output_blocks != expected_output_blocks || workspace_blocks > 1) {
             return false;
         }
     }
     return true;
+}
+
+enum class input_layout { dense, row_gap, transpose, permute };
+
+static ggml_tensor * make_input(ggml_context * ctx, ggml_type type, const std::vector<int64_t> & shape,
+        input_layout layout, ggml_tensor * & root) {
+    if (layout == input_layout::row_gap) {
+        root = ggml_new_tensor_2d(ctx, type, 2 * shape[0] + 2, shape[1]);
+        return ggml_view_2d(ctx, root, shape[0], shape[1], root->nb[1], ggml_type_size(type));
+    }
+    if (layout == input_layout::transpose) {
+        root = ggml_new_tensor_2d(ctx, type, shape[1], shape[0]);
+        return ggml_transpose(ctx, root);
+    }
+    if (layout == input_layout::permute) {
+        root = ggml_new_tensor_4d(ctx, type, shape[1], shape[2], shape[0], shape[3]);
+        return ggml_permute(ctx, root, 1, 2, 0, 3);
+    }
+    root = ggml_new_tensor(ctx, type, shape.size(), shape.data());
+    return root;
+}
+
+static void store_value(ggml_type type, uint8_t * addr, float value) {
+    if (type == GGML_TYPE_F32) {
+        memcpy(addr, &value, sizeof(value));
+    } else if (type == GGML_TYPE_F16) {
+        const auto converted = ggml_fp32_to_fp16(value);
+        memcpy(addr, &converted, sizeof(converted));
+    } else {
+        const auto converted = ggml_fp32_to_bf16(value);
+        memcpy(addr, &converted, sizeof(converted));
+    }
+}
+
+static bool test_add_layout(ggml_backend_t backend, ggml_backend_t cpu, ggml_type type,
+        const std::vector<int64_t> & a_shape, const std::vector<int64_t> & b_shape,
+        input_layout a_layout = input_layout::dense, input_layout b_layout = input_layout::dense,
+        bool inplace = false) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    ggml_context_ptr cpu_ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    ggml_tensor * a_root, * b_root;
+    auto * a = make_input(ctx.get(), type, a_shape, a_layout, a_root);
+    auto * b = make_input(ctx.get(), type, b_shape, b_layout, b_root);
+    auto * y = inplace ? ggml_add_inplace(ctx.get(), a, b) : ggml_add(ctx.get(), a, b);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    if (!ggml_backend_dev_supports_op(ggml_backend_get_device(backend), y)) {
+        return false;
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    auto * ca = ggml_new_tensor(cpu_ctx.get(), type, a_shape.size(), a_shape.data());
+    auto * cb = ggml_new_tensor(cpu_ctx.get(), type, b_shape.size(), b_shape.data());
+    auto * cy = ggml_add(cpu_ctx.get(), ca, cb);
+    auto * cpu_graph = ggml_new_graph(cpu_ctx.get());
+    ggml_build_forward_expand(cpu_graph, cy);
+    ggml_backend_buffer_ptr cpu_buffer(ggml_backend_alloc_ctx_tensors(cpu_ctx.get(), cpu));
+    if (!buffer || !cpu_buffer) {
+        return false;
+    }
+    const size_t item_size = ggml_type_size(type);
+    // Feed identical logical values to ACE views and contiguous CPU inputs.
+    // CPU ADD in this version itself requires contiguous rows for the first input.
+    for (const auto & operands : { std::array<ggml_tensor *, 3>{ a, a_root, ca }, { b, b_root, cb } }) {
+        const auto * input = operands[0];
+        auto * root = operands[1];
+        auto * reference = operands[2];
+        std::vector<uint8_t> storage(ggml_nbytes(root), 0x7f), packed(ggml_nbytes(reference));
+        for (int64_t j = 0; j < ggml_nelements(input); ++j) {
+            int64_t i0, i1, i2, i3;
+            ggml_unravel_index(input, j, &i0, &i1, &i2, &i3);
+            const size_t offset = input->view_offs + i0*input->nb[0] + i1*input->nb[1] + i2*input->nb[2] + i3*input->nb[3];
+            const float value = float((j * (root == a_root ? 3 : 5)) % 23 - 11);
+            store_value(type, storage.data() + offset, value);
+            store_value(type, packed.data() + j * item_size, value);
+        }
+        ggml_backend_tensor_set(root, storage.data(), 0, storage.size());
+        ggml_backend_tensor_set(reference, packed.data(), 0, packed.size());
+        const auto descriptor = ggml_allspark_to_ace(input, input->data);
+        if (descriptor->ptr.get() != input->data || descriptor->offset != 0 ||
+            descriptor->shape.size() != size_t(ggml_n_dims(input))) {
+            return false;
+        }
+        for (int j = 0; j < ggml_n_dims(input); ++j) {
+            const int axis = ggml_n_dims(input) - j - 1;
+            if (descriptor->shape[j] != input->ne[axis] || descriptor->strides[j] != int64_t(input->nb[axis] / item_size)) {
+                return false;
+            }
+        }
+    }
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS ||
+        ggml_backend_graph_compute(cpu, cpu_graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    std::vector<uint8_t> actual(ggml_nbytes(y)), expected(ggml_nbytes(cy));
+    ggml_backend_tensor_get(y, actual.data(), 0, actual.size());
+    ggml_backend_tensor_get(cy, expected.data(), 0, expected.size());
+    return actual == expected;
 }
 
 int main(int argc, char ** argv) {
@@ -215,7 +331,7 @@ int main(int argc, char ** argv) {
         return 1;
     }
     print_test(dev, "initialization", "passed");
-    if (!test_stream_pool_reuse(backend.get())) {
+    if (!test_stream_pool_reuse(backend.get(), false) || !test_stream_pool_reuse(backend.get(), true)) {
         print_test(dev, "stream-pool-reuse", "failed");
         return 1;
     }
@@ -318,16 +434,64 @@ int main(int argc, char ** argv) {
         printf("run=%lld test=compare round=%d backend=%s reference_backend=%s numerical comparison passed\n", (long long) run, round, ggml_backend_name(backend.get()), ggml_backend_name(cpu.get()));
         fflush(stdout);
     }
-    for (size_t offset : { size_t(0), sizeof(float) }) {
-        const char * test = offset == 0 ? "overlap-full" : "overlap-partial";
-        print_test(dev, test, "begin");
-        if (!test_overlap(backend.get(), offset)) {
-            print_test(dev, test, "failed");
+    for (size_t count : { size_t(3), size_t(8), size_t(64) }) {
+        const size_t a = 8, b = a + 2 * count + 8;
+        for (size_t y : { a, b, a - 1, a + 1, b - 1, b + 1, a + count }) {
+            printf("AllSpark ADD: overlap count=%zu a=%zu b=%zu y=%zu\n", count, a, b, y);
+            if (!test_overlap(backend.get(), count, a, b, y)) {
+                print_test(dev, "overlap", "failed");
+                return 1;
+            }
+        }
+        if (!test_overlap(backend.get(), count, a, a, a) ||
+            !test_overlap(backend.get(), count, a, a + 1, a)) {
+            print_test(dev, "overlap-both-inputs", "failed");
             return 1;
         }
-        print_test(dev, test, "passed");
     }
     printf("AllSpark ADD: full and partial output overlap passed\n");
+    struct layout_case {
+        const char * name;
+        ggml_type type;
+        std::vector<int64_t> a, b;
+        input_layout al = input_layout::dense, bl = input_layout::dense;
+        bool inplace = false;
+    };
+    using L = input_layout;
+    const layout_case cases[] = {
+        { "scalar", GGML_TYPE_F32, {1}, {1} },
+        { "rank1", GGML_TYPE_F32, {3}, {3} },
+        { "rank2", GGML_TYPE_F32, {8, 2}, {8, 2} },
+        { "rank3-singleton", GGML_TYPE_F32, {4, 1, 3}, {4, 1, 3} },
+        { "rank4", GGML_TYPE_F32, {3, 2, 2, 2}, {3, 2, 2, 2} },
+        { "gap-src0", GGML_TYPE_F32, {4, 3}, {4, 3}, L::row_gap },
+        { "transpose-src1", GGML_TYPE_F32, {4, 3}, {4, 3}, L::dense, L::transpose },
+        { "transpose-both", GGML_TYPE_F32, {4, 3}, {4, 3}, L::transpose, L::transpose },
+        { "permute-4d", GGML_TYPE_F32, {3, 4, 2, 2}, {3, 4, 2, 2}, L::permute, L::permute },
+        { "singleton-broadcast", GGML_TYPE_F32, {4, 3}, {4, 1} },
+        { "scalar-broadcast", GGML_TYPE_F32, {4, 3}, {1} },
+        { "repeat-1d", GGML_TYPE_F32, {6}, {2} },
+        { "repeat-2d", GGML_TYPE_F32, {6, 4}, {2, 2} },
+        { "repeat-4d", GGML_TYPE_F32, {4, 4, 4, 4}, {2, 2, 2, 2} },
+        { "repeat-strided", GGML_TYPE_F32, {6, 4}, {2, 2}, L::row_gap, L::transpose },
+        { "f16", GGML_TYPE_F16, {8, 3}, {8, 3} },
+        { "bf16", GGML_TYPE_BF16, {8, 3}, {8, 3} },
+        { "f16-repeat-strided", GGML_TYPE_F16, {6, 4}, {2, 2}, L::row_gap, L::transpose },
+        { "bf16-broadcast-strided", GGML_TYPE_BF16, {4, 3}, {1, 3}, L::transpose, L::row_gap },
+        { "explicit-inplace", GGML_TYPE_F32, {8, 3}, {8, 3}, L::dense, L::dense, true },
+        { "inplace-strided-rhs", GGML_TYPE_F32, {4, 3}, {4, 3}, L::dense, L::transpose, true },
+        { "inplace-broadcast", GGML_TYPE_F32, {4, 3}, {4, 1}, L::dense, L::dense, true },
+        { "inplace-f16", GGML_TYPE_F16, {8, 3}, {8, 3}, L::dense, L::dense, true },
+    };
+    for (const auto & c : cases) {
+        print_test(dev, c.name, "begin");
+        if (!test_add_layout(backend.get(), cpu.get(), c.type, c.a, c.b, c.al, c.bl, c.inplace)) {
+            print_test(dev, c.name, "failed");
+            return 1;
+        }
+        print_test(dev, c.name, "passed");
+    }
+    printf("AllSpark ADD: %zu layout/dtype cases passed against CPU\n", sizeof(cases) / sizeof(cases[0]));
     printf("AllSpark ADD: 3/3 numerical comparisons passed; correlate this run with device trace\n");
     return 0;
 }

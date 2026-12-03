@@ -66,8 +66,9 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
         }
         if (!ggml_allspark_supports_add(node) || !ggml_allspark_tensor_storage(node, ctx.device) ||
             !ggml_allspark_tensor_storage(node->src[0], ctx.device) || !ggml_allspark_tensor_storage(node->src[1], ctx.device) ||
-            (uintptr_t) node->data % alignof(float) || (uintptr_t) node->src[0]->data % alignof(float) ||
-            (uintptr_t) node->src[1]->data % alignof(float)) {
+            (uintptr_t) node->data % ggml_type_size(node->type) ||
+            (uintptr_t) node->src[0]->data % ggml_type_size(node->src[0]->type) ||
+            (uintptr_t) node->src[1]->data % ggml_type_size(node->src[1]->type)) {
             GGML_LOG_ERROR("AllSpark: unsupported node or storage: %s (%s), device %d\n", node->name, ggml_op_name(node->op), ctx.device);
             return GGML_STATUS_FAILED;
         }

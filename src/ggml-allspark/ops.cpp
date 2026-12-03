@@ -71,27 +71,60 @@ static bool ggml_allspark_ace_check(allspark::aclib::Status status, const char *
 
 bool ggml_allspark_add(ggml_backend_allspark_context & ctx, const ggml_tensor * tensor) {
     GGML_ASSERT(ctx.ace.stream == ctx.stream && ctx.pool.stream == ctx.stream && ctx.pool.device == ctx.device);
-    const uintptr_t a = (uintptr_t) tensor->src[0]->data;
-    const uintptr_t b = (uintptr_t) tensor->src[1]->data;
+    const ggml_tensor * src0 = tensor->src[0];
+    const ggml_tensor * src1 = tensor->src[1];
+    const uintptr_t a = (uintptr_t) src0->data;
+    const uintptr_t b = (uintptr_t) src1->data;
     const uintptr_t y = (uintptr_t) tensor->data;
-    const bool overlap = (y < a + 32 && a < y + 32) || (y < b + 32 && b < y + 32);
+    size_t a_bytes, b_bytes, y_bytes;
+    std::array<ggml_allspark_tensor_layout, 3> layouts;
+    if (!ggml_allspark_add_layouts(tensor, layouts) ||
+        !ggml_allspark_nbytes(src0, a_bytes) || !ggml_allspark_nbytes(src1, b_bytes) ||
+        !ggml_allspark_nbytes(tensor, y_bytes) ||
+        a_bytes > UINTPTR_MAX - a || b_bytes > UINTPTR_MAX - b || y_bytes > UINTPTR_MAX - y) {
+        return false;
+    }
+    const bool overlaps_a = y < a + a_bytes && a < y + y_bytes;
+    const bool overlaps_b = y < b + b_bytes && b < y + y_bytes;
+    bool inplace = false;
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
+    // The SDK's contiguous F32 in-place contract can use a flat descriptor.
+    inplace = y == a && !overlaps_b && tensor->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_are_same_shape(src0, src1) &&
+        ggml_are_same_stride(src0, tensor);
+    if (inplace) {
+        ggml_allspark_tensor_layout flat;
+        flat.append(y_bytes / sizeof(float), 1);
+        layouts.fill(flat);
+    }
+#endif
     void * output = tensor->data;
     ggml_allspark_allocation * tmp = nullptr;
-    if (overlap) {
-        tmp = ctx.pool.alloc(32, GGML_ALLSPARK_ALIGNMENT, ctx.stream);
+    if (!inplace && (overlaps_a || overlaps_b)) {
+        // The output is contiguous, so the storage span is also its logical size.
+        tmp = ctx.pool.alloc(y_bytes, GGML_ALLSPARK_ALIGNMENT, ctx.stream);
         if (!tmp) {
             return false;
         }
         output = tmp->data;
     }
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->inputs = { ggml_allspark_to_ace(tensor->src[0], tensor->src[0]->data),
-                        ggml_allspark_to_ace(tensor->src[1], tensor->src[1]->data) };
-    pending->outputs = { ggml_allspark_to_ace(tensor, output) };
-    pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
-        allspark::aclib::AddAttrs(1.0), ctx.ace);
+    pending->inputs = { ggml_allspark_to_ace(src0, src0->data, layouts[0]),
+                        ggml_allspark_to_ace(src1, src1->data, layouts[1]) };
+    pending->outputs = { ggml_allspark_to_ace(tensor, output, layouts[2]) };
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
+    if (inplace) {
+        pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
+            allspark::aclib::AddAttrs(1.0), ctx.ace);
+    } else
+#endif
+    {
+        pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
+            allspark::aclib::AddAttrs(1.0), ctx.ace);
+    }
     int64_t bytes = 0;
-    if (!ggml_allspark_ace_check(pending->op->GetWorkspaceSize(bytes), "GetWorkspaceSize", tensor, ctx)) {
+    if (!ggml_allspark_ace_check(std::visit([&](auto & op) { return op->GetWorkspaceSize(bytes); }, pending->op),
+            "GetWorkspaceSize", tensor, ctx)) {
         return false;
     }
     if (bytes < 0 || (uint64_t) bytes > SIZE_MAX) {
@@ -101,16 +134,18 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, const ggml_tensor * 
     ggml_allspark_allocation * workspace = nullptr;
     if (bytes > 0) {
         workspace = ctx.pool.alloc((size_t) bytes, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, ctx.stream);
-        if (!workspace || !ggml_allspark_ace_check(pending->op->SetWorkspace(workspace->data), "SetWorkspace", tensor, ctx)) {
+        if (!workspace || !ggml_allspark_ace_check(std::visit([&](auto & op) { return op->SetWorkspace(workspace->data); }, pending->op),
+                "SetWorkspace", tensor, ctx)) {
             return false;
         }
     }
-    auto * op = pending->op.get();
+    auto * op = &pending->op;
     ctx.inflight.push_back(std::move(pending));
-    if (!ggml_allspark_ace_check(op->ExecutorASync(), "ExecutorASync", tensor, ctx)) {
+    if (!ggml_allspark_ace_check(std::visit([](auto & item) { return item->ExecutorASync(); }, *op),
+            "ExecutorASync", tensor, ctx)) {
         return false;
     }
-    if (overlap && !ggml_allspark_check(rtMemcpyAsync(tensor->data, output, 32, rtMemcpyDeviceToDevice, ctx.stream),
+    if (tmp && !ggml_allspark_check(rtMemcpyAsync(tensor->data, output, y_bytes, rtMemcpyDeviceToDevice, ctx.stream),
                                       "rtMemcpyAsync", ctx.device)) {
         return false;
     }

@@ -13,6 +13,7 @@
 #include <rt/interface_memory.h>
 
 #include <memory>
+#include <variant>
 #include <vector>
 
 constexpr size_t GGML_ALLSPARK_ALIGNMENT = 256;
@@ -42,7 +43,11 @@ struct ggml_allspark_pool {
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
-    std::unique_ptr<allspark::aclib::AddOp> op;
+    std::variant<std::unique_ptr<allspark::aclib::AddOp>
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
+        , std::unique_ptr<allspark::aclib::AddOp_>
+#endif
+        > op;
 };
 
 struct ggml_backend_allspark_context {
