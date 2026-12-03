@@ -1,6 +1,6 @@
 #include "ggml-allspark.h"
 #include "common.h"
-#include "ops.h"
+#include "allspark_ops.h"
 #include "op_tensor.h"
 
 #include <cstring>
@@ -18,6 +18,8 @@ bool ggml_allspark_check(rtError_t status, const char * function, int device) {
 }
 
 // backend
+
+static bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device, size_t nbytes);
 
 static const char * ggml_backend_allspark_get_name(ggml_backend_t backend) {
     return ggml_backend_dev_name(backend->device);
@@ -52,36 +54,39 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device)) {
         return GGML_STATUS_FAILED;
     }
-    for (int i = 0; i < graph->n_nodes; i++) {
-        const ggml_tensor * node = graph->nodes[i];
-        if (ggml_allspark_is_metadata(node)) {
-            if (!ggml_allspark_valid_metadata(node) || !ggml_allspark_tensor_storage(node, ctx.device)) {
-                GGML_LOG_ERROR("AllSpark: invalid metadata node %s on device %d\n", node->name, ctx.device);
-                return GGML_STATUS_FAILED;
-            }
-            continue;
-        }
-        if (ggml_is_empty(node) || node->op == GGML_OP_NONE || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-            continue;
-        }
-        if (!ggml_allspark_supports_add(node) || !ggml_allspark_tensor_storage(node, ctx.device) ||
-            !ggml_allspark_tensor_storage(node->src[0], ctx.device) || !ggml_allspark_tensor_storage(node->src[1], ctx.device) ||
-            (uintptr_t) node->data % ggml_type_size(node->type) ||
-            (uintptr_t) node->src[0]->data % ggml_type_size(node->src[0]->type) ||
-            (uintptr_t) node->src[1]->data % ggml_type_size(node->src[1]->type)) {
-            GGML_LOG_ERROR("AllSpark: unsupported node or storage: %s (%s), device %d\n", node->name, ggml_op_name(node->op), ctx.device);
-            return GGML_STATUS_FAILED;
-        }
-    }
     bool success = true;
     try {
+        // Validate the entire graph before submitting any work. Plans are local to this submission.
+        std::vector<ggml_allspark_add_plan> plans;
+        plans.reserve(graph->n_nodes);
         for (int i = 0; i < graph->n_nodes; i++) {
             const ggml_tensor * node = graph->nodes[i];
-            if (node->op == GGML_OP_ADD && !ggml_is_empty(node) && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-                if (!ggml_allspark_add(ctx, node)) {
-                    success = false;
-                    break;
+            if (ggml_allspark_is_metadata(node)) {
+                if (!ggml_allspark_valid_metadata(node) || !ggml_allspark_tensor_storage(node, ctx.device)) {
+                    GGML_LOG_ERROR("AllSpark: invalid metadata node %s on device %d\n", node->name, ctx.device);
+                    return GGML_STATUS_FAILED;
                 }
+                continue;
+            }
+            if (ggml_is_empty(node) || node->op == GGML_OP_NONE || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                continue;
+            }
+            auto & plan = plans.emplace_back();
+            if (!ggml_allspark_prepare_add(node, plan) ||
+                !ggml_allspark_tensor_storage(node->src[0], ctx.device, plan.span_bytes[0]) ||
+                !ggml_allspark_tensor_storage(node->src[1], ctx.device, plan.span_bytes[1]) ||
+                !ggml_allspark_tensor_storage(node, ctx.device, plan.span_bytes[2]) ||
+                (uintptr_t) node->src[0]->data % plan.element_size ||
+                (uintptr_t) node->src[1]->data % plan.element_size ||
+                (uintptr_t) node->data % plan.element_size) {
+                GGML_LOG_ERROR("AllSpark: unsupported node or storage: %s (%s), device %d\n", node->name, ggml_op_name(node->op), ctx.device);
+                return GGML_STATUS_FAILED;
+            }
+        }
+        for (const auto & plan : plans) {
+            if (!ggml_allspark_add(ctx, plan)) {
+                success = false;
+                break;
             }
         }
     } catch (const std::exception & e) {
@@ -137,9 +142,8 @@ static ggml_backend_buffer_t ggml_allspark_tensor_buffer(const ggml_tensor * ten
     return tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 }
 
-static bool ggml_allspark_buffer_range(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size) {
-    size_t nbytes;
-    if (!tensor || !ggml_allspark_nbytes(tensor, nbytes) || offset > nbytes || size > nbytes - offset ||
+static bool ggml_allspark_buffer_range(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t nbytes, size_t offset, size_t size) {
+    if (!tensor || offset > nbytes || size > nbytes - offset ||
         !buffer || buffer->iface.get_base != ggml_backend_allspark_buffer_get_base ||
         ggml_allspark_tensor_buffer(tensor) != buffer || tensor->buffer != buffer) {
         return false;
@@ -168,17 +172,21 @@ static bool ggml_allspark_buffer_range(ggml_backend_buffer_t buffer, const ggml_
     return true;
 }
 
-bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device) {
+static bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device, size_t nbytes) {
     if (!tensor) {
         return false;
     }
     ggml_backend_buffer_t buffer = ggml_allspark_tensor_buffer(tensor);
-    size_t size;
-    if (!ggml_allspark_nbytes(tensor, size) || !ggml_allspark_buffer_range(buffer, tensor, 0, size)) {
+    if (!ggml_allspark_buffer_range(buffer, tensor, nbytes, 0, nbytes)) {
         return false;
     }
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
     return ctx->device == device;
+}
+
+bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device) {
+    size_t nbytes;
+    return ggml_allspark_nbytes(tensor, nbytes) && ggml_allspark_tensor_storage(tensor, device, nbytes);
 }
 
 static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -192,13 +200,14 @@ static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffe
 
 static enum ggml_status ggml_backend_allspark_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     size_t size;
-    return ggml_allspark_nbytes(tensor, size) && ggml_allspark_buffer_range(buffer, tensor, 0, size) ?
+    return ggml_allspark_nbytes(tensor, size) && ggml_allspark_buffer_range(buffer, tensor, size, 0, size) ?
         GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
 static void ggml_allspark_buffer_check(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
-    if (!ggml_allspark_buffer_range(buffer, tensor, offset, size) ||
+    size_t nbytes;
+    if (!ggml_allspark_nbytes(tensor, nbytes) || !ggml_allspark_buffer_range(buffer, tensor, nbytes, offset, size) ||
         !ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device)) {
         GGML_ABORT("AllSpark: invalid buffer access on device %d, offset %zu, size %zu", ctx->device, offset, size);
     }
@@ -439,7 +448,27 @@ static ggml_backend_buffer_type_t ggml_backend_allspark_device_get_buffer_type(g
 
 static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
-    return op && (op->op == GGML_OP_NONE || ggml_allspark_supports_add(op) || ggml_allspark_valid_metadata(op));
+
+    if (!op) {
+        return false;
+    }
+
+    switch (op->op) {
+        case GGML_OP_NONE:
+            return true;
+
+        case GGML_OP_ADD:
+            return ggml_allspark_supports_add(op);
+
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+        case GGML_OP_TRANSPOSE:
+        case GGML_OP_PERMUTE:
+            return ggml_allspark_valid_metadata(op);
+
+        default:
+            return false;
+    }
 }
 
 static bool ggml_backend_allspark_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {

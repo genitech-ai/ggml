@@ -1,5 +1,4 @@
-#include "ops.h"
-#include "op_tensor.h"
+#include "allspark_ops.h"
 
 #include <limits>
 
@@ -69,33 +68,29 @@ static bool ggml_allspark_ace_check(allspark::aclib::Status status, const char *
     return true;
 }
 
-bool ggml_allspark_add(ggml_backend_allspark_context & ctx, const ggml_tensor * tensor) {
+bool ggml_allspark_add(ggml_backend_allspark_context & ctx, const ggml_allspark_add_plan & plan) {
     GGML_ASSERT(ctx.ace.stream == ctx.stream && ctx.pool.stream == ctx.stream && ctx.pool.device == ctx.device);
+    const ggml_tensor * tensor = plan.node;
     const ggml_tensor * src0 = tensor->src[0];
     const ggml_tensor * src1 = tensor->src[1];
     const uintptr_t a = (uintptr_t) src0->data;
     const uintptr_t b = (uintptr_t) src1->data;
     const uintptr_t y = (uintptr_t) tensor->data;
-    size_t a_bytes, b_bytes, y_bytes;
-    std::array<ggml_allspark_tensor_layout, 3> layouts;
-    if (!ggml_allspark_add_layouts(tensor, layouts) ||
-        !ggml_allspark_nbytes(src0, a_bytes) || !ggml_allspark_nbytes(src1, b_bytes) ||
-        !ggml_allspark_nbytes(tensor, y_bytes) ||
-        a_bytes > UINTPTR_MAX - a || b_bytes > UINTPTR_MAX - b || y_bytes > UINTPTR_MAX - y) {
+    const size_t a_bytes = plan.span_bytes[0];
+    const size_t b_bytes = plan.span_bytes[1];
+    const size_t y_bytes = plan.span_bytes[2];
+    if (a_bytes > UINTPTR_MAX - a || b_bytes > UINTPTR_MAX - b || y_bytes > UINTPTR_MAX - y) {
         return false;
     }
     const bool overlaps_a = y < a + a_bytes && a < y + y_bytes;
     const bool overlaps_b = y < b + b_bytes && b < y + y_bytes;
     bool inplace = false;
+    ggml_allspark_tensor_layout flat;
 #if GGML_ALLSPARK_HAS_ADD_INPLACE
     // The SDK's contiguous F32 in-place contract can use a flat descriptor.
-    inplace = y == a && !overlaps_b && tensor->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_are_same_shape(src0, src1) &&
-        ggml_are_same_stride(src0, tensor);
+    inplace = y == a && !overlaps_b && plan.inplace_layout_ok;
     if (inplace) {
-        ggml_allspark_tensor_layout flat;
-        flat.append(y_bytes / sizeof(float), 1);
-        layouts.fill(flat);
+        flat.append(y_bytes / plan.element_size, 1);
     }
 #endif
     void * output = tensor->data;
@@ -109,9 +104,9 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, const ggml_tensor * 
         output = tmp->data;
     }
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->inputs = { ggml_allspark_to_ace(src0, src0->data, layouts[0]),
-                        ggml_allspark_to_ace(src1, src1->data, layouts[1]) };
-    pending->outputs = { ggml_allspark_to_ace(tensor, output, layouts[2]) };
+    pending->inputs = { ggml_allspark_bind_ace_tensor(plan.dtype, src0->data, inplace ? flat : plan.layouts[0]),
+                        ggml_allspark_bind_ace_tensor(plan.dtype, src1->data, inplace ? flat : plan.layouts[1]) };
+    pending->outputs = { ggml_allspark_bind_ace_tensor(plan.dtype, output, inplace ? flat : plan.layouts[2]) };
 #if GGML_ALLSPARK_HAS_ADD_INPLACE
     if (inplace) {
         pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,

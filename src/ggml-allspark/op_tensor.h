@@ -20,11 +20,20 @@ struct ggml_allspark_tensor_layout {
     }
 };
 
+struct ggml_allspark_add_plan {
+    const ggml_tensor * node = nullptr;
+    std::array<ggml_allspark_tensor_layout, 3> layouts;
+    std::array<size_t, 3> span_bytes{};
+    allspark::aclib::DataType dtype = allspark::aclib::DataType::kDefault;
+    size_t element_size = 0;
+    bool inplace_layout_ok = false;
+};
+
 bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 bool ggml_allspark_supports_add(const ggml_tensor * tensor);
-bool ggml_allspark_add_layouts(const ggml_tensor * tensor, std::array<ggml_allspark_tensor_layout, 3> & layouts);
+bool ggml_allspark_prepare_add(const ggml_tensor * tensor, ggml_allspark_add_plan & plan);
 bool ggml_allspark_is_metadata(const ggml_tensor * tensor);
 bool ggml_allspark_valid_metadata(const ggml_tensor * tensor);
 std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_ace(const ggml_tensor * tensor, void * data);
-std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_ace(const ggml_tensor * tensor, void * data,
+std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ace_tensor(allspark::aclib::DataType dtype, void * data,
     const ggml_allspark_tensor_layout & layout);

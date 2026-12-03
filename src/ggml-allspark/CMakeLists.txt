@@ -115,8 +115,8 @@ ggml_add_backend_library(ggml-allspark
     ggml-allspark.cpp
     op_tensor.cpp
     op_tensor.h
-    ops.cpp
-    ops.h
+    allspark_ops.cpp
+    allspark_ops.h
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)

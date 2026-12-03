@@ -207,6 +207,92 @@ static bool test_stream_pool_reuse(ggml_backend_t backend, bool strided_rhs) {
     return true;
 }
 
+static bool test_graph_preflight(ggml_backend_t backend) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
+    auto * b = ggml_dup_tensor(ctx.get(), a);
+    auto * y = ggml_add(ctx.get(), a, b);
+    auto * z = ggml_add(ctx.get(), y, b);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, z);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return false;
+    }
+
+    std::array<float, 8> input, sentinel, result;
+    input.fill(2.0f);
+    sentinel.fill(42.0f);
+    ggml_backend_tensor_set(a, input.data(), 0, sizeof(input));
+    ggml_backend_tensor_set(b, input.data(), 0, sizeof(input));
+    ggml_backend_tensor_set(y, sentinel.data(), 0, sizeof(sentinel));
+    ggml_backend_tensor_set(z, sentinel.data(), 0, sizeof(sentinel));
+
+    // Invalid storage on the second ADD must prevent the first ADD from running.
+    void * data = z->data;
+    z->data = nullptr;
+    const auto status = ggml_backend_graph_compute(backend, graph);
+    z->data = data;
+    if (status != GGML_STATUS_FAILED) {
+        return false;
+    }
+    for (auto * tensor : { y, z }) {
+        ggml_backend_tensor_get(tensor, result.data(), 0, sizeof(result));
+        if (result != sentinel) {
+            return false;
+        }
+    }
+
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    std::array<float, 8> expected;
+    expected.fill(6.0f);
+    ggml_backend_tensor_get(z, result.data(), 0, sizeof(result));
+    return result == expected;
+}
+
+static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_params) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, backend_params));
+    if (!backend) {
+        return false;
+    }
+    test_graph graph(backend.get());
+    if (!graph.buffer || graph.a->buffer != graph.y->buffer) {
+        return false;
+    }
+    const auto & pool = static_cast<ggml_backend_allspark_context *>(backend->context)->pool;
+    void * output = graph.y->data;
+    void * partial = (char *) graph.a->data + sizeof(float);
+    // Reuse the same graph with independent, exactly aliased, and partially overlapping output storage.
+    const std::array<void *, 4> addresses = { output, graph.a->data, output, partial };
+    const std::array<size_t, 4> expected_blocks = { 0, GGML_ALLSPARK_HAS_ADD_INPLACE ? 0u : 1u,
+        GGML_ALLSPARK_HAS_ADD_INPLACE ? 0u : 1u, 1 };
+    for (size_t round = 0; round < addresses.size(); ++round) {
+        graph.y->data = addresses[round];
+        std::array<float, 8> a, b, expected, result;
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = float(i + round);
+            b[i] = float(2 * i + 1);
+            expected[i] = a[i] + b[i];
+        }
+        ggml_backend_tensor_set(graph.a, a.data(), 0, sizeof(a));
+        ggml_backend_tensor_set(graph.b, b.data(), 0, sizeof(b));
+        if (ggml_backend_graph_compute(backend.get(), graph.graph) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(graph.y, result.data(), 0, sizeof(result));
+        size_t output_blocks = 0;
+        for (const auto & block : pool.blocks) {
+            output_blocks += block->alignment == GGML_ALLSPARK_ALIGNMENT;
+        }
+        if (result != expected || output_blocks != expected_blocks[round]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 enum class input_layout { dense, row_gap, transpose, permute };
 
 static ggml_tensor * make_input(ggml_context * ctx, ggml_type type, const std::vector<int64_t> & shape,
@@ -336,6 +422,16 @@ int main(int argc, char ** argv) {
         return 1;
     }
     print_test(dev, "stream-pool-reuse", "passed");
+    if (!test_graph_preflight(backend.get())) {
+        print_test(dev, "graph-preflight", "failed");
+        return 1;
+    }
+    print_test(dev, "graph-preflight", "passed");
+    if (!test_graph_rebind(dev, backend_params)) {
+        print_test(dev, "graph-rebind", "failed");
+        return 1;
+    }
+    print_test(dev, "graph-rebind", "passed");
     print_test(cpu_dev, "initialization", "begin");
     ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_dev, nullptr));
     if (!cpu) {

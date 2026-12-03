@@ -54,13 +54,10 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
     }
 }
 
-static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor) {
-    size_t bytes;
-    if (!tensor || ggml_allspark_dtype(tensor->type) == allspark::aclib::DataType::kDefault ||
-        !ggml_allspark_nbytes(tensor, bytes) || !bytes || bytes > INT64_MAX) {
+static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t element_size, size_t & span_bytes) {
+    if (!ggml_allspark_nbytes(tensor, span_bytes) || !span_bytes || span_bytes > INT64_MAX) {
         return false;
     }
-    const size_t element_size = ggml_type_size(tensor->type);
     // Positive, element-aligned strides, allowing permutations and gaps.
     // Reject overlapping logical elements; the ACE contract for these views is not established.
     std::array<int, GGML_MAX_DIMS> axes = { 0, 1, 2, 3 };
@@ -83,47 +80,61 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor) {
     return true;
 }
 
-bool ggml_allspark_add_layouts(const ggml_tensor * tensor, std::array<ggml_allspark_tensor_layout, 3> & layouts) {
+bool ggml_allspark_prepare_add(const ggml_tensor * tensor, ggml_allspark_add_plan & plan) {
     if (!tensor || tensor->op != GGML_OP_ADD) {
         return false;
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
-    if (!ggml_allspark_valid_tensor(a) || !ggml_allspark_valid_tensor(b) || !ggml_allspark_valid_tensor(tensor) ||
-        a->type != b->type || a->type != tensor->type || !ggml_are_same_shape(a, tensor) ||
-        !ggml_can_repeat(b, a) || !ggml_is_contiguous(tensor)) {
+    if (!a || !b || a->type != b->type || a->type != tensor->type) {
         return false;
     }
-    if (tensor->view_src && (!ggml_is_contiguous(a) ||
+    plan.dtype = ggml_allspark_dtype(tensor->type);
+    if (plan.dtype == allspark::aclib::DataType::kDefault) {
+        return false;
+    }
+    plan.element_size = ggml_type_size(tensor->type);
+    const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_size, plan.span_bytes[i])) {
+            return false;
+        }
+    }
+    if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a) || !ggml_is_contiguous(tensor)) {
+        return false;
+    }
+    const bool same_layout_as_a = ggml_is_contiguous(a) && ggml_are_same_stride(tensor, a);
+    if (tensor->view_src && (!same_layout_as_a ||
         tensor->view_src != (a->view_src ? a->view_src : a) ||
-        tensor->view_offs != (a->view_src ? a->view_offs : 0) || !ggml_are_same_stride(tensor, a))) {
+        tensor->view_offs != (a->view_src ? a->view_offs : 0))) {
         return false;
     }
+    plan.inplace_layout_ok = tensor->type == GGML_TYPE_F32 && same_layout_as_a &&
+        ggml_is_contiguous(b) && ggml_are_same_shape(a, b);
     // Split a repeated non-singleton dimension into [repeat, original] in ACE order.
     // All three descriptors use the same axes; the repeated input broadcasts the new axis.
-    const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
-    const size_t element_size = ggml_type_size(tensor->type);
-    layouts = {};
+    plan.layouts = {};
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         const int64_t repeats = a->ne[i] / b->ne[i];
         const bool split = repeats > 1 && b->ne[i] > 1;
         for (size_t j = 0; j < tensors.size(); ++j) {
-            const int64_t stride = tensors[j]->nb[i] / element_size;
+            const int64_t stride = tensors[j]->nb[i] / plan.element_size;
             if (split) {
                 if (stride > INT64_MAX / b->ne[i]) {
                     return false;
                 }
-                layouts[j].append(j == 1 ? 1 : repeats, stride * b->ne[i]);
+                plan.layouts[j].append(j == 1 ? 1 : repeats, stride * b->ne[i]);
             }
-            layouts[j].append(split ? b->ne[i] : tensors[j]->ne[i], stride);
+            plan.layouts[j].append(split ? b->ne[i] : tensors[j]->ne[i], stride);
         }
     }
+    plan.node = tensor;
     return true;
 }
 
 bool ggml_allspark_supports_add(const ggml_tensor * tensor) {
-    std::array<ggml_allspark_tensor_layout, 3> layouts;
-    return ggml_allspark_add_layouts(tensor, layouts);
+    ggml_allspark_add_plan plan;
+    return ggml_allspark_prepare_add(tensor, plan);
 }
 
 bool ggml_allspark_is_metadata(const ggml_tensor * tensor) {
@@ -176,22 +187,27 @@ bool ggml_allspark_valid_metadata(const ggml_tensor * tensor) {
 }
 
 std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_ace(const ggml_tensor * tensor, void * data) {
-    if (!ggml_allspark_valid_tensor(tensor)) {
+    const auto dtype = tensor ? ggml_allspark_dtype(tensor->type) : allspark::aclib::DataType::kDefault;
+    if (dtype == allspark::aclib::DataType::kDefault) {
         throw std::invalid_argument("invalid AllSpark tensor layout");
+    }
+    const size_t element_size = ggml_type_size(tensor->type);
+    size_t span_bytes;
+    if (!ggml_allspark_valid_tensor(tensor, element_size, span_bytes) || !data || (uintptr_t) data % element_size) {
+        throw std::invalid_argument("invalid AllSpark tensor storage");
     }
     ggml_allspark_tensor_layout layout;
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
-        layout.append(tensor->ne[i], tensor->nb[i] / ggml_type_size(tensor->type));
+        layout.append(tensor->ne[i], tensor->nb[i] / element_size);
     }
-    return ggml_allspark_to_ace(tensor, data, layout);
+    return ggml_allspark_bind_ace_tensor(dtype, data, layout);
 }
 
-std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_ace(const ggml_tensor * tensor, void * data,
+std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ace_tensor(allspark::aclib::DataType dtype, void * data,
         const ggml_allspark_tensor_layout & layout) {
-    if (!ggml_allspark_valid_tensor(tensor) || !data || (uintptr_t) data % ggml_type_size(tensor->type)) {
-        throw std::invalid_argument("invalid AllSpark tensor storage");
-    }
-    return std::make_shared<allspark::aclib::Tensor>(ggml_allspark_dtype(tensor->type),
+    // Layout and storage have already been validated by the caller.
+    GGML_ASSERT(data && layout.rank > 0 && layout.rank <= layout.shape.size());
+    return std::make_shared<allspark::aclib::Tensor>(dtype,
         std::vector<int64_t>(layout.shape.begin(), layout.shape.begin() + layout.rank),
         std::shared_ptr<void>(data, [](void *) {}),
         std::vector<int64_t>(layout.strides.begin(), layout.strides.begin() + layout.rank), 0);
