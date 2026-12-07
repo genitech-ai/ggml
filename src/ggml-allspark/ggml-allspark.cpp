@@ -3,12 +3,24 @@
 #include "allspark_ops.h"
 #include "op_tensor.h"
 
-#include <cstring>
+#include <charconv>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
+/**
+ * @brief Checks a runtime status and reports an error on failure.
+ *
+ * Logs the failing runtime function, device and error code.
+ *
+ * @param status The runtime result code.
+ * @param function The runtime function name.
+ * @param device The associated device index, or -1 if not applicable.
+ * @return True on success, false otherwise.
+ */
 bool ggml_allspark_check(rtError_t status, const char * function, int device) {
     if (status != rtSuccess) {
         GGML_LOG_ERROR("AllSpark: %s failed on device %d: error %d\n", function, device, (int) status);
@@ -19,28 +31,79 @@ bool ggml_allspark_check(rtError_t status, const char * function, int device) {
 
 // backend
 
-static bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device, size_t nbytes);
-
+/**
+ * @brief Retrieves the name of the backend's registered device.
+ *
+ * @param backend The AllSpark backend instance.
+ * @return The device name owned by the registry.
+ */
 static const char * ggml_backend_allspark_get_name(ggml_backend_t backend) {
     return ggml_backend_dev_name(backend->device);
 }
 
-void ggml_allspark_synchronize(ggml_backend_allspark_context & ctx) {
+/**
+ * @brief Waits for the backend stream to complete.
+ *
+ * Selects the owning device before synchronization and destroys in-flight ACLIB
+ * objects only after completion is confirmed. Outstanding pool borrows are
+ * unchanged, which permits allocation retries to preserve current borrows.
+ *
+ * @param ctx The backend context.
+ * @return True if completion was confirmed, false otherwise.
+ */
+bool ggml_allspark_wait(ggml_backend_allspark_context & ctx) {
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||
-        !ggml_allspark_check(rtStreamSynchronize(ctx.stream), "rtStreamSynchronize", ctx.device)) {
-        GGML_ABORT("AllSpark: cannot confirm completion on device %d, stream %p", ctx.device, ctx.stream);
+        !ggml_allspark_check(ctx.synchronize_stream(ctx.stream), "rtStreamSynchronize", ctx.device)) {
+        return false;
     }
     ctx.inflight.clear();
-    ctx.pool.release_completed();
+    return true;
 }
 
+/**
+ * @brief Synchronizes the backend and reclaims resources used on its stream.
+ *
+ * Waits for queued work, clears in-flight operators, returns all pool blocks
+ * and trims the cache to its configured limit. Aborts if completion cannot be
+ * confirmed.
+ *
+ * @param ctx The backend context.
+ *
+ * @pre No local borrowers remain.
+ */
+void ggml_allspark_synchronize(ggml_backend_allspark_context & ctx) {
+    if (!ggml_allspark_wait(ctx)) {
+        GGML_ABORT("AllSpark: cannot confirm completion on device %d, stream %p", ctx.device, ctx.stream);
+    }
+    ctx.pool.release_completed();
+    ctx.pool.trim(ctx.pool.cache_limit);
+}
+
+/**
+ * @brief Synchronizes work submitted to the AllSpark backend.
+ *
+ * @param backend The backend instance whose stream and temporary pool are
+ * synchronized.
+ */
 static void ggml_backend_allspark_synchronize(ggml_backend_t backend) {
     ggml_allspark_synchronize(*(ggml_backend_allspark_context *) backend->context);
 }
 
+/**
+ * @brief Releases an AllSpark backend instance.
+ *
+ * Waits for queued work, reports pool statistics, frees device allocations and
+ * destroys the owned stream before deleting the context and backend.
+ *
+ * @param backend The backend instance to destroy.
+ */
 static void ggml_backend_allspark_free(ggml_backend_t backend) {
     auto * ctx = (ggml_backend_allspark_context *) backend->context;
     ggml_backend_allspark_synchronize(backend);
+    const auto & stats = ctx->pool.stats;
+    GGML_LOG_DEBUG("AllSpark: pool[%d] stream %p: hits=%zu allocations=%zu reserved=%zu peak=%zu trimmed=%zu oom_retries=%zu oom_retry_successes=%zu\n",
+                   ctx->device, ctx->stream, stats.reuse_hits, stats.new_allocations, stats.reserved_bytes,
+                   stats.peak_reserved_bytes, stats.trimmed_bytes, stats.oom_retries, stats.oom_retry_successes);
     ctx->pool.clear();
     if (!ggml_allspark_check(rtStreamDestroy(ctx->stream), "rtStreamDestroy", ctx->device)) {
         GGML_ABORT("AllSpark: cannot destroy stream %p on device %d", ctx->stream, ctx->device);
@@ -49,55 +112,64 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
     delete backend;
 }
 
+/**
+ * @brief Dispatches a ggml computation node to its AllSpark operator.
+ *
+ * The operator wrapper validates its operands and prepares the ACLIB layouts
+ * before dispatching work to the backend stream.
+ *
+ * @param ctx The backend context owning the execution stream.
+ * @param dst The destination tensor of the operation.
+ * @return True on successful submission, false otherwise.
+ */
+static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    switch (dst->op) {
+        case GGML_OP_ADD:
+            return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
+        default:
+            GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
+            return false;
+    }
+}
+
+/**
+ * @brief Submits a ggml computation graph to the AllSpark backend stream.
+ *
+ * Skips metadata and other non-computing nodes, then dispatches computation
+ * nodes in graph order. Submission failures are fatal.
+ *
+ * @param backend The backend instance owning the execution stream.
+ * @param graph The computation graph to submit.
+ * @return GGML_STATUS_SUCCESS after all work has been submitted.
+ */
 static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *(ggml_backend_allspark_context *) backend->context;
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device)) {
-        return GGML_STATUS_FAILED;
+        GGML_ABORT("AllSpark: cannot select device %d for stream %p", ctx.device, ctx.stream);
     }
-    bool success = true;
-    try {
-        // Validate the entire graph before submitting any work. Plans are local to this submission.
-        std::vector<ggml_allspark_add_plan> plans;
-        plans.reserve(graph->n_nodes);
-        for (int i = 0; i < graph->n_nodes; i++) {
-            const ggml_tensor * node = graph->nodes[i];
-            if (ggml_allspark_is_metadata(node)) {
-                if (!ggml_allspark_valid_metadata(node) || !ggml_allspark_tensor_storage(node, ctx.device)) {
-                    GGML_LOG_ERROR("AllSpark: invalid metadata node %s on device %d\n", node->name, ctx.device);
-                    return GGML_STATUS_FAILED;
-                }
-                continue;
-            }
-            if (ggml_is_empty(node) || node->op == GGML_OP_NONE || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
-                continue;
-            }
-            auto & plan = plans.emplace_back();
-            if (!ggml_allspark_prepare_add(node, plan) ||
-                !ggml_allspark_tensor_storage(node->src[0], ctx.device, plan.span_bytes[0]) ||
-                !ggml_allspark_tensor_storage(node->src[1], ctx.device, plan.span_bytes[1]) ||
-                !ggml_allspark_tensor_storage(node, ctx.device, plan.span_bytes[2]) ||
-                (uintptr_t) node->src[0]->data % plan.element_size ||
-                (uintptr_t) node->src[1]->data % plan.element_size ||
-                (uintptr_t) node->data % plan.element_size) {
-                GGML_LOG_ERROR("AllSpark: unsupported node or storage: %s (%s), device %d\n", node->name, ggml_op_name(node->op), ctx.device);
-                return GGML_STATUS_FAILED;
-            }
+    ++ctx.pool.graph_id;
+    for (int i = 0; i < graph->n_nodes; i++) {
+        ggml_tensor * node = graph->nodes[i];
+        if (ggml_is_empty(node) || ggml_allspark_is_metadata(node) || node->op == GGML_OP_NONE ||
+            !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
         }
-        for (const auto & plan : plans) {
-            if (!ggml_allspark_add(ctx, plan)) {
-                success = false;
-                break;
+        try {
+            const bool ok = ggml_allspark_compute_forward(ctx, node);
+            if (!ok) {
+                GGML_LOG_ERROR("AllSpark: compute failed for %s (%s) on device %d, stream %p\n",
+                               node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
             }
+            GGML_ASSERT(ok);
+        } catch (const std::exception & e) {
+            GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p: %s",
+                       node->name, ggml_op_name(node->op), ctx.device, ctx.stream, e.what());
+        } catch (...) {
+            GGML_ABORT("AllSpark: exception computing %s (%s) on device %d, stream %p",
+                       node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
         }
-    } catch (const std::exception & e) {
-        GGML_LOG_ERROR("AllSpark: compute failed on device %d, stream %p: %s\n", ctx.device, ctx.stream, e.what());
-        success = false;
-    } catch (...) {
-        GGML_LOG_ERROR("AllSpark: compute failed on device %d, stream %p\n", ctx.device, ctx.stream);
-        success = false;
     }
-    ggml_allspark_synchronize(ctx);
-    return success ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
+    return GGML_STATUS_SUCCESS;
 }
 
 static const ggml_backend_i ggml_backend_allspark_interface = {
@@ -119,29 +191,77 @@ static const ggml_backend_i ggml_backend_allspark_interface = {
     /* .graph_optimize          = */ nullptr,
 };
 
+/**
+ * @brief Retrieves the identifier shared by AllSpark backend instances.
+ *
+ * @return The AllSpark backend GUID.
+ */
 static ggml_guid_t ggml_backend_allspark_guid() {
     static ggml_guid guid = { 0x87, 0x8c, 0x42, 0x31, 0xba, 0x6d, 0x44, 0xc9,
                               0xb7, 0x0f, 0x2e, 0x91, 0x5c, 0xa3, 0x68, 0xf2 };
     return &guid;
 }
 
+/**
+ * @brief Checks whether a backend belongs to AllSpark.
+ *
+ * Compares its GUID with the identifier shared by AllSpark backend instances.
+ *
+ * @param backend The backend instance, which may be nullptr.
+ * @return True for an AllSpark backend, false otherwise.
+ */
+bool ggml_backend_is_allspark(ggml_backend_t backend) {
+    return backend != nullptr && ggml_guid_matches(backend->guid, ggml_backend_allspark_guid());
+}
+
 // buffer
 
+/**
+ * @brief Holds the owned runtime allocation and size of an AllSpark buffer.
+ */
 struct ggml_backend_allspark_buffer_context {
     int device;
     void * data = nullptr;
     size_t size = 0;
 };
 
+/**
+ * @brief Retrieves the base address of an AllSpark buffer.
+ *
+ * @param buffer The AllSpark device buffer.
+ * @return The device address owned by the buffer.
+ */
 static void * ggml_backend_allspark_buffer_get_base(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
     return ctx->data;
 }
 
+/**
+ * @brief Finds the buffer that owns a tensor's storage.
+ *
+ * A view uses the buffer of its root tensor.
+ *
+ * @param tensor The tensor whose buffer is requested.
+ * @return The owning buffer, or nullptr if none has been assigned.
+ */
 static ggml_backend_buffer_t ggml_allspark_tensor_buffer(const ggml_tensor * tensor) {
     return tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 }
 
+/**
+ * @brief Checks whether a tensor access fits within its owning buffer.
+ *
+ * Validates the requested byte range, complete storage span and buffer
+ * identity. For a nonempty view, also verifies that its address and span agree
+ * with the root tensor and accumulated view offset.
+ *
+ * @param buffer The expected owning buffer.
+ * @param tensor The tensor to validate.
+ * @param nbytes The previously validated complete tensor span in bytes.
+ * @param offset The requested byte offset within the tensor.
+ * @param size The requested access size in bytes.
+ * @return True if the range and storage are valid, false otherwise.
+ */
 static bool ggml_allspark_buffer_range(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t nbytes, size_t offset, size_t size) {
     if (!tensor || offset > nbytes || size > nbytes - offset ||
         !buffer || buffer->iface.get_base != ggml_backend_allspark_buffer_get_base ||
@@ -172,7 +292,18 @@ static bool ggml_allspark_buffer_range(ggml_backend_buffer_t buffer, const ggml_
     return true;
 }
 
-static bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device, size_t nbytes) {
+/**
+ * @brief Validates tensor storage on the expected device.
+ *
+ * Reuses the previously validated byte span, avoiding a second span
+ * calculation.
+ *
+ * @param tensor The tensor to validate.
+ * @param device The expected device index.
+ * @param nbytes The previously validated tensor storage span in bytes.
+ * @return True if the complete storage belongs to the device, false otherwise.
+ */
+bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device, size_t nbytes) {
     if (!tensor) {
         return false;
     }
@@ -184,11 +315,14 @@ static bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device,
     return ctx->device == device;
 }
 
-bool ggml_allspark_tensor_storage(const ggml_tensor * tensor, int device) {
-    size_t nbytes;
-    return ggml_allspark_nbytes(tensor, nbytes) && ggml_allspark_tensor_storage(tensor, device, nbytes);
-}
-
+/**
+ * @brief Releases the device allocation owned by an AllSpark buffer.
+ *
+ * Selects the owning device, frees the allocation if present and destroys the
+ * buffer context. Failure to release the allocation is fatal.
+ *
+ * @param buffer The AllSpark buffer whose resources are to be released.
+ */
 static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
     if (ctx->data && (!ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device) ||
@@ -198,12 +332,35 @@ static void ggml_backend_allspark_buffer_free_buffer(ggml_backend_buffer_t buffe
     delete ctx;
 }
 
+/**
+ * @brief Initializes a tensor in an existing AllSpark buffer.
+ *
+ * Tensor addresses have already been assigned by ggml. This callback validates
+ * the tensor span and its relationship to the owning buffer without allocating
+ * storage.
+ *
+ * @param buffer The owning device buffer.
+ * @param tensor The tensor whose storage has been assigned.
+ * @return GGML_STATUS_SUCCESS for valid storage, or GGML_STATUS_FAILED
+ * otherwise.
+ */
 static enum ggml_status ggml_backend_allspark_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     size_t size;
     return ggml_allspark_nbytes(tensor, size) && ggml_allspark_buffer_range(buffer, tensor, size, 0, size) ?
         GGML_STATUS_SUCCESS : GGML_STATUS_FAILED;
 }
 
+/**
+ * @brief Checks a byte range before accessing an AllSpark buffer.
+ *
+ * Validates the complete tensor span and selects the owning device for the
+ * synchronous access. Aborts on invalid storage, range or device selection.
+ *
+ * @param buffer The owning device buffer.
+ * @param tensor The tensor to access.
+ * @param offset The byte offset within the tensor.
+ * @param size The access size in bytes.
+ */
 static void ggml_allspark_buffer_check(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t offset, size_t size) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
     size_t nbytes;
@@ -213,6 +370,18 @@ static void ggml_allspark_buffer_check(ggml_backend_buffer_t buffer, const ggml_
     }
 }
 
+/**
+ * @brief Copies a byte range from host memory to an AllSpark tensor.
+ *
+ * Uses synchronous runtime transfer after validating storage and range. Aborts
+ * on a reported transfer failure.
+ *
+ * @param buffer The device buffer containing the tensor.
+ * @param tensor The destination tensor.
+ * @param data The host source data.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to copy.
+ */
 static void ggml_backend_allspark_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     ggml_allspark_buffer_check(buffer, tensor, offset, size);
     if (size == 0) {
@@ -224,6 +393,18 @@ static void ggml_backend_allspark_buffer_set_tensor(ggml_backend_buffer_t buffer
     }
 }
 
+/**
+ * @brief Copies a byte range from an AllSpark tensor to host memory.
+ *
+ * Uses synchronous runtime transfer after validating storage and range. Aborts
+ * on a reported transfer failure.
+ *
+ * @param buffer The device buffer containing the tensor.
+ * @param tensor The source tensor.
+ * @param data The destination host buffer.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to copy.
+ */
 static void ggml_backend_allspark_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_allspark_buffer_check(buffer, tensor, offset, size);
     if (size == 0) {
@@ -235,6 +416,18 @@ static void ggml_backend_allspark_buffer_get_tensor(ggml_backend_buffer_t buffer
     }
 }
 
+/**
+ * @brief Sets a byte range of an AllSpark tensor to a specified value.
+ *
+ * Validates the range and selects the owning device before calling the
+ * synchronous runtime memory set.
+ *
+ * @param buffer The device buffer containing the tensor.
+ * @param tensor The tensor to modify.
+ * @param value The byte value to write.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to set.
+ */
 static void ggml_backend_allspark_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_allspark_buffer_check(buffer, tensor, offset, size);
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
@@ -243,6 +436,14 @@ static void ggml_backend_allspark_buffer_memset_tensor(ggml_backend_buffer_t buf
     }
 }
 
+/**
+ * @brief Fills an entire AllSpark buffer with a specified byte value.
+ *
+ * Selects the owning device before clearing nonempty storage.
+ *
+ * @param buffer The device buffer to clear.
+ * @param value The byte value to write.
+ */
 static void ggml_backend_allspark_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
     if (ctx->size && (!ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device) ||
@@ -251,20 +452,33 @@ static void ggml_backend_allspark_buffer_clear(ggml_backend_buffer_t buffer, uin
     }
 }
 
+/**
+ * @brief Copies tensors with identical layouts on the same AllSpark device.
+ *
+ * Copies their full byte span, including gaps between strided elements. Empty
+ * or exactly aliased tensors need no transfer. Partially overlapping ranges are
+ * rejected so the generic ggml entry point can perform a staged copy.
+ *
+ * @param buffer The destination device buffer.
+ * @param src The source tensor.
+ * @param dst The destination tensor.
+ * @return True if the copy succeeded or was unnecessary, false for unsupported
+ * storage, layout or overlap.
+ *
+ * @note A reported runtime copy failure is fatal.
+ */
 static bool ggml_backend_allspark_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     auto * ctx = (ggml_backend_allspark_buffer_context *) buffer->context;
-    if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
-        !ggml_allspark_tensor_storage(src, ctx->device) || !ggml_allspark_tensor_storage(dst, ctx->device) ||
-        !ggml_is_contiguous(src) || !ggml_is_contiguous(dst) || !ggml_are_same_shape(src, dst)) {
+    size_t size;
+    if (!ggml_are_same_layout(src, dst) || !ggml_allspark_nbytes(src, size) ||
+        !ggml_allspark_tensor_storage(src, ctx->device, size) ||
+        !ggml_allspark_buffer_range(buffer, dst, size, 0, size)) {
         return false;
     }
-    const size_t size = ggml_nbytes(src);
-    const uintptr_t a = (uintptr_t) src->data;
-    const uintptr_t b = (uintptr_t) dst->data;
-    if (!size || a == b) {
+    if (!size || src->data == dst->data) {
         return true;
     }
-    if (a < b + size && b < a + size) {
+    if (ggml_allspark_ranges_overlap(src->data, size, dst->data, size)) {
         return false;
     }
     if (!ggml_allspark_check(rtSetDevice(ctx->device), "rtSetDevice", ctx->device) ||
@@ -293,10 +507,27 @@ static const ggml_backend_buffer_i ggml_backend_allspark_buffer_interface = {
 
 // buffer type
 
+/**
+ * @brief Retrieves the name of an AllSpark buffer type.
+ *
+ * @param buft The buffer type associated with a registered device.
+ * @return The name of the registered device.
+ */
 static const char * ggml_backend_allspark_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
     return ggml_backend_dev_name(buft->device);
 }
 
+/**
+ * @brief Allocates an AllSpark device buffer for tensor storage.
+ *
+ * Allocates memory directly from the runtime, independently of the temporary
+ * pool. Checks address alignment and releases the allocation if buffer
+ * initialization fails.
+ *
+ * @param buft The buffer type identifying the owning device.
+ * @param size The requested buffer size in bytes.
+ * @return The allocated buffer, or nullptr on failure.
+ */
 static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     const int device = *(int *) buft->context;
     std::unique_ptr<ggml_backend_allspark_buffer_context> ctx;
@@ -330,11 +561,27 @@ static ggml_backend_buffer_t ggml_backend_allspark_buffer_type_alloc_buffer(ggml
     }
 }
 
+/**
+ * @brief Retrieves the alignment required by AllSpark tensor buffers.
+ *
+ * @param buft The AllSpark buffer type.
+ * @return The required alignment in bytes.
+ */
 static size_t ggml_backend_allspark_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     return GGML_ALLSPARK_ALIGNMENT;
 }
 
+/**
+ * @brief Computes the storage required for a tensor in an AllSpark buffer.
+ *
+ * Uses the full byte span, including gaps in strided layouts. Invalid metadata
+ * or size arithmetic is fatal.
+ *
+ * @param buft The AllSpark buffer type.
+ * @param tensor The tensor whose storage size is requested.
+ * @return The required storage size in bytes.
+ */
 static size_t ggml_backend_allspark_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
     GGML_UNUSED(buft);
     size_t size;
@@ -357,6 +604,10 @@ static const ggml_backend_buffer_type_i ggml_backend_allspark_buffer_type_interf
 
 // device
 
+/**
+ * @brief Holds the stable metadata and buffer type of a registered AllSpark
+ * device.
+ */
 struct ggml_backend_allspark_device_context {
     int device;
     std::string name;
@@ -364,16 +615,38 @@ struct ggml_backend_allspark_device_context {
     ggml_backend_buffer_type buffer_type;
 };
 
+/**
+ * @brief Retrieves an AllSpark device's registered name.
+ *
+ * @param dev The registered device.
+ * @return The device name owned by the registry.
+ */
 static const char * ggml_backend_allspark_device_get_name(ggml_backend_dev_t dev) {
     auto * ctx = (ggml_backend_allspark_device_context *) dev->context;
     return ctx->name.c_str();
 }
 
+/**
+ * @brief Retrieves an AllSpark device's registered description.
+ *
+ * @param dev The registered device.
+ * @return The device description owned by the registry.
+ */
 static const char * ggml_backend_allspark_device_get_description(ggml_backend_dev_t dev) {
     auto * ctx = (ggml_backend_allspark_device_context *) dev->context;
     return ctx->description.c_str();
 }
 
+/**
+ * @brief Queries the free and total memory of an AllSpark device.
+ *
+ * Selects the device before querying the runtime. Sets both output values to
+ * zero if the query fails.
+ *
+ * @param dev The registered device.
+ * @param free Pointer to the free device memory size in bytes.
+ * @param total Pointer to the total device memory size in bytes.
+ */
 static void ggml_backend_allspark_device_get_memory(ggml_backend_dev_t dev, size_t * free, size_t * total) {
     auto * ctx = (ggml_backend_allspark_device_context *) dev->context;
     *free = *total = 0;
@@ -385,11 +658,26 @@ static void ggml_backend_allspark_device_get_memory(ggml_backend_dev_t dev, size
     }
 }
 
+/**
+ * @brief Retrieves the ggml device classification for AllSpark.
+ *
+ * @param dev The registered device.
+ * @return GGML_BACKEND_DEVICE_TYPE_GPU.
+ */
 static enum ggml_backend_dev_type ggml_backend_allspark_device_get_type(ggml_backend_dev_t dev) {
     GGML_UNUSED(dev);
     return GGML_BACKEND_DEVICE_TYPE_GPU;
 }
 
+/**
+ * @brief Retrieves the properties of an AllSpark device.
+ *
+ * Populates the name, description, device type and current memory sizes using
+ * the device callbacks.
+ *
+ * @param dev The registered device.
+ * @param props The output device properties.
+ */
 static void ggml_backend_allspark_device_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props * props) {
     *props = {};
     props->name        = ggml_backend_allspark_device_get_name(dev);
@@ -398,10 +686,67 @@ static void ggml_backend_allspark_device_get_props(ggml_backend_dev_t dev, ggml_
     ggml_backend_allspark_device_get_memory(dev, &props->memory_free, &props->memory_total);
 }
 
+/**
+ * @brief Parses optional comma-separated AllSpark backend parameters.
+ *
+ * Accepts target=GX815P and pool_cache_limit_mib=N, rejecting unknown or
+ * duplicate options and invalid sizes. A missing limit preserves the existing
+ * budget; zero releases cached blocks after synchronization.
+ *
+ * @param params The optional parameter string, or nullptr for defaults.
+ * @param cache_limit The cache budget in bytes, updated when a limit is
+ * specified.
+ * @return True if all supplied parameters are valid, false otherwise.
+ */
+static bool ggml_allspark_parse_params(const char * params, size_t & cache_limit) {
+    if (!params || !params[0]) {
+        return true;
+    }
+    constexpr size_t mib = 1024 * 1024;
+    constexpr std::string_view cache_key = "pool_cache_limit_mib=";
+    std::string_view remaining(params);
+    bool has_target = false;
+    bool has_cache_limit = false;
+    while (true) {
+        const size_t comma = remaining.find(',');
+        const auto param = remaining.substr(0, comma);
+        if (param == "target=GX815P" && !has_target) {
+            has_target = true;
+        } else if (param.substr(0, cache_key.size()) == cache_key && !has_cache_limit) {
+            const auto value = param.substr(cache_key.size());
+            size_t limit = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), limit);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || limit > SIZE_MAX / mib) {
+                return false;
+            }
+            cache_limit = limit * mib;
+            has_cache_limit = true;
+        } else {
+            return false;
+        }
+        if (comma == std::string_view::npos) {
+            return true;
+        }
+        remaining.remove_prefix(comma + 1);
+    }
+}
+
+/**
+ * @brief Initializes an AllSpark backend for the registered device.
+ *
+ * Validates optional parameters, selects the device and creates a backend
+ * context with one stream shared by ACLIB and the temporary memory pool. Cleans
+ * up a stream created during failed initialization.
+ *
+ * @param dev The registered device.
+ * @param params The optional backend parameters, or nullptr for defaults.
+ * @return The initialized backend, or nullptr on failure.
+ */
 static ggml_backend_t ggml_backend_allspark_device_init(ggml_backend_dev_t dev, const char * params) {
     auto * dev_ctx = (ggml_backend_allspark_device_context *) dev->context;
-    if (params && params[0] && strcmp(params, "target=N93P") != 0) {
-        GGML_LOG_ERROR("AllSpark: invalid backend parameters: %s\n", params);
+    size_t cache_limit = SIZE_MAX;
+    if (!ggml_allspark_parse_params(params, cache_limit)) {
+        GGML_LOG_ERROR("AllSpark: invalid backend parameters; expected target=GX815P and/or pool_cache_limit_mib=N\n");
         return nullptr;
     }
     if (!ggml_allspark_check(rtSetDevice(dev_ctx->device), "rtSetDevice", dev_ctx->device)) {
@@ -411,9 +756,9 @@ static ggml_backend_t ggml_backend_allspark_device_init(ggml_backend_dev_t dev, 
     try {
         auto ctx = std::make_unique<ggml_backend_allspark_context>();
         ctx->device          = dev_ctx->device;
-        // The backend supports N93P only. Runtime device names can be generic.
-        ctx->ace.target      = "N93P";
-        ctx->ace.cluster_num = 1;
+        ctx->pool.cache_limit = cache_limit;
+        ctx->aclib.target      = "GX815P";
+        ctx->aclib.cluster_num = 1;
         auto backend = std::make_unique<ggml_backend>(ggml_backend{
             /* .guid    = */ ggml_backend_allspark_guid(),
             /* .iface   = */ ggml_backend_allspark_interface,
@@ -430,7 +775,7 @@ static ggml_backend_t ggml_backend_allspark_device_init(ggml_backend_dev_t dev, 
             GGML_LOG_ERROR("AllSpark: rtStreamCreate returned a null stream on device %d\n", ctx->device);
             return nullptr;
         }
-        ctx->ace.stream = ctx->stream;
+        ctx->aclib.stream = ctx->stream;
         ctx->pool.device = ctx->device;
         ctx->pool.stream = ctx->stream;
         ctx.release();
@@ -441,11 +786,27 @@ static ggml_backend_t ggml_backend_allspark_device_init(ggml_backend_dev_t dev, 
     }
 }
 
+/**
+ * @brief Retrieves the buffer type for an AllSpark device.
+ *
+ * @param dev The registered device.
+ * @return The buffer type owned by the device context.
+ */
 static ggml_backend_buffer_type_t ggml_backend_allspark_device_get_buffer_type(ggml_backend_dev_t dev) {
     auto * ctx = (ggml_backend_allspark_device_context *) dev->context;
     return &ctx->buffer_type;
 }
 
+/**
+ * @brief Checks whether an AllSpark device supports a ggml operation.
+ *
+ * Reports support by operation kind. The ADD execution path validates operand
+ * types, layouts and device storage before submitting work.
+ *
+ * @param dev The registered device.
+ * @param op The operation to query.
+ * @return True if the operation is supported, false otherwise.
+ */
 static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     GGML_UNUSED(dev);
 
@@ -455,22 +816,27 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
     switch (op->op) {
         case GGML_OP_NONE:
-            return true;
-
-        case GGML_OP_ADD:
-            return ggml_allspark_supports_add(op);
-
         case GGML_OP_VIEW:
         case GGML_OP_RESHAPE:
         case GGML_OP_TRANSPOSE:
         case GGML_OP_PERMUTE:
-            return ggml_allspark_valid_metadata(op);
+            return true;
+
+        case GGML_OP_ADD:
+            return true;
 
         default:
             return false;
     }
 }
 
+/**
+ * @brief Checks whether a buffer type is supported by an AllSpark device.
+ *
+ * @param dev The registered device.
+ * @param buft The buffer type to query.
+ * @return True if the buffer type belongs to this device, false otherwise.
+ */
 static bool ggml_backend_allspark_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     return buft == ggml_backend_allspark_device_get_buffer_type(dev);
 }
@@ -495,21 +861,43 @@ static const ggml_backend_device_i ggml_backend_allspark_device_interface = {
 
 // backend registry
 
+/**
+ * @brief Owns the device contexts and devices exposed by the AllSpark registry.
+ */
 struct ggml_backend_allspark_reg_context {
     std::vector<std::unique_ptr<ggml_backend_allspark_device_context>> device_contexts;
     std::vector<std::unique_ptr<ggml_backend_device>> devices;
 };
 
+/**
+ * @brief Retrieves the name of the AllSpark backend registry.
+ *
+ * @param reg The AllSpark registry.
+ * @return The registry name.
+ */
 static const char * ggml_backend_allspark_reg_get_name(ggml_backend_reg_t reg) {
     GGML_UNUSED(reg);
     return "AllSpark";
 }
 
+/**
+ * @brief Retrieves the number of devices registered by AllSpark.
+ *
+ * @param reg The AllSpark registry.
+ * @return The number of registered devices.
+ */
 static size_t ggml_backend_allspark_reg_get_device_count(ggml_backend_reg_t reg) {
     auto * ctx = (ggml_backend_allspark_reg_context *) reg->context;
     return ctx->devices.size();
 }
 
+/**
+ * @brief Retrieves a registered AllSpark device by index.
+ *
+ * @param reg The AllSpark registry.
+ * @param index The zero-based device index, which must be in range.
+ * @return The registered device.
+ */
 static ggml_backend_dev_t ggml_backend_allspark_reg_get_device(ggml_backend_reg_t reg, size_t index) {
     auto * ctx = (ggml_backend_allspark_reg_context *) reg->context;
     GGML_ASSERT(index < ctx->devices.size());
@@ -523,6 +911,15 @@ static const ggml_backend_reg_i ggml_backend_allspark_reg_interface = {
     /* .get_proc_address = */ nullptr,
 };
 
+/**
+ * @brief Initializes and retrieves the shared AllSpark backend registry.
+ *
+ * Enumerates runtime devices only once and creates stable device and
+ * buffer-type objects owned by the registry. Both the public and generic
+ * backend entry points use these same objects.
+ *
+ * @return The shared registry, or nullptr if registry initialization fails.
+ */
 ggml_backend_reg_t ggml_backend_allspark_reg(void) {
     static ggml_backend_reg_t reg = []() -> ggml_backend_reg_t {
         try {
@@ -539,14 +936,7 @@ ggml_backend_reg_t ggml_backend_allspark_reg(void) {
                     auto dev_ctx = std::make_unique<ggml_backend_allspark_device_context>();
                     dev_ctx->device      = i;
                     dev_ctx->name        = "allspark:" + std::to_string(i);
-                    dev_ctx->description = "AllSpark device " + std::to_string(i);
-                    rtDeviceProp props = {};
-                    if (ggml_allspark_check(rtGetDeviceProperties(&props, i), "rtGetDeviceProperties", i)) {
-                        props.name[sizeof(props.name) - 1] = '\0';
-                        if (props.name[0] != '\0') {
-                            dev_ctx->description = props.name;
-                        }
-                    }
+                    dev_ctx->description = "AllSpark GX815P device " + std::to_string(i);
                     auto dev = std::make_unique<ggml_backend_device>(ggml_backend_device{
                         /* .iface   = */ ggml_backend_allspark_device_interface,
                         /* .reg     = */ reg.get(),
@@ -571,4 +961,105 @@ ggml_backend_reg_t ggml_backend_allspark_reg(void) {
         }
     }();
     return reg;
+}
+
+// public backend API
+
+/**
+ * @brief Resolves a device index through the shared AllSpark registry.
+ *
+ * Checks the registry and index before calling the generic device accessor.
+ *
+ * @param device The zero-based device index.
+ * @return The registered device, or nullptr for an invalid or unavailable
+ * index.
+ */
+static ggml_backend_dev_t ggml_backend_allspark_get_device(int device) {
+    ggml_backend_reg_t reg = ggml_backend_allspark_reg();
+    if (!reg || device < 0 || (size_t) device >= ggml_backend_reg_dev_count(reg)) {
+        return nullptr;
+    }
+    return ggml_backend_reg_dev_get(reg, device);
+}
+
+/**
+ * @brief Initializes an AllSpark backend with default parameters.
+ *
+ * Resolves the registered device and delegates to the generic device
+ * initialization callback, which owns the stream and context creation path.
+ *
+ * @param device The zero-based device index.
+ * @return The initialized backend, or nullptr on failure.
+ */
+ggml_backend_t ggml_backend_allspark_init(int device) {
+    ggml_backend_dev_t dev = ggml_backend_allspark_get_device(device);
+    if (!dev) {
+        GGML_LOG_ERROR("%s: invalid or unavailable device %d\n", __func__, device);
+        return nullptr;
+    }
+    return ggml_backend_dev_init(dev, nullptr);
+}
+
+/**
+ * @brief Retrieves a device buffer type from the shared registry.
+ *
+ * @param device The zero-based device index.
+ * @return The device buffer type, or nullptr for an invalid or unavailable
+ * device.
+ */
+ggml_backend_buffer_type_t ggml_backend_allspark_buffer_type(int device) {
+    ggml_backend_dev_t dev = ggml_backend_allspark_get_device(device);
+    return dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+}
+
+/**
+ * @brief Retrieves the number of available AllSpark devices.
+ *
+ * @return The registered device count, or zero if the registry is unavailable.
+ */
+int ggml_backend_allspark_get_device_count(void) {
+    ggml_backend_reg_t reg = ggml_backend_allspark_reg();
+    return reg ? (int) ggml_backend_reg_dev_count(reg) : 0;
+}
+
+/**
+ * @brief Copies the device description into a caller-owned buffer.
+ *
+ * A nonzero capacity guarantees a null-terminated string. An invalid device
+ * returns an empty string. A zero capacity performs no write.
+ *
+ * @param device The zero-based device index.
+ * @param description The destination buffer, required if description_size is
+ * nonzero.
+ * @param description_size The buffer capacity in bytes.
+ */
+void ggml_backend_allspark_get_device_description(int device, char * description, size_t description_size) {
+    if (description_size == 0) {
+        return;
+    }
+    GGML_ASSERT(description);
+    ggml_backend_dev_t dev = ggml_backend_allspark_get_device(device);
+    snprintf(description, description_size, "%s", dev ? ggml_backend_dev_description(dev) : "");
+}
+
+/**
+ * @brief Queries the free and total device memory in bytes.
+ *
+ * Resolves the registered device and delegates to its memory callback. Both
+ * output sizes are zero if the device is unavailable or the query fails.
+ *
+ * @param device The zero-based device index.
+ * @param free Pointer to the free memory size.
+ * @param total Pointer to the total memory size.
+ *
+ * @pre Both output pointers are valid.
+ */
+void ggml_backend_allspark_get_device_memory(int device, size_t * free, size_t * total) {
+    GGML_ASSERT(free && total);
+    ggml_backend_dev_t dev = ggml_backend_allspark_get_device(device);
+    if (!dev) {
+        *free = *total = 0;
+        return;
+    }
+    ggml_backend_dev_memory(dev, free, total);
 }

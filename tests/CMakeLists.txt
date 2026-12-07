@@ -184,7 +184,7 @@ if (GGML_ALLSPARK)
         target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-allspark)
         target_include_directories(${TEST_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
         target_include_directories(${TEST_TARGET} SYSTEM PRIVATE
-            "${ALLSPARK_ACE_ROOT}/include"
+            "${ALLSPARK_ACLIB_ROOT}/include"
             "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
     endif()
 endif()

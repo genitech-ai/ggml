@@ -11,12 +11,12 @@ if (NOT ALLSPARK_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|aarch64|arm64)$")
     message(FATAL_ERROR "AllSpark: unsupported target architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
-set(ALLSPARK_ACE_ROOT     "" CACHE PATH     "AllSpark ACE SDK root directory")
-set(ALLSPARK_ACE_LIBRARY  "" CACHE FILEPATH "AllSpark ACE libop.so for the target architecture")
+set(ALLSPARK_ACLIB_ROOT    "" CACHE PATH     "AllSpark ACLIB SDK root directory")
+set(ALLSPARK_ACLIB_LIBRARY "" CACHE FILEPATH "AllSpark ACLIB libop.so for the target architecture")
 set(ALLSPARK_RUNTIME_ROOT "" CACHE PATH     "AllSpark Runtime SDK or IDK root directory")
 
-if (NOT ALLSPARK_ACE_ROOT OR NOT ALLSPARK_ACE_LIBRARY OR NOT ALLSPARK_RUNTIME_ROOT)
-    message(FATAL_ERROR "AllSpark: set ALLSPARK_ACE_ROOT, ALLSPARK_ACE_LIBRARY and ALLSPARK_RUNTIME_ROOT")
+if (NOT ALLSPARK_ACLIB_ROOT OR NOT ALLSPARK_ACLIB_LIBRARY OR NOT ALLSPARK_RUNTIME_ROOT)
+    message(FATAL_ERROR "AllSpark: set ALLSPARK_ACLIB_ROOT, ALLSPARK_ACLIB_LIBRARY and ALLSPARK_RUNTIME_ROOT")
 endif()
 
 unset(ALLSPARK_RUNTIME_INCLUDE_DIR CACHE)
@@ -31,13 +31,13 @@ if (NOT ALLSPARK_RUNTIME_INCLUDE_DIR)
 endif()
 
 set(ALLSPARK_INCLUDE_DIRS
-    "${ALLSPARK_ACE_ROOT}/include"
+    "${ALLSPARK_ACLIB_ROOT}/include"
     "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
 set(ALLSPARK_RUNTIME_LIBRARY "${ALLSPARK_RUNTIME_ROOT}/lib/libruntime.so")
 
 foreach(header op_api.h op_attrs.h op_types.h)
-    if (NOT EXISTS "${ALLSPARK_ACE_ROOT}/include/${header}")
-        message(FATAL_ERROR "AllSpark: missing ACE header: ${ALLSPARK_ACE_ROOT}/include/${header}")
+    if (NOT EXISTS "${ALLSPARK_ACLIB_ROOT}/include/${header}")
+        message(FATAL_ERROR "AllSpark: missing ACLIB header: ${ALLSPARK_ACLIB_ROOT}/include/${header}")
     endif()
 endforeach()
 foreach(header interface_device.h interface_stream.h interface_memory.h interface_error.h)
@@ -45,7 +45,7 @@ foreach(header interface_device.h interface_stream.h interface_memory.h interfac
         message(FATAL_ERROR "AllSpark: missing Runtime header: ${ALLSPARK_RUNTIME_INCLUDE_DIR}/rt/${header}")
     endif()
 endforeach()
-foreach(library "${ALLSPARK_ACE_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
+foreach(library "${ALLSPARK_ACLIB_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
     if (NOT EXISTS "${library}" OR IS_DIRECTORY "${library}")
         message(FATAL_ERROR "AllSpark: missing SDK library: ${library}")
     endif()
@@ -56,7 +56,7 @@ function(ggml_allspark_check_sdk)
     set(CMAKE_CXX_STANDARD 17)
     set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)
     set(CMAKE_REQUIRED_INCLUDES ${ALLSPARK_INCLUDE_DIRS})
-    set(CMAKE_REQUIRED_LIBRARIES "${ALLSPARK_ACE_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
+    set(CMAKE_REQUIRED_LIBRARIES "${ALLSPARK_ACLIB_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
     set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-rpath-link,${ALLSPARK_RUNTIME_ROOT}/lib")
     unset(GGML_ALLSPARK_SDK_LINKS CACHE)
     check_cxx_source_compiles([[
@@ -90,23 +90,16 @@ function(ggml_allspark_check_sdk)
             int64_t bytes = 0;
             op.GetWorkspaceSize(bytes);
             op.SetWorkspace(nullptr);
-            return static_cast<int>(op.ExecutorASync());
+            op.ExecutorASync();
+            allspark::aclib::AddOp_ inplace({}, {}, allspark::aclib::AddAttrs(1.0), context);
+            inplace.GetWorkspaceSize(bytes);
+            inplace.SetWorkspace(nullptr);
+            return static_cast<int>(inplace.ExecutorASync());
         }
     ]] GGML_ALLSPARK_SDK_LINKS)
     if (NOT GGML_ALLSPARK_SDK_LINKS)
-        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check target architecture, ABI and Runtime dependencies in the CMake error log")
+        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_ support, target architecture, ABI and Runtime dependencies in the CMake error log")
     endif()
-    unset(GGML_ALLSPARK_HAS_ADD_INPLACE CACHE)
-    check_cxx_source_compiles([[
-        #include <op_api.h>
-        int main() {
-            allspark::aclib::AddOp_ op({}, {}, allspark::aclib::AddAttrs(1.0), allspark::aclib::Context{});
-            int64_t bytes = 0;
-            op.GetWorkspaceSize(bytes);
-            op.SetWorkspace(nullptr);
-            return static_cast<int>(op.ExecutorASync());
-        }
-    ]] GGML_ALLSPARK_HAS_ADD_INPLACE)
 endfunction()
 
 ggml_allspark_check_sdk()
@@ -120,11 +113,16 @@ ggml_add_backend_library(ggml-allspark
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)
-target_compile_definitions(ggml-allspark PUBLIC GGML_ALLSPARK_HAS_ADD_INPLACE=$<BOOL:${GGML_ALLSPARK_HAS_ADD_INPLACE}>)
 target_include_directories(ggml-allspark SYSTEM PRIVATE ${ALLSPARK_INCLUDE_DIRS})
-target_link_libraries(ggml-allspark PRIVATE "${ALLSPARK_ACE_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
+target_link_libraries(ggml-allspark PRIVATE "${ALLSPARK_ACLIB_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
 target_link_options(ggml-allspark PRIVATE "-Wl,-rpath-link,${ALLSPARK_RUNTIME_ROOT}/lib")
 
-message(STATUS "AllSpark: ACE library: ${ALLSPARK_ACE_LIBRARY}")
+# Resolve ggml-base in the installed library directory or the parent build directory.
+set_target_properties(ggml-allspark PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/.."
+    INSTALL_RPATH_USE_LINK_PATH FALSE)
+
+message(STATUS "AllSpark: ACLIB library: ${ALLSPARK_ACLIB_LIBRARY}")
 message(STATUS "AllSpark: Runtime headers: ${ALLSPARK_RUNTIME_INCLUDE_DIR}")
 message(STATUS "AllSpark: Runtime library: ${ALLSPARK_RUNTIME_LIBRARY}")

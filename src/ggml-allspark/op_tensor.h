@@ -6,12 +6,24 @@
 #include <array>
 #include <memory>
 
+/**
+ * @brief Describes an ACLIB tensor in outermost-to-innermost axis order.
+ *
+ * Strides are measured in elements, not bytes. Only the first rank entries are
+ * used.
+ */
 struct ggml_allspark_tensor_layout {
-    // A ggml axis can produce two ACE axes when expressing repetition.
+    // A ggml axis can produce two ACLIB axes when expressing repetition.
     std::array<int64_t, GGML_MAX_DIMS * 2> shape{};
     std::array<int64_t, GGML_MAX_DIMS * 2> strides{};
     size_t rank = 0;
 
+    /**
+     * @brief Appends one axis to the prepared layout.
+     *
+     * @param extent The number of elements on the axis.
+     * @param stride The stride in elements.
+     */
     void append(int64_t extent, int64_t stride) {
         GGML_ASSERT(rank < shape.size());
         shape[rank] = extent;
@@ -20,20 +32,74 @@ struct ggml_allspark_tensor_layout {
     }
 };
 
-struct ggml_allspark_add_plan {
-    const ggml_tensor * node = nullptr;
+/**
+ * @brief Holds layout information prepared for a binary element-wise operation.
+ *
+ * Layouts and byte spans are ordered as src0, src1, dst. The plan is prepared
+ * locally for each operator submission.
+ */
+struct ggml_allspark_binary_plan {
     std::array<ggml_allspark_tensor_layout, 3> layouts;
     std::array<size_t, 3> span_bytes{};
     allspark::aclib::DataType dtype = allspark::aclib::DataType::kDefault;
     size_t element_size = 0;
-    bool inplace_layout_ok = false;
 };
 
+/**
+ * @brief Computes the byte span of a ggml tensor.
+ *
+ * The span includes gaps between strided elements and matches ggml_nbytes for
+ * valid metadata without arithmetic overflow.
+ *
+ * @param tensor The tensor metadata; no allocated storage is required.
+ * @param size The output byte span, zero for an empty tensor on success.
+ * @return True on success, false if metadata is invalid or size arithmetic
+ * overflows.
+ */
 bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
-bool ggml_allspark_supports_add(const ggml_tensor * tensor);
-bool ggml_allspark_prepare_add(const ggml_tensor * tensor, ggml_allspark_add_plan & plan);
+
+/**
+ * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
+ *
+ * All operands must share a supported floating-point type, src1 must repeat
+ * to src0, and the destination must be contiguous with the shape of src0.
+ *
+ * @param tensor The binary destination tensor with its two sources.
+ * @param plan The output plan, usable only on success.
+ * @return True if the layouts are valid. Storage is checked at submission.
+ */
+bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan);
+
+/**
+ * @brief Checks whether a tensor is a metadata-only graph node.
+ *
+ * @param tensor The tensor to inspect.
+ * @return True for VIEW, RESHAPE, TRANSPOSE or PERMUTE, false otherwise.
+ */
 bool ggml_allspark_is_metadata(const ggml_tensor * tensor);
-bool ggml_allspark_valid_metadata(const ggml_tensor * tensor);
-std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_ace(const ggml_tensor * tensor, void * data);
-std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ace_tensor(allspark::aclib::DataType dtype, void * data,
+
+/**
+ * @brief Creates a non-owning ACLIB tensor descriptor from ggml metadata.
+ *
+ * @param tensor The tensor defining dtype, shape and byte strides.
+ * @param data Address of the first logical element, including any view offset.
+ * @return A descriptor referencing existing storage without copying data.
+ *
+ * @throws std::invalid_argument if the dtype, layout or address is invalid.
+ */
+std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_aclib(const ggml_tensor * tensor, void * data);
+
+/**
+ * @brief Binds a prepared ACLIB layout to an existing data address.
+ *
+ * @param dtype The validated ACLIB data type.
+ * @param data Address of the first logical element of validated storage.
+ * @param layout The ACLIB shape and element strides, possibly expanded for
+ * broadcasting.
+ * @return A non-owning descriptor; the caller keeps storage alive through
+ * execution.
+ *
+ * @pre The layout and storage have already been validated by the caller.
+ */
+std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType dtype, void * data,
     const ggml_allspark_tensor_layout & layout);

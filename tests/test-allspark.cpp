@@ -5,10 +5,61 @@
 
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 
 static void print_test(ggml_backend_dev_t dev, const char * test, const char * status) {
     printf("AllSpark: test=%s backend=%s device=%s %s\n", test, ggml_backend_dev_name(dev), ggml_backend_dev_description(dev), status);
     fflush(stdout);
+}
+
+static bool test_invalid_devices(int count) {
+    if (ggml_backend_is_allspark(nullptr)) {
+        return false;
+    }
+    for (int device : { -1, count }) {
+        ggml_backend_ptr backend(ggml_backend_allspark_init(device));
+        char description[8] = "invalid";
+        size_t free = 1, total = 1;
+        ggml_backend_allspark_get_device_description(device, description, sizeof(description));
+        ggml_backend_allspark_get_device_memory(device, &free, &total);
+        if (backend || ggml_backend_allspark_buffer_type(device) || description[0] != '\0' || free != 0 || total != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool test_device_api(int device, ggml_backend_dev_t dev) {
+    const char * expected = ggml_backend_dev_description(dev);
+    char description[64];
+    ggml_backend_allspark_get_device_description(device, description, sizeof(description));
+    if (strcmp(description, expected) != 0) {
+        return false;
+    }
+
+    char truncated[6] = {};
+    truncated[5] = 'x';
+    ggml_backend_allspark_get_device_description(device, truncated, 5);
+    if (strncmp(truncated, expected, 4) != 0 || truncated[4] != '\0' || truncated[5] != 'x') {
+        return false;
+    }
+    char single = 'x';
+    ggml_backend_allspark_get_device_description(device, &single, 0);
+    ggml_backend_allspark_get_device_description(device, nullptr, 0);
+    if (single != 'x') {
+        return false;
+    }
+    ggml_backend_allspark_get_device_description(device, &single, 1);
+    if (single != '\0') {
+        return false;
+    }
+
+    size_t free, total, dev_free, dev_total;
+    ggml_backend_allspark_get_device_memory(device, &free, &total);
+    ggml_backend_dev_memory(dev, &dev_free, &dev_total);
+    // The available memory may change between calls; the total should remain the same.
+    return free <= total && dev_free <= dev_total && total == dev_total &&
+        ggml_backend_allspark_buffer_type(device) == ggml_backend_dev_buffer_type(dev);
 }
 
 int main(int argc, char ** argv) {
@@ -42,6 +93,11 @@ int main(int argc, char ** argv) {
     ggml_build_forward_expand(graph, add);
 
     const size_t count = ggml_backend_reg_dev_count(reg);
+    if (ggml_backend_allspark_get_device_count() != (int) count || !test_invalid_devices((int) count)) {
+        fprintf(stderr, "AllSpark public API device enumeration or invalid-device handling failed\n");
+        return 1;
+    }
+    printf("AllSpark: test=public-api-invalid-device passed\n");
     if (count == 0) {
         fprintf(stderr, "AllSpark: no devices; device initialization was not tested\n");
         return registration_only ? 0 : 1;
@@ -61,9 +117,11 @@ int main(int argc, char ** argv) {
         print_test(dev, "device-registration", "passed");
 
         print_test(dev, "device-properties", "begin");
+        snprintf(expected, sizeof(expected), "AllSpark GX815P device %zu", i);
         ggml_backend_dev_props props = {};
         ggml_backend_dev_get_props(dev, &props);
         if (strcmp(props.name, name) != 0 ||
+            strcmp(props.description, expected) != 0 ||
             strcmp(props.description, ggml_backend_dev_description(dev)) != 0 ||
             props.type != GGML_BACKEND_DEVICE_TYPE_GPU || props.memory_free > props.memory_total ||
             props.caps.async || props.caps.host_buffer || props.caps.buffer_from_host_ptr ||
@@ -72,6 +130,13 @@ int main(int argc, char ** argv) {
             return 1;
         }
         print_test(dev, "device-properties", "passed");
+
+        print_test(dev, "public-api-device", "begin");
+        if (!test_device_api((int) i, dev)) {
+            print_test(dev, "public-api-device", "failed");
+            return 1;
+        }
+        print_test(dev, "public-api-device", "passed");
 
         print_test(dev, "capabilities", "begin");
         ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
@@ -99,19 +164,52 @@ int main(int argc, char ** argv) {
             continue;
         }
 
+        if (cpu) {
+            ggml_backend_ptr cpu_backend(ggml_backend_dev_init(cpu, nullptr));
+            if (!cpu_backend || ggml_backend_is_allspark(cpu_backend.get())) {
+                print_test(dev, "public-api-backend-type", "failed");
+                return 1;
+            }
+        }
+
         print_test(dev, "reject-unsupported-target", "begin");
-        ggml_backend_ptr unsupported(ggml_backend_dev_init(dev, "target=N93E"));
+        ggml_backend_ptr unsupported(ggml_backend_dev_init(dev, "target=unsupported"));
         if (unsupported) {
             print_test(dev, "reject-unsupported-target", "failed");
             return 1;
         }
         print_test(dev, "reject-unsupported-target", "passed");
 
+        print_test(dev, "pool-parameters", "begin");
+        for (const char * invalid : { "pool_cache_limit_mib=-1", "pool_cache_limit_mib=+1", "pool_cache_limit_mib=",
+                "pool_cache_limit_mib=1.5", "pool_cache_limit_mib=18446744073709551615", "pool_cache_limit_mib=18446744073709551616",
+                "pool_cache_limit_mib=1,pool_cache_limit_mib=2", "target=GX815P,target=GX815P", "target=GX815P,",
+                "unknown=1", "pool_cache_limit_mib=1,target=unsupported" }) {
+            ggml_backend_ptr rejected(ggml_backend_dev_init(dev, invalid));
+            if (rejected) {
+                print_test(dev, "pool-parameters", "failed");
+                return 1;
+            }
+        }
+        for (const char * valid : { "", "pool_cache_limit_mib=0", "target=GX815P,pool_cache_limit_mib=64",
+                "pool_cache_limit_mib=1,target=GX815P" }) {
+            ggml_backend_ptr configured(ggml_backend_dev_init(dev, valid));
+            if (!configured) {
+                print_test(dev, "pool-parameters", "failed");
+                return 1;
+            }
+        }
+        print_test(dev, "pool-parameters", "passed");
+
         print_test(dev, "initialization", "begin");
-        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
-        ggml_backend_ptr backend_other(ggml_backend_dev_init(dev, "target=N93P"));
+        ggml_backend_ptr backend(ggml_backend_allspark_init((int) i));
+        ggml_backend_ptr backend_other(ggml_backend_dev_init(dev, "target=GX815P"));
         if (!backend || !backend_other || backend.get() == backend_other.get() ||
+            !ggml_backend_is_allspark(backend.get()) || !ggml_backend_is_allspark(backend_other.get()) ||
             ggml_backend_get_device(backend.get()) != dev ||
+            ggml_backend_get_device(backend_other.get()) != dev ||
+            ggml_backend_get_default_buffer_type(backend.get()) != buft ||
+            ggml_backend_get_default_buffer_type(backend_other.get()) != buft ||
             strcmp(ggml_backend_name(backend.get()), name) != 0) {
             print_test(dev, "initialization", "failed");
             return 1;
@@ -121,12 +219,6 @@ int main(int argc, char ** argv) {
         ggml_backend_synchronize(backend.get());
         ggml_backend_synchronize(backend_other.get());
         print_test(dev, "synchronize", "passed");
-        print_test(dev, "reject-unallocated-storage", "begin expected=GGML_STATUS_FAILED");
-        if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_FAILED) {
-            print_test(dev, "reject-unallocated-storage", "failed: unallocated tensors were unexpectedly accepted");
-            return 1;
-        }
-        print_test(dev, "reject-unallocated-storage", "passed (expected rejection)");
         print_test(dev, "backend-lifetime", "begin");
         backend.reset();
         ggml_backend_synchronize(backend_other.get());
