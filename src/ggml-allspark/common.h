@@ -169,11 +169,7 @@ private:
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
-    std::variant<std::unique_ptr<allspark::aclib::AddOp>
-#if GGML_ALLSPARK_HAS_ADD_INPLACE
-        , std::unique_ptr<allspark::aclib::AddOp_>
-#endif
-    > op;
+    std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>> op;
 };
 
 /**

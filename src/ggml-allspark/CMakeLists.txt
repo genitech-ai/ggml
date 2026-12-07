@@ -90,25 +90,16 @@ function(ggml_allspark_check_sdk)
             int64_t bytes = 0;
             op.GetWorkspaceSize(bytes);
             op.SetWorkspace(nullptr);
-            return static_cast<int>(op.ExecutorASync());
+            op.ExecutorASync();
+            allspark::aclib::AddOp_ inplace({}, {}, allspark::aclib::AddAttrs(1.0), context);
+            inplace.GetWorkspaceSize(bytes);
+            inplace.SetWorkspace(nullptr);
+            return static_cast<int>(inplace.ExecutorASync());
         }
     ]] GGML_ALLSPARK_SDK_LINKS)
     if (NOT GGML_ALLSPARK_SDK_LINKS)
-        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
+        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_ support, target architecture, ABI and Runtime dependencies in the CMake error log")
     endif()
-
-    unset(GGML_ALLSPARK_HAS_ADD_INPLACE CACHE)
-    check_cxx_source_compiles([[
-        #include <op_api.h>
-        int main() {
-            allspark::aclib::Context context;
-            allspark::aclib::AddOp_ op({}, {}, allspark::aclib::AddAttrs(1.0), context);
-            int64_t bytes = 0;
-            op.GetWorkspaceSize(bytes);
-            op.SetWorkspace(nullptr);
-            return static_cast<int>(op.ExecutorASync());
-        }
-    ]] GGML_ALLSPARK_HAS_ADD_INPLACE)
 endfunction()
 
 ggml_allspark_check_sdk()
@@ -122,8 +113,6 @@ ggml_add_backend_library(ggml-allspark
     common.h)
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)
-target_compile_definitions(ggml-allspark PRIVATE
-    GGML_ALLSPARK_HAS_ADD_INPLACE=$<BOOL:${GGML_ALLSPARK_HAS_ADD_INPLACE}>)
 target_include_directories(ggml-allspark SYSTEM PRIVATE ${ALLSPARK_INCLUDE_DIRS})
 target_link_libraries(ggml-allspark PRIVATE "${ALLSPARK_ACLIB_LIBRARY}" "${ALLSPARK_RUNTIME_LIBRARY}")
 target_link_options(ggml-allspark PRIVATE "-Wl,-rpath-link,${ALLSPARK_RUNTIME_ROOT}/lib")

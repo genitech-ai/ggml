@@ -266,7 +266,7 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     const bool overlaps_a = y_offset < a_offset + count && a_offset < y_offset + y_span;
     const bool overlaps_b = y_offset < b_offset + b_count && b_offset < y_offset + y_span;
-    const bool inplace = GGML_ALLSPARK_HAS_ADD_INPLACE && y_offset == a_offset && y_stride == 1 && !overlaps_b;
+    const bool inplace = y_offset == a_offset && y_stride == 1 && !overlaps_b;
     const bool supported = inplace || (!overlaps_a && !overlaps_b);
     for (int round = 0; round < 2; ++round) {
         std::vector<float> input(total), result(total);
@@ -556,19 +556,11 @@ static bool test_stream_pool_reuse(ggml_backend_t backend, bool strided_rhs) {
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
     ggml_gallocr_ptr alloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
-    ggml_backend_buffer_ptr buffer;
-    if (GGML_ALLSPARK_HAS_ADD_INPLACE) {
-        if (!ggml_gallocr_alloc_graph(alloc.get(), graph)) {
-            return false;
-        }
-        for (auto * node = output; node != input; node = node->src[0]) {
-            if (node->data != node->src[0]->data) {
-                return false;
-            }
-        }
-    } else {
-        buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
-        if (!buffer) {
+    if (!ggml_gallocr_alloc_graph(alloc.get(), graph)) {
+        return false;
+    }
+    for (auto * node = output; node != input; node = node->src[0]) {
+        if (node->data != node->src[0]->data) {
             return false;
         }
     }
@@ -601,7 +593,7 @@ static bool test_stream_pool_reuse(ggml_backend_t backend, bool strided_rhs) {
             raw_bytes += block->raw_bytes;
         }
         printf("AllSpark ADD: pool strided_rhs=%d round=%d graph_bytes=%zu output_blocks=%zu workspace_blocks=%zu raw_bytes=%zu\n",
-               strided_rhs, round, buffer ? ggml_backend_buffer_get_size(buffer.get()) : ggml_gallocr_get_buffer_size(alloc.get(), 0), output_blocks, workspace_blocks, raw_bytes);
+               strided_rhs, round, ggml_gallocr_get_buffer_size(alloc.get(), 0), output_blocks, workspace_blocks, raw_bytes);
         if (result != expected || output_blocks != 0 || workspace_blocks > 1 ||
             raw_bytes != pool.stats.reserved_bytes || raw_bytes > pool.cache_limit ||
             (round && pool.cache_limit == SIZE_MAX && pool.stats.new_allocations != before.new_allocations)) {
@@ -752,9 +744,8 @@ static bool test_async_graphs(ggml_backend_t backend) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 8);
     auto * b = ggml_dup_tensor(ctx.get(), a);
-    const auto add = GGML_ALLSPARK_HAS_ADD_INPLACE ? ggml_add_inplace : ggml_add;
-    auto * intermediate = add(ctx.get(), a, b);
-    auto * output = add(ctx.get(), intermediate, b);
+    auto * intermediate = ggml_add_inplace(ctx.get(), a, b);
+    auto * output = ggml_add_inplace(ctx.get(), intermediate, b);
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
     auto * first = ggml_new_graph_custom(ctx.get(), 1, false);
@@ -911,10 +902,7 @@ static bool test_mixed_backend_view(ggml_backend_t backend, ggml_backend_t cpu) 
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, z);
     ggml_backend_t backends[] = { backend, cpu };
-    // Multiple input copies prevent the allocator from reusing the copied view
-    // as ADD output when the SDK has no in-place operator.
-    const bool parallel = !GGML_ALLSPARK_HAS_ADD_INPLACE;
-    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, parallel, false));
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
     ggml_backend_sched_set_tensor_backend(sched.get(), y, backend);
     ggml_backend_sched_set_tensor_backend(sched.get(), z, cpu);
     if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
@@ -971,9 +959,7 @@ static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_param
     const auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     void * output = graph.y->data;
     // Reuse the same graph across independently allocated and aliased outputs.
-    const std::array<void *, 3> addresses = {
-        output, GGML_ALLSPARK_HAS_ADD_INPLACE ? graph.a->data : output, output,
-    };
+    const std::array<void *, 3> addresses = { output, graph.a->data, output };
     for (size_t round = 0; round < addresses.size(); ++round) {
         graph.y->data = addresses[round];
         std::array<float, 8> a, b, expected, result;
@@ -1466,11 +1452,9 @@ int main(int argc, char ** argv) {
         { "bf16", GGML_TYPE_BF16, {8, 3}, {8, 3} },
         { "f16-repeat-strided", GGML_TYPE_F16, {6, 4}, {2, 2}, L::row_gap, L::transpose },
         { "bf16-broadcast-strided", GGML_TYPE_BF16, {4, 3}, {1, 3}, L::transpose, L::row_gap },
-#if GGML_ALLSPARK_HAS_ADD_INPLACE
         { "explicit-inplace", GGML_TYPE_F32, {8, 3}, {8, 3}, L::dense, L::dense, true },
         { "inplace-f16", GGML_TYPE_F16, {8, 3}, {8, 3}, L::dense, L::dense, true },
         { "inplace-bf16", GGML_TYPE_BF16, {8, 3}, {8, 3}, L::dense, L::dense, true },
-#endif
     };
     for (const auto & c : cases) {
         print_test(dev, c.name, "begin");
@@ -1494,7 +1478,6 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-#if GGML_ALLSPARK_HAS_ADD_INPLACE
         const layout_case inplace_cases[] = {
             { "inplace-row-gap", type, { 8, 3 }, { 8, 3 }, L::row_gap, L::dense, true },
             { "inplace-transposed-rhs", type, { 8, 3 }, { 8, 3 }, L::dense, L::transpose, true },
@@ -1510,7 +1493,6 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
-#endif
         printf("AllSpark ADD: direct output and broadcast cases passed for %s\n", ggml_type_name(type));
     }
     printf("AllSpark ADD: 3/3 numerical comparisons passed; correlate this run with device trace\n");

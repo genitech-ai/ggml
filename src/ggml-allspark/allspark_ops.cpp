@@ -275,7 +275,7 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
  *
  * Supports the same storage type for both inputs and the output: F32, F16,
  * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
- * with disjoint src1 storage uses the explicit in-place operator if available.
+ * with disjoint src1 storage uses the explicit in-place operator.
  * Both paths bind the prepared layouts, including any broadcast axes.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
@@ -294,12 +294,8 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     const bool overlaps_src0 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src0->data, plan.span_bytes[0]);
     const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src1->data, plan.span_bytes[1]);
 
-#if GGML_ALLSPARK_HAS_ADD_INPLACE
     // Layout preparation has already checked that dst and src0 have the same shape.
     const bool inplace = dst->data == src0->data && !overlaps_src1 && ggml_are_same_stride(dst, src0);
-#else
-    constexpr bool inplace = false;
-#endif
     if ((overlaps_src0 || overlaps_src1) && !inplace) {
         GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, ctx.device);
         return false;
@@ -313,13 +309,10 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     pending->outputs = {
         ggml_allspark_bind_aclib_tensor(plan.dtypes[2], dst->data, plan.layouts[2]),
     };
-#if GGML_ALLSPARK_HAS_ADD_INPLACE
     if (inplace) {
         pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
-    } else
-#endif
-    {
+    } else {
         pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
     }

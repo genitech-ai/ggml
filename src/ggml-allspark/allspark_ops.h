@@ -8,7 +8,7 @@
  *
  * Supports the same storage type for both inputs and the output: F32, F16,
  * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
- * with disjoint src1 storage uses the explicit in-place operator if available.
+ * with disjoint src1 storage uses the explicit in-place operator.
  * Other output overlaps are rejected before submission.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
