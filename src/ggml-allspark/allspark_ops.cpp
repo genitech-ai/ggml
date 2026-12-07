@@ -220,24 +220,20 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Submits an ACLIB operator and its optional output copy.
+ * @brief Enqueues ACLIB ADD and retains its descriptors and workspace.
  *
- * Borrows workspace when needed and retains the operator and descriptors
- * until the stream completes. Returns pool blocks for same-stream reuse
- * once every use has been queued.
+ * Workspace can be reused by later operations on this stream after submission.
+ * The in-flight record owns the operator and its descriptors until completion.
  *
  * @param ctx The backend context owning the stream and temporary pool.
- * @param dst The graph node and destination of any output copy.
+ * @param dst The ADD node used for diagnostics.
  * @param pending The operator and its bound descriptors, passed by ownership.
- * @param tmp The borrowed output block, empty for direct output.
- * @param output_bytes The number of bytes to copy from a temporary output.
- * @return True if the operator and any output copy were queued successfully.
+ * @return True on successful submission.
  *
- * @note After a failed submission, queued work may still use deferred
- * borrows. The backend retains them until stream completion.
+ * @note A failed submission may leave queued work using the workspace.
  */
-static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
-        std::unique_ptr<ggml_allspark_inflight_op> pending, ggml_allspark_pool_alloc & tmp, size_t output_bytes) {
+static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        std::unique_ptr<ggml_allspark_inflight_op> pending) {
     GGML_ASSERT(ctx.aclib.stream == ctx.stream && ctx.pool.stream == ctx.stream && ctx.pool.device == ctx.device);
 
     ggml_allspark_pool_alloc workspace(ctx);
@@ -253,8 +249,8 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, ggml
         }
         if (bytes > 0) {
             if (!workspace.alloc((size_t) bytes, GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) {
-                GGML_LOG_ERROR("AllSpark: workspace allocation failed for %s (%lld bytes) on device %d\n",
-                               dst->name, (long long) bytes, ctx.device);
+                GGML_LOG_ERROR("AllSpark: workspace allocation failed for %s (%lld bytes) on device %d, stream %p\n",
+                               dst->name, (long long) bytes, ctx.device, ctx.stream);
                 return false;
             }
             if (!ggml_allspark_aclib_check(op->SetWorkspace(workspace.data()), "SetWorkspace", dst, ctx)) {
@@ -262,85 +258,70 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, ggml
             }
         }
 
-        // The in-flight record stays at the same address when ownership moves.
+        // The in-flight record keeps the operator alive when ownership moves.
         ctx.inflight.push_back(std::move(pending));
-        tmp.defer_release();
         workspace.defer_release();
         return ggml_allspark_aclib_check(op->ExecutorASync(), "ExecutorASync", dst, ctx);
     }, pending->op);
     if (!submitted) {
         return false;
     }
-
-    if (tmp.data()) {
-        const rtError_t status = ctx.memcpy_async(dst->data, tmp.data(), output_bytes, rtMemcpyDeviceToDevice, ctx.stream);
-        if (status != rtSuccess) {
-            GGML_LOG_ERROR("AllSpark: rtMemcpyAsync failed for %s on device %d, stream %p: error %d\n",
-                           dst->name, ctx.device, ctx.stream, (int) status);
-            return false;
-        }
-    }
-
     workspace.allow_release();
-    tmp.allow_release();
     return true;
 }
 
 /**
- * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
+ * @brief Enqueues ACLIB addition directly into the destination tensor.
  *
- * Uses a flat in-place operator for eligible contiguous F32 aliases of src0.
- * Other overlaps use a temporary output followed by a same-stream copy.
+ * Supports the same storage type for both inputs and the output: F32, F16,
+ * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
+ * with disjoint src1 storage uses the explicit in-place operator if available.
+ * Both paths bind the prepared layouts, including any broadcast axes.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
  * @param dst The ADD destination tensor with its two sources.
- * @param plan The validated layouts and spans in src0, src1, dst order.
- * @return True if the operation and any required output copy were submitted
- * successfully, false on a reported failure.
+ * @param plan The validated layouts, types and spans in src0, src1, dst order.
+ * @return True if the addition was queued successfully.
  *
- * @pre The binary wrapper has validated all operand layouts and storage.
- *
- * @note Submission success does not imply device completion. Failed submissions
- * or exceptions may leave queued work and deferred borrows owned by the backend
- * until stream completion.
+ * @note On submission failure, deferred borrows remain valid until stream
+ * completion because earlier work may already have been queued.
  */
 bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
     GGML_ASSERT(dst->op == GGML_OP_ADD);
 
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
-    const size_t output_bytes = plan.span_bytes[2];
+    const bool overlaps_src0 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src0->data, plan.span_bytes[0]);
+    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src1->data, plan.span_bytes[1]);
 
-    // Conservatively detect overlap using storage spans, including strided gaps.
-    const bool overlaps_src0 = ggml_allspark_ranges_overlap(dst->data, output_bytes, src0->data, plan.span_bytes[0]);
-    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, output_bytes, src1->data, plan.span_bytes[1]);
-    const bool inplace = dst->data == src0->data && !overlaps_src1 && dst->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(src0) && ggml_are_same_stride(dst, src0) &&
-        ggml_is_contiguous(src1) && ggml_are_same_shape(src0, src1);
-
-    ggml_allspark_tensor_layout flat;
-    if (inplace) {
-        flat.append(output_bytes / plan.element_size, 1);
-    }
-
-    ggml_allspark_pool_alloc tmp(ctx);
-    if (!inplace && (overlaps_src0 || overlaps_src1) && !tmp.alloc(output_bytes, GGML_ALLSPARK_ALIGNMENT)) {
-        GGML_LOG_ERROR("AllSpark: temporary output allocation failed for %s (%zu bytes) on device %d\n",
-                       dst->name, output_bytes, ctx.device);
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
+    // Layout preparation has already checked that dst and src0 have the same shape.
+    const bool inplace = dst->data == src0->data && !overlaps_src1 && ggml_are_same_stride(dst, src0);
+#else
+    constexpr bool inplace = false;
+#endif
+    if ((overlaps_src0 || overlaps_src1) && !inplace) {
+        GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, ctx.device);
         return false;
     }
-    void * output = tmp.data() ? tmp.data() : dst->data;
 
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->inputs = { ggml_allspark_bind_aclib_tensor(plan.dtype, src0->data, inplace ? flat : plan.layouts[0]),
-                        ggml_allspark_bind_aclib_tensor(plan.dtype, src1->data, inplace ? flat : plan.layouts[1]) };
-    pending->outputs = { ggml_allspark_bind_aclib_tensor(plan.dtype, output, inplace ? flat : plan.layouts[2]) };
+    pending->inputs = {
+        ggml_allspark_bind_aclib_tensor(plan.dtypes[0], src0->data, plan.layouts[0]),
+        ggml_allspark_bind_aclib_tensor(plan.dtypes[1], src1->data, plan.layouts[1]),
+    };
+    pending->outputs = {
+        ggml_allspark_bind_aclib_tensor(plan.dtypes[2], dst->data, plan.layouts[2]),
+    };
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
     if (inplace) {
         pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
-    } else {
+    } else
+#endif
+    {
         pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
     }
-    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending), tmp, output_bytes);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }

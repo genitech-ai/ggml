@@ -35,14 +35,14 @@ struct ggml_allspark_tensor_layout {
 /**
  * @brief Holds layout information prepared for a binary element-wise operation.
  *
- * Layouts and byte spans are ordered as src0, src1, dst. The plan is prepared
- * locally for each operator submission.
+ * Layouts, types, element sizes and spans are ordered as src0, src1, dst.
+ * The plan is prepared locally for each operator submission.
  */
 struct ggml_allspark_binary_plan {
     std::array<ggml_allspark_tensor_layout, 3> layouts;
     std::array<size_t, 3> span_bytes{};
-    allspark::aclib::DataType dtype = allspark::aclib::DataType::kDefault;
-    size_t element_size = 0;
+    std::array<allspark::aclib::DataType, 3> dtypes{};
+    std::array<size_t, 3> element_sizes{};
 };
 
 /**
@@ -61,8 +61,8 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 /**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
- * All operands must share a supported floating-point type, src1 must repeat
- * to src0, and the destination must be contiguous with the shape of src0.
+ * Maps each operand's floating-point type independently.
+ * Src1 must repeat to src0, and dst must have the shape of src0.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan, usable only on success.

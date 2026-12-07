@@ -120,46 +120,37 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
 /**
  * @brief Validates binary element-wise metadata and computes the operand byte spans.
  *
- * Checks the operand types, layouts and ggml repetition rules, including
- * whether a repeated axis can be split without overflowing its element
- * stride. No ACLIB layouts are constructed during validation.
+ * Checks scalar type mappings and ggml repetition rules, including whether a
+ * repeated axis can be split without overflowing its element stride.
  *
  * @param tensor The binary destination tensor with its two sources.
- * @param span_bytes The output storage spans in src0, src1, dst order.
+ * @param plan The operand types, element sizes and storage spans to fill.
  * @return True if the operand layouts are supported, false otherwise.
  */
-static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, std::array<size_t, 3> & span_bytes) {
-    if (!tensor) {
+static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
+    if (!tensor || !tensor->src[0] || !tensor->src[1]) {
         return false;
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
-    if (!a || !b || a->type != b->type || a->type != tensor->type) {
-        return false;
-    }
-    if (ggml_allspark_dtype(tensor->type) == allspark::aclib::DataType::kDefault) {
-        return false;
-    }
-    const size_t element_size = ggml_type_size(tensor->type);
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     for (size_t i = 0; i < tensors.size(); ++i) {
-        if (!ggml_allspark_valid_tensor(tensors[i], element_size, span_bytes[i])) {
+        plan.dtypes[i] = ggml_allspark_dtype(tensors[i]->type);
+        if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
+            return false;
+        }
+        plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
+        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i])) {
             return false;
         }
     }
-    if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a) || !ggml_is_contiguous(tensor)) {
-        return false;
-    }
-    // An explicit in-place view must identify exactly the storage and layout of src0.
-    if (tensor->view_src && (!ggml_is_contiguous(a) || !ggml_are_same_stride(tensor, a) ||
-        tensor->view_src != (a->view_src ? a->view_src : a) ||
-        tensor->view_offs != (a->view_src ? a->view_offs : 0))) {
+    if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a)) {
         return false;
     }
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         if (a->ne[i] > b->ne[i] && b->ne[i] > 1) {
-            for (const auto * operand : tensors) {
-                const int64_t stride = operand->nb[i] / element_size;
+            for (size_t j = 0; j < tensors.size(); ++j) {
+                const int64_t stride = tensors[j]->nb[i] / plan.element_sizes[j];
                 if (stride > INT64_MAX / b->ne[i]) {
                     return false;
                 }
@@ -180,21 +171,19 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, std
  * @return True if the layouts were prepared successfully, false otherwise.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
-    if (!ggml_allspark_validate_binary_layout(tensor, plan.span_bytes)) {
+    if (!ggml_allspark_validate_binary_layout(tensor, plan)) {
         return false;
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
-    plan.dtype = ggml_allspark_dtype(tensor->type);
-    plan.element_size = ggml_type_size(tensor->type);
     // All three descriptors use the same axes; the repeated input broadcasts the new axis.
     plan.layouts = {};
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         const int64_t repeats = a->ne[i] / b->ne[i];
         const bool split = repeats > 1 && b->ne[i] > 1;
         for (size_t j = 0; j < tensors.size(); ++j) {
-            const int64_t stride = tensors[j]->nb[i] / plan.element_size;
+            const int64_t stride = tensors[j]->nb[i] / plan.element_sizes[j];
             if (split) {
                 plan.layouts[j].append(j == 1 ? 1 : repeats, stride * b->ne[i]);
             }

@@ -182,6 +182,8 @@ if (GGML_ALLSPARK)
         set(TEST_TARGET test-allspark-add)
         add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
         target_link_libraries(${TEST_TARGET} PRIVATE ggml ggml-allspark)
+        target_compile_definitions(${TEST_TARGET} PRIVATE
+            GGML_ALLSPARK_HAS_ADD_INPLACE=$<BOOL:${GGML_ALLSPARK_HAS_ADD_INPLACE}>)
         target_include_directories(${TEST_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
         target_include_directories(${TEST_TARGET} SYSTEM PRIVATE
             "${ALLSPARK_ACLIB_ROOT}/include"

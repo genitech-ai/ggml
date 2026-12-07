@@ -164,12 +164,16 @@ private:
 };
 
 /**
- * @brief Owns ACLIB descriptors and the operator until stream completion.
+ * @brief Owns ACLIB ADD and its descriptors until stream completion.
  */
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
-    std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>> op;
+    std::variant<std::unique_ptr<allspark::aclib::AddOp>
+#if GGML_ALLSPARK_HAS_ADD_INPLACE
+        , std::unique_ptr<allspark::aclib::AddOp_>
+#endif
+    > op;
 };
 
 /**
@@ -184,8 +188,7 @@ struct ggml_backend_allspark_context {
     ggml_allspark_pool pool;
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
 
-    // Runtime functions also used to test writeback failures and stream waits.
-    decltype(&rtMemcpyAsync) memcpy_async = rtMemcpyAsync;
+    // Runtime callback also used to test stream waits.
     decltype(&rtStreamSynchronize) synchronize_stream = rtStreamSynchronize;
 };
 
