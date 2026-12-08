@@ -172,25 +172,6 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
     return GGML_STATUS_SUCCESS;
 }
 
-static const ggml_backend_i ggml_backend_allspark_interface = {
-    /* .get_name                = */ ggml_backend_allspark_get_name,
-    /* .free                    = */ ggml_backend_allspark_free,
-    /* .set_tensor_async        = */ nullptr,
-    /* .get_tensor_async        = */ nullptr,
-    /* .set_tensor_2d_async     = */ nullptr,
-    /* .get_tensor_2d_async     = */ nullptr,
-    /* .cpy_tensor_async        = */ nullptr,
-    /* .synchronize             = */ ggml_backend_allspark_synchronize,
-    /* .graph_plan_create       = */ nullptr,
-    /* .graph_plan_free         = */ nullptr,
-    /* .graph_plan_update       = */ nullptr,
-    /* .graph_plan_compute      = */ nullptr,
-    /* .graph_compute           = */ ggml_backend_allspark_graph_compute,
-    /* .event_record            = */ nullptr,
-    /* .event_wait              = */ nullptr,
-    /* .graph_optimize          = */ nullptr,
-};
-
 /**
  * @brief Retrieves the identifier shared by AllSpark backend instances.
  *
@@ -602,6 +583,150 @@ static const ggml_backend_buffer_type_i ggml_backend_allspark_buffer_type_interf
     /* .is_host          = */ nullptr,
 };
 
+// asynchronous transfers
+
+/**
+ * @brief Validates a tensor byte range for transfer on the backend stream.
+ *
+ * Validates the view and owning allocation before examining the private buffer
+ * context, then checks that the allocation is on the stream's device.
+ *
+ * @param ctx The backend context owning the stream.
+ * @param tensor The allocated tensor to access.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to access.
+ */
+static void ggml_allspark_check_async_access(const ggml_backend_allspark_context & ctx, const ggml_tensor * tensor, size_t offset, size_t size) {
+    const auto buffer = ggml_allspark_tensor_buffer(tensor);
+    size_t nbytes;
+    if (!ggml_allspark_nbytes(tensor, nbytes) || !ggml_allspark_buffer_range(buffer, tensor, nbytes, offset, size) ||
+        static_cast<const ggml_backend_allspark_buffer_context *>(buffer->context)->device != ctx.device) {
+        GGML_ABORT("AllSpark: invalid async buffer access on device %d, offset %zu, size %zu", ctx.device, offset, size);
+    }
+}
+
+/**
+ * @brief Submits a nonempty transfer to the backend stream.
+ *
+ * Selects the stream's device and treats runtime failures as fatal. A failed
+ * submission can have queued work, so callers cannot retry with a sync copy.
+ *
+ * @param ctx The backend context owning the stream.
+ * @param dst The validated destination address.
+ * @param src The validated source address.
+ * @param size The number of bytes to transfer.
+ * @param kind The runtime transfer direction.
+ * @param operation The runtime operation and direction for diagnostics.
+ */
+static void ggml_allspark_submit_copy(ggml_backend_allspark_context & ctx, void * dst, const void * src,
+        size_t size, rtMemcpyKind kind, const char * operation) {
+    if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||
+        !ggml_allspark_check(ctx.memcpy_async(dst, src, size, kind, ctx.stream), operation, ctx.device)) {
+        GGML_ABORT("AllSpark: %s submission failed on device %d, size %zu", operation, ctx.device, size);
+    }
+}
+
+/**
+ * @brief Queues a host-to-device transfer of a tensor byte range.
+ *
+ * The source data must remain valid and unchanged, and the device allocation
+ * must remain valid, until the transfer completes on the backend stream.
+ *
+ * @param backend The AllSpark backend instance.
+ * @param tensor The destination tensor on the backend device.
+ * @param data The host source address, which may be null for an empty copy.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to copy.
+ */
+static void ggml_backend_allspark_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    auto & ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
+    ggml_allspark_check_async_access(ctx, tensor, offset, size);
+    if (size == 0) {
+        return;
+    }
+    if (!data) {
+        GGML_ABORT("AllSpark: null async upload source");
+    }
+    ggml_allspark_submit_copy(ctx, (char *) tensor->data + offset, data, size, rtMemcpyHostToDevice, "rtMemcpyAsync H2D");
+}
+
+/**
+ * @brief Queues a device-to-host transfer of a tensor byte range.
+ *
+ * Both allocations must remain valid until the transfer completes. The caller
+ * must wait for completion before reading or modifying the host destination.
+ *
+ * @param backend The AllSpark backend instance.
+ * @param tensor The source tensor on the backend device.
+ * @param data The host destination, which may be null for an empty copy.
+ * @param offset The byte offset within the tensor.
+ * @param size The number of bytes to copy.
+ */
+static void ggml_backend_allspark_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    auto & ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
+    ggml_allspark_check_async_access(ctx, tensor, offset, size);
+    if (size == 0) {
+        return;
+    }
+    if (!data) {
+        GGML_ABORT("AllSpark: null async download destination");
+    }
+    ggml_allspark_submit_copy(ctx, data, (const char *) tensor->data + offset, size, rtMemcpyDeviceToHost, "rtMemcpyAsync D2H");
+}
+
+/**
+ * @brief Queues a copy of identical tensor layouts on one backend stream.
+ *
+ * Copies the full storage span, including stride gaps. Both allocations must
+ * stay valid until completion. Empty and exactly aliased spans need no work.
+ *
+ * @param backend_src The backend that owns the source work.
+ * @param backend_dst The backend that owns the destination work.
+ * @param src The source tensor.
+ * @param dst The destination tensor.
+ * @return True if the copy was queued or unnecessary. False leaves both
+ * streams untouched for the synchronous fallback.
+ */
+static bool ggml_backend_allspark_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst,
+        const ggml_tensor * src, ggml_tensor * dst) {
+    if (backend_src != backend_dst || !ggml_backend_is_allspark(backend_dst)) {
+        return false;
+    }
+    auto & ctx = *static_cast<ggml_backend_allspark_context *>(backend_dst->context);
+    size_t size;
+    if (!ggml_are_same_layout(src, dst) || !ggml_allspark_nbytes(src, size) ||
+        !ggml_allspark_tensor_storage(src, ctx.device, size) || !ggml_allspark_tensor_storage(dst, ctx.device, size)) {
+        return false;
+    }
+    if (!size || src->data == dst->data) {
+        return true;
+    }
+    if (ggml_allspark_ranges_overlap(src->data, size, dst->data, size)) {
+        return false;
+    }
+    ggml_allspark_submit_copy(ctx, dst->data, src->data, size, rtMemcpyDeviceToDevice, "rtMemcpyAsync D2D");
+    return true;
+}
+
+static const ggml_backend_i ggml_backend_allspark_interface = {
+    /* .get_name                = */ ggml_backend_allspark_get_name,
+    /* .free                    = */ ggml_backend_allspark_free,
+    /* .set_tensor_async        = */ ggml_backend_allspark_set_tensor_async,
+    /* .get_tensor_async        = */ ggml_backend_allspark_get_tensor_async,
+    /* .set_tensor_2d_async     = */ nullptr,
+    /* .get_tensor_2d_async     = */ nullptr,
+    /* .cpy_tensor_async        = */ ggml_backend_allspark_cpy_tensor_async,
+    /* .synchronize             = */ ggml_backend_allspark_synchronize,
+    /* .graph_plan_create       = */ nullptr,
+    /* .graph_plan_free         = */ nullptr,
+    /* .graph_plan_update       = */ nullptr,
+    /* .graph_plan_compute      = */ nullptr,
+    /* .graph_compute           = */ ggml_backend_allspark_graph_compute,
+    /* .event_record            = */ nullptr,
+    /* .event_wait              = */ nullptr,
+    /* .graph_optimize          = */ nullptr,
+};
+
 // device
 
 /**
@@ -672,8 +797,8 @@ static enum ggml_backend_dev_type ggml_backend_allspark_device_get_type(ggml_bac
 /**
  * @brief Retrieves the properties of an AllSpark device.
  *
- * Populates the name, description, device type and current memory sizes using
- * the device callbacks.
+ * Populates the device properties and advertises asynchronous transfers on
+ * the backend stream.
  *
  * @param dev The registered device.
  * @param props The output device properties.
@@ -684,6 +809,7 @@ static void ggml_backend_allspark_device_get_props(ggml_backend_dev_t dev, ggml_
     props->description = ggml_backend_allspark_device_get_description(dev);
     props->type        = ggml_backend_allspark_device_get_type(dev);
     ggml_backend_allspark_device_get_memory(dev, &props->memory_free, &props->memory_total);
+    props->caps.async  = true;
 }
 
 /**

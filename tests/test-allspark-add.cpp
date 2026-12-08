@@ -167,7 +167,18 @@ static bool test_copy_layout(ggml_backend_t backend, ggml_type type, copy_layout
         return false;
     }
     ggml_backend_tensor_get(src_root, result.data(), 0, root_bytes);
-    return result == input;
+    if (result != input) {
+        return false;
+    }
+
+    std::vector<uint8_t> sentinel(root_bytes, 0xa5);
+    ggml_backend_tensor_set_async(backend, dst_root, sentinel.data(), 0, root_bytes);
+    ggml_backend_tensor_set_async(backend, src, input.data(), 0, bytes);
+    ggml_backend_tensor_copy_async(backend, backend, src, dst);
+    ggml_backend_tensor_get_async(backend, dst_root, result.data(), 0, root_bytes);
+    ggml_backend_synchronize(backend);
+    std::copy_n(input.begin(), bytes, expected.begin() + offset);
+    return result == expected;
 }
 
 static bool test_copy_boundaries(ggml_backend_t backend) {
@@ -233,9 +244,62 @@ static bool test_copy_boundaries(ggml_backend_t backend) {
     }
     // The public entry point stages partially overlapping copies through host memory.
     std::copy_n(input.begin() + offset, copy_bytes, expected.begin() + partial_offset);
-    ggml_backend_tensor_copy(src, partial);
+    const auto copy_async = backend->iface.cpy_tensor_async;
+    if (!copy_async || !copy_async(backend, backend, src, alias) ||
+        !copy_async(backend, backend, empty_a, empty_b) || copy_async(backend, backend, src, partial)) {
+        return false;
+    }
+    ggml_backend_tensor_copy_async(backend, backend, src, partial);
     ggml_backend_tensor_get(root, result.data(), 0, bytes);
-    return result == expected;
+    if (result != expected) {
+        return false;
+    }
+
+    const size_t element_size = sizeof(ggml_fp16_t);
+    const size_t host_stride = 2 * element_size;
+    auto patch = std::array<uint8_t, 8>{ 0xff, 0xfe, 0, 0, 0xfd, 0xfc, 0, 0 };
+    std::array<uint8_t, 8> downloaded = {};
+    ggml_backend_tensor_set_async(backend, empty_a, nullptr, 0, 0);
+    ggml_backend_tensor_get_async(backend, empty_b, nullptr, 0, 0);
+    ggml_backend_tensor_set_2d_async(backend, strided, patch.data(), element_size, element_size, 2, strided->nb[1], host_stride);
+    ggml_backend_tensor_get_2d_async(backend, strided, downloaded.data(), element_size, element_size, 2, strided->nb[1], host_stride);
+    ggml_backend_tensor_copy_async(backend, backend, src, disjoint);
+    ggml_backend_tensor_get_async(backend, root, result.data(), 0, bytes);
+    ggml_backend_synchronize(backend);
+    std::copy_n(patch.begin(), element_size, expected.begin() + element_size);
+    std::copy_n(patch.begin() + host_stride, element_size, expected.begin() + strided->nb[1] + element_size);
+    std::copy_n(expected.begin() + offset, copy_bytes, expected.begin() + disjoint_offset);
+    return downloaded == patch && result == expected;
+}
+
+static bool test_async_copy_fallback(ggml_backend_t backend, ggml_backend_t cpu, const char * backend_params) {
+    ggml_backend_ptr other(ggml_backend_dev_init(ggml_backend_get_device(backend), backend_params));
+    if (!other) {
+        return false;
+    }
+    test_graph src(backend);
+    test_graph dst(other.get());
+    test_graph host(cpu);
+    if (!src.buffer || !dst.buffer || !host.buffer) {
+        return false;
+    }
+    const auto copy_async = other->iface.cpy_tensor_async;
+    if (!copy_async || copy_async(backend, other.get(), src.a, dst.a) ||
+        copy_async(cpu, other.get(), host.a, dst.a) ||
+        copy_async(other.get(), other.get(), host.a, dst.a)) {
+        return false;
+    }
+    const std::array<float, 8> input = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    const std::array<float, 8> previous = {};
+    std::array<float, 8> result;
+    ggml_backend_tensor_set_async(backend, src.a, input.data(), 0, sizeof(input));
+    ggml_backend_tensor_set_async(other.get(), dst.a, previous.data(), 0, sizeof(previous));
+    ggml_backend_tensor_copy_async(backend, other.get(), src.a, dst.a);
+    ggml_backend_tensor_copy_async(other.get(), cpu, dst.a, host.a);
+    ggml_backend_tensor_copy_async(cpu, other.get(), host.a, dst.b);
+    ggml_backend_tensor_get_async(other.get(), dst.b, result.data(), 0, sizeof(result));
+    ggml_backend_synchronize(other.get());
+    return result == input;
 }
 
 static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, size_t b_offset, size_t y_offset,
@@ -678,6 +742,7 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     static size_t expected_inflight = 0;
     static const auto * observed_ctx = &ctx;
     const auto synchronize_stream = ctx.synchronize_stream;
+    const bool async_copy = strcmp(name, "async-copy") == 0;
     if (strcmp(name, "layout") == 0) {
         graph.b->ne[0] = 3;
         expected_error = "invalid operand layout or type";
@@ -697,6 +762,10 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
         expected_error = "rtStreamSynchronize failed";
         expected_abort = "cannot confirm completion";
         expected_inflight = 1;
+    } else if (async_copy) {
+        ctx.memcpy_async = +[](void *, const void *, size_t, rtMemcpyKind, rtStream_t) { return rtErrorInvalidValue; };
+        expected_error = "rtMemcpyAsync D2D failed";
+        expected_abort = "rtMemcpyAsync D2D submission failed";
     } else {
         return EXIT_FAILURE;
     }
@@ -711,7 +780,11 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
             std::_Exit(EXIT_FAILURE);
         }
     });
-    ggml_backend_graph_compute(backend.get(), graph.graph);
+    if (async_copy) {
+        ggml_backend_tensor_copy_async(backend.get(), backend.get(), graph.a, graph.b);
+    } else {
+        ggml_backend_graph_compute(backend.get(), graph.graph);
+    }
     // Restore real synchronization in case a regression lets the call return.
     ctx.synchronize_stream = synchronize_stream;
     ggml_backend_synchronize(backend.get());
@@ -746,6 +819,7 @@ static bool test_async_graphs(ggml_backend_t backend) {
     auto * b = ggml_dup_tensor(ctx.get(), a);
     auto * intermediate = ggml_add_inplace(ctx.get(), a, b);
     auto * output = ggml_add_inplace(ctx.get(), intermediate, b);
+    auto * copied = ggml_dup_tensor(ctx.get(), output);
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
     auto * first = ggml_new_graph_custom(ctx.get(), 1, false);
@@ -765,21 +839,37 @@ static bool test_async_graphs(ggml_backend_t backend) {
         ++waits;
         return synchronize_stream(stream);
     };
+    static decltype(backend_ctx.memcpy_async) memcpy_async;
+    static rtStream_t expected_stream;
+    static std::vector<rtMemcpyKind> directions;
+    memcpy_async = backend_ctx.memcpy_async;
+    expected_stream = backend_ctx.stream;
+    directions.clear();
+    backend_ctx.memcpy_async = +[](void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t stream) {
+        GGML_ASSERT(stream == expected_stream);
+        directions.push_back(kind);
+        return memcpy_async(dst, src, size, kind, stream);
+    };
     std::array<float, 8> ones;
     ones.fill(1.0f);
     const std::array<float, 8> zero = {};
-    ggml_backend_tensor_set(b, ones.data(), 0, sizeof(ones));
-    ggml_backend_tensor_set(a, zero.data(), 0, sizeof(zero));
+    ggml_backend_tensor_set_async(backend, b, ones.data(), 0, sizeof(ones));
+    ggml_backend_tensor_set_async(backend, a, zero.data(), 0, sizeof(zero));
 
     const bool enqueued = ggml_backend_graph_compute_async(backend, first) == GGML_STATUS_SUCCESS &&
         waits == 0 && backend_ctx.inflight.size() == 1 &&
         ggml_backend_graph_compute_async(backend, second) == GGML_STATUS_SUCCESS &&
         waits == 0 && backend_ctx.inflight.size() == 2;
-    ggml_backend_synchronize(backend);
     std::array<float, 8> result, expected;
     expected.fill(2.0f);
-    ggml_backend_tensor_get(output, result.data(), 0, sizeof(result));
+    ggml_backend_tensor_copy_async(backend, backend, output, copied);
+    ggml_backend_tensor_get_async(backend, copied, result.data(), 0, sizeof(result));
+    const bool transfers_enqueued = waits == 0 && directions == std::vector<rtMemcpyKind>{
+        rtMemcpyHostToDevice, rtMemcpyHostToDevice, rtMemcpyDeviceToDevice, rtMemcpyDeviceToHost,
+    };
+    ggml_backend_synchronize(backend);
     const bool completed = waits == 1 && backend_ctx.inflight.empty() && result == expected;
+    backend_ctx.memcpy_async = memcpy_async;
 
     ggml_backend_tensor_set(a, zero.data(), 0, sizeof(zero));
     waits = 0;
@@ -787,7 +877,7 @@ static bool test_async_graphs(ggml_backend_t backend) {
         waits == 1 && backend_ctx.inflight.empty();
     ggml_backend_tensor_get(output, result.data(), 0, sizeof(result));
     backend_ctx.synchronize_stream = synchronize_stream;
-    return enqueued && completed && synchronous && result == expected &&
+    return enqueued && transfers_enqueued && completed && synchronous && result == expected &&
         backend_ctx.pool.stats.reserved_bytes <= backend_ctx.pool.cache_limit;
 }
 
@@ -868,7 +958,7 @@ static bool test_metadata_views(ggml_backend_t backend) {
     return view_result == expected_w;
 }
 
-static bool test_mixed_backend_view(ggml_backend_t backend, ggml_backend_t cpu) {
+static bool test_mixed_backend_view(ggml_backend_t backend, ggml_backend_t cpu, bool parallel) {
     ggml_context_ptr cpu_ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * root = ggml_new_tensor_1d(cpu_ctx.get(), GGML_TYPE_F32, 16);
     auto * a = ggml_new_tensor_1d(cpu_ctx.get(), GGML_TYPE_F32, 8);
@@ -902,7 +992,7 @@ static bool test_mixed_backend_view(ggml_backend_t backend, ggml_backend_t cpu) 
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, z);
     ggml_backend_t backends[] = { backend, cpu };
-    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, parallel, false));
     ggml_backend_sched_set_tensor_backend(sched.get(), y, backend);
     ggml_backend_sched_set_tensor_backend(sched.get(), z, cpu);
     if (!ggml_backend_sched_alloc_graph(sched.get(), graph)) {
@@ -1213,7 +1303,7 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "AllSpark ADD: missing device\n");
         return 1;
     }
-    for (const char * name : { "layout", "storage", "unsupported", "overlap", "synchronize" }) {
+    for (const char * name : { "layout", "storage", "unsupported", "overlap", "synchronize", "async-copy" }) {
         if (!test_fatal_case(argv[0], name)) {
             fprintf(stderr, "AllSpark ADD: fatal case %s failed\n", name);
             return 1;
@@ -1309,7 +1399,13 @@ int main(int argc, char ** argv) {
         return 1;
     }
     print_test(cpu_dev, "initialization", "passed");
-    if (!test_mixed_backend_view(backend.get(), cpu.get())) {
+    if (!test_async_copy_fallback(backend.get(), cpu.get(), backend_params)) {
+        print_test(dev, "async-copy-fallback", "failed");
+        return 1;
+    }
+    print_test(dev, "async-copy-fallback", "passed");
+    if (!test_mixed_backend_view(backend.get(), cpu.get(), false) ||
+        !test_mixed_backend_view(backend.get(), cpu.get(), true)) {
         print_test(dev, "mixed-backend-view", "failed");
         return 1;
     }

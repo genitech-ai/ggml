@@ -10127,7 +10127,7 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
-static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(bool include_mixed_add = true) {
+static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
 
@@ -11018,11 +11018,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(bool include
         //add_test_bin_bcast(type, {3, 3, 2560, 1280}, {2, 1, 1, 1});
     }
 
-    if (include_mixed_add) {
-        for (auto op : {ggml_add, ggml_add_inplace}) {
-            for (int64_t n : {1, 7, 33}) {
-                test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F8_E4M3, {n, 5, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
-            }
+    for (auto op : {ggml_add, ggml_add_inplace}) {
+        for (int64_t n : {1, 7, 33}) {
+            test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F8_E4M3, {n, 5, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
         }
     }
 
@@ -11039,9 +11037,6 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval(bool include
 
     // BF16 activations with F32 weights
     for (auto op : {ggml_add, ggml_sub, ggml_mul, ggml_div}) {
-        if (op == ggml_add && !include_mixed_add) {
-            continue;
-        }
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {10, 5, 4, 3}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {10, 5, 4, 3}, {2, 2, 2, 2}, 1, false, false, GGML_TYPE_F32));
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_BF16, {5120, 1, 1, 1}, {1, 32, 1, 1}, 1, false, false, GGML_TYPE_F32));
@@ -13522,13 +13517,11 @@ static bool test_backend(ggml_backend_t backend, ggml_backend_dev_t dev, test_mo
     std::vector<std::unique_ptr<test_case>> test_cases;
 
     if (test_file_path == nullptr) {
-        const char * reg_name = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
-        const bool include_mixed_add = strcmp(reg_name, "AllSpark") != 0;
         switch (mode) {
         case MODE_TEST:
         case MODE_GRAD:
         case MODE_SUPPORT:
-            test_cases = make_test_cases_eval(include_mixed_add);
+            test_cases = make_test_cases_eval();
             break;
         case MODE_PERF:
             test_cases = make_test_cases_perf();

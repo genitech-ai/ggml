@@ -124,8 +124,8 @@ int main(int argc, char ** argv) {
             strcmp(props.description, expected) != 0 ||
             strcmp(props.description, ggml_backend_dev_description(dev)) != 0 ||
             props.type != GGML_BACKEND_DEVICE_TYPE_GPU || props.memory_free > props.memory_total ||
-            props.caps.async || props.caps.host_buffer || props.caps.buffer_from_host_ptr ||
-            props.caps.events || props.caps.mmap_support) {
+            !props.caps.async || props.caps.host_buffer || props.caps.buffer_from_host_ptr ||
+            props.caps.events || props.caps.mmap_support || ggml_backend_event_new(dev) != nullptr) {
             print_test(dev, "device-properties", "failed");
             return 1;
         }

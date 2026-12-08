@@ -184,7 +184,8 @@ struct ggml_backend_allspark_context {
     ggml_allspark_pool pool;
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
 
-    // Runtime callback also used to test stream waits.
+    // Runtime callbacks also used to test transfer submission and stream waits.
+    decltype(&rtMemcpyAsync) memcpy_async = rtMemcpyAsync;
     decltype(&rtStreamSynchronize) synchronize_stream = rtStreamSynchronize;
 };
 
