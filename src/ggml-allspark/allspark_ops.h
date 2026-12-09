@@ -24,10 +24,35 @@
 bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Submits element-wise multiplication on the backend stream.
+ *
+ * The descriptors refer to existing device storage until stream completion.
+ * @param ctx The backend context owning the stream.
+ * @param dst The multiplication node and its operands.
+ * @param plan The prepared binary layouts and types.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
+
+/**
+ * @brief Submits element-wise subtraction with alpha equal to one.
+ *
+ * The descriptors refer to existing device storage until stream completion.
+ * @param ctx The backend context owning the stream.
+ * @param dst The subtraction node and its operands.
+ * @param plan The prepared binary layouts and types.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * Checks device ownership, storage bounds and element alignment using the
- * spans from layout preparation before dispatching the operation.
+ * ADD checks device ownership, storage bounds and element alignment using the
+ * spans from layout preparation. Other binary operations submit their prepared
+ * layouts without imposing ADD-specific storage restrictions. When output
+ * overlaps an input, they queue computation into a pool buffer and copy the
+ * logical output back on the same stream.
  *
  * @tparam binary_op The submission function for the dispatched operation.
  * @param ctx The backend context owning the execution stream.
@@ -45,12 +70,46 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
     }
     const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
     for (size_t i = 0; i < tensors.size(); ++i) {
-        if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
-            (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
+        if (dst->op == GGML_OP_ADD && (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
+            (uintptr_t) tensors[i]->data % plan.element_sizes[i])) {
             GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
                            i == 2 ? "output" : (i == 0 ? "src0" : "src1"), dst->name, ctx.device);
             return false;
         }
     }
-    return binary_op(ctx, dst, plan);
+    if (dst->op == GGML_OP_ADD) {
+        return binary_op(ctx, dst, plan);
+    }
+    std::array<size_t, 3> spans{};
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        if (!ggml_allspark_nbytes(tensors[i], spans[i])) return false;
+    }
+    if (!ggml_allspark_ranges_overlap(dst->data, spans[2], dst->src[0]->data, spans[0]) &&
+        !ggml_allspark_ranges_overlap(dst->data, spans[2], dst->src[1]->data, spans[1])) {
+        return binary_op(ctx, dst, plan);
+    }
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (!temporary.alloc(spans[2], GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) return false;
+    ggml_tensor temporary_dst = *dst;
+    temporary_dst.data = temporary.data();
+    temporary.defer_release();
+    if (!binary_op(ctx, &temporary_dst, plan)) return false;
+    const size_t item_size = plan.element_sizes[2];
+    const int64_t chunk_elements = dst->nb[0] == item_size ? dst->ne[0] : 1;
+    const size_t chunk_bytes = size_t(chunk_elements) * item_size;
+    for (int64_t index3 = 0; index3 < dst->ne[3]; ++index3) {
+        for (int64_t index2 = 0; index2 < dst->ne[2]; ++index2) {
+            for (int64_t index1 = 0; index1 < dst->ne[1]; ++index1) {
+                for (int64_t index0 = 0; index0 < dst->ne[0]; index0 += chunk_elements) {
+                    const size_t offset = index0 * dst->nb[0] + index1 * dst->nb[1] +
+                                          index2 * dst->nb[2] + index3 * dst->nb[3];
+                    if (!ggml_allspark_check(ctx.memcpy_async((char *) dst->data + offset,
+                            (const char *) temporary.data() + offset, chunk_bytes,
+                            rtMemcpyDeviceToDevice, ctx.stream), "rtMemcpyAsync D2D", ctx.device)) return false;
+                }
+            }
+        }
+    }
+    temporary.allow_release();
+    return true;
 }

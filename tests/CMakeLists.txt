@@ -186,6 +186,11 @@ if (GGML_ALLSPARK)
         target_include_directories(${TEST_TARGET} SYSTEM PRIVATE
             "${ALLSPARK_ACLIB_ROOT}/include"
             "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
+
+        add_executable(test-allspark-mul test-allspark-mul.cpp)
+        target_link_libraries(test-allspark-mul PRIVATE ggml ggml-allspark)
+        add_executable(test-allspark-sub test-allspark-sub.cpp)
+        target_link_libraries(test-allspark-sub PRIVATE ggml ggml-allspark)
     endif()
 endif()
 

@@ -36,7 +36,8 @@ struct ggml_allspark_tensor_layout {
  * @brief Holds layout information prepared for a binary element-wise operation.
  *
  * Layouts, types, element sizes and spans are ordered as src0, src1, dst.
- * The plan is prepared locally for each operator submission.
+ * Spans are calculated for ADD and are zero for other operations. The plan
+ * owns metadata only and lives until its operator has been submitted.
  */
 struct ggml_allspark_binary_plan {
     std::array<ggml_allspark_tensor_layout, 3> layouts;
