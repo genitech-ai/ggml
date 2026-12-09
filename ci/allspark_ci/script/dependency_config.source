@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+
+DEPENDENCY_CONFIG_FILE="${ALLSPARK_RUNTIME_VERSION_FILE:-${PROJECT_DIR}/script/depend_version}"
+
+dependency_config_get() {
+  local key="$1" mode="${2:-required}"
+  awk -v requested="$key" -v mode="$mode" '
+    /^[[:space:]]*(#|$)/ { next }
+    !/^[A-Z][A-Z0-9_]*="[^"]*"$/ {
+      print "Invalid dependency configuration at line " NR > "/dev/stderr"; invalid = 1; next
+    }
+    {
+      key = substr($0, 1, index($0, "=") - 1)
+      value = substr($0, length(key) + 3, length($0) - length(key) - 3)
+      if (seen[key]++) {
+        print "Duplicate dependency configuration key: " key > "/dev/stderr"; invalid = 1
+      }
+      if (value ~ /[$\\`]/) {
+        print "Invalid dependency configuration value: " key > "/dev/stderr"; invalid = 1
+      }
+      if (key == requested) { found = 1; result = value }
+    }
+    END {
+      if (invalid) exit 1
+      if (!found || (mode == "required" && result == "")) {
+        if (mode == "optional" && !found) exit 0
+        print "Missing " requested " in " FILENAME > "/dev/stderr"; exit 1
+      }
+      print result
+    }
+  ' "$DEPENDENCY_CONFIG_FILE"
+}
+
+dependency_verify_sha256() {
+  local archive="$1" expected="$2" actual
+  [[ -z "$expected" ]] && return 0
+  [[ "$expected" =~ ^[0-9a-fA-F]{64}$ ]] || {
+    echo "Invalid SHA256 for $archive" >&2
+    return 1
+  }
+
+  actual="$(sha256sum "$archive" | awk '{print $1}')"
+  [[ "${actual,,}" == "${expected,,}" ]] || {
+    echo "SHA256 mismatch for $archive: expected $expected, got $actual" >&2
+    return 1
+  }
+}
+
+dependency_require_sha256() {
+  local expected="$1" label="$2"
+  if [[ -z "$expected" ]]; then
+    if [[ "${ALLSPARK_RELEASE_STRICT_DEPS:-0}" == "1" ]]; then
+      echo "Missing expected SHA256 for $label in strict release mode" >&2
+      return 1
+    fi
+    echo "WARNING: no expected SHA256 for $label; package integrity is not verified" >&2
+  fi
+}
