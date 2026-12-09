@@ -77,6 +77,10 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
         case GGML_TYPE_F32:  return DataType::kFloat32;
         case GGML_TYPE_F16:  return DataType::kFloat16;
         case GGML_TYPE_BF16: return DataType::kBfloat16;
+        case GGML_TYPE_I8:   return DataType::kInt8;
+        case GGML_TYPE_I16:  return DataType::kInt16;
+        case GGML_TYPE_I32:  return DataType::kInt32;
+        case GGML_TYPE_I64:  return DataType::kInt64;
         default:             return DataType::kDefault;
     }
 }
@@ -84,15 +88,16 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
 /**
  * @brief Checks whether a tensor layout can be represented by ACLIB.
  *
- * Validates the byte span and element-aligned strides. Sorting axes by stride
- * allows permutations and gaps while rejecting overlapping logical elements.
+ * Validates the byte span and element-aligned strides. When overlap checking
+ * is requested, sorting axes allows permutations and gaps but rejects overlap.
  *
  * @param tensor The tensor metadata to inspect.
  * @param element_size The size of one scalar element in bytes.
  * @param span_bytes The output storage span in bytes.
+ * @param check_overlap Whether to apply ADD's existing overlap check.
  * @return True for a valid, nonempty layout, false otherwise.
  */
-static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t element_size, size_t & span_bytes) {
+static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t element_size, size_t & span_bytes, bool check_overlap) {
     if (!ggml_allspark_nbytes(tensor, span_bytes) || !span_bytes || span_bytes > INT64_MAX) {
         return false;
     }
@@ -103,6 +108,9 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
             tensor->ne[i] <= 0) {
             return false;
         }
+    }
+    if (!check_overlap) {
+        return true;
     }
     std::sort(axes.begin(), axes.end(), [tensor](int a, int b) { return tensor->nb[a] < tensor->nb[b]; });
     size_t span = element_size;
@@ -139,8 +147,12 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
         if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
             return false;
         }
+        if (tensor->op == GGML_OP_ADD && tensors[i]->type != GGML_TYPE_F32 &&
+            tensors[i]->type != GGML_TYPE_F16 && tensors[i]->type != GGML_TYPE_BF16) {
+            return false;
+        }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i])) {
+        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], tensor->op == GGML_OP_ADD)) {
             return false;
         }
     }
@@ -225,7 +237,7 @@ std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_to_aclib(const ggml_tenso
     }
     const size_t element_size = ggml_type_size(tensor->type);
     size_t span_bytes;
-    if (!ggml_allspark_valid_tensor(tensor, element_size, span_bytes) || !data || (uintptr_t) data % element_size) {
+    if (!ggml_allspark_valid_tensor(tensor, element_size, span_bytes, true) || !data || (uintptr_t) data % element_size) {
         throw std::invalid_argument("invalid AllSpark tensor storage");
     }
     ggml_allspark_tensor_layout layout;

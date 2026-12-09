@@ -126,6 +126,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
     switch (dst->op) {
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
+        case GGML_OP_MUL:
+            return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
+        case GGML_OP_SUB:
+            return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -926,8 +930,8 @@ static ggml_backend_buffer_type_t ggml_backend_allspark_device_get_buffer_type(g
 /**
  * @brief Checks whether an AllSpark device supports a ggml operation.
  *
- * Reports support by operation kind. The ADD execution path validates operand
- * types, layouts and device storage before submitting work.
+ * Checks binary operand descriptors and operation-specific layout restrictions.
+ * The ADD execution path retains its existing storage checks.
  *
  * @param dev The registered device.
  * @param op The operation to query.
@@ -950,6 +954,35 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_MUL:
+        case GGML_OP_SUB: {
+            ggml_allspark_binary_plan plan;
+            if (!ggml_allspark_prepare_binary(op, plan)) {
+                return false;
+            }
+            if (op->op == GGML_OP_MUL &&
+                (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op))) {
+                return false;
+            }
+            const ggml_type left = op->src[0]->type;
+            const ggml_type right = op->src[1]->type;
+            ggml_type common = left;
+            if (left != right) {
+                if (left == GGML_TYPE_F32 || right == GGML_TYPE_F32 ||
+                    (left == GGML_TYPE_F16 && right == GGML_TYPE_BF16) ||
+                    (left == GGML_TYPE_BF16 && right == GGML_TYPE_F16)) {
+                    common = GGML_TYPE_F32;
+                } else if (left == GGML_TYPE_F16 || right == GGML_TYPE_F16) {
+                    common = GGML_TYPE_F16;
+                } else if (left == GGML_TYPE_BF16 || right == GGML_TYPE_BF16) {
+                    common = GGML_TYPE_BF16;
+                } else {
+                    common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
+                }
+            }
+            return common == op->type;
+        }
 
         default:
             return false;

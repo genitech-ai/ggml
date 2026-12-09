@@ -220,13 +220,13 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Enqueues ACLIB ADD and retains its descriptors and workspace.
+ * @brief Enqueues an ACLIB binary operator and retains its descriptors and workspace.
  *
  * Workspace can be reused by later operations on this stream after submission.
  * The in-flight record owns the operator and its descriptors until completion.
  *
  * @param ctx The backend context owning the stream and temporary pool.
- * @param dst The ADD node used for diagnostics.
+ * @param dst The binary node used for diagnostics.
  * @param pending The operator and its bound descriptors, passed by ownership.
  * @return True on successful submission.
  *
@@ -271,6 +271,14 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
 }
 
 /**
+ * @brief Binds prepared binary operands to a new in-flight record.
+ * @param dst Destination node and its sources.
+ * @param plan Prepared operand descriptors.
+ * @return A record owning the descriptors until stream completion.
+ */
+static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
+
+/**
  * @brief Enqueues ACLIB addition directly into the destination tensor.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,
@@ -301,14 +309,7 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
         return false;
     }
 
-    auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->inputs = {
-        ggml_allspark_bind_aclib_tensor(plan.dtypes[0], src0->data, plan.layouts[0]),
-        ggml_allspark_bind_aclib_tensor(plan.dtypes[1], src1->data, plan.layouts[1]),
-    };
-    pending->outputs = {
-        ggml_allspark_bind_aclib_tensor(plan.dtypes[2], dst->data, plan.layouts[2]),
-    };
+    auto pending = ggml_allspark_bind_binary(dst, plan);
     if (inplace) {
         pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
@@ -316,5 +317,49 @@ bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
         pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
             allspark::aclib::AddAttrs(1.0), ctx.aclib);
     }
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Binds prepared binary operands to a new in-flight record.
+ * @param dst Destination node and its sources.
+ * @param plan Prepared operand descriptors.
+ * @return A record owning the descriptors until stream completion.
+ */
+static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {
+        ggml_allspark_bind_aclib_tensor(plan.dtypes[0], dst->src[0]->data, plan.layouts[0]),
+        ggml_allspark_bind_aclib_tensor(plan.dtypes[1], dst->src[1]->data, plan.layouts[1]),
+    };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(plan.dtypes[2], dst->data, plan.layouts[2]) };
+    return pending;
+}
+
+/**
+ * @brief Submits element-wise multiplication with ACLIB broadcasting.
+ * @param ctx Backend context owning the stream.
+ * @param dst Multiplication destination and sources.
+ * @param plan Prepared operand descriptors.
+ * @return True when queued, false on submission failure.
+ * @pre The binary wrapper prepared the operand layouts.
+ */
+bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
+    auto pending = ggml_allspark_bind_binary(dst, plan);
+    pending->op = std::make_unique<allspark::aclib::MulOp>(pending->inputs, pending->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits element-wise subtraction with alpha equal to one.
+ * @param ctx Backend context owning the stream.
+ * @param dst Subtraction destination and sources.
+ * @param plan Prepared operand descriptors including strides.
+ * @return True when queued, false on submission failure.
+ * @pre The binary wrapper prepared the operand layouts.
+ */
+bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
+    auto pending = ggml_allspark_bind_binary(dst, plan);
+    pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
