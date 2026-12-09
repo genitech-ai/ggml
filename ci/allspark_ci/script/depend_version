@@ -1,0 +1,56 @@
+############### AllSpark Runtime install config ##################
+ART_VERSION="develop"
+ART_VERSION_UBUNTU24="develop"
+ART_SUB_VERSION="newest"
+RUNTIME_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime"
+ART_SHA256=""
+ART_SHA256_UBUNTU24="2cc44c2c6cf78570ce9af56bb3cb6e32db118c55eb05450f5578078cf9f2f872"
+RUNTIME_X86_INFER_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime/release_v0.25.0/allspark-runtime_release_v0.25.0.mirage.newest.tar.gz"
+RUNTIME_X86_INFER_SHA256="f808e8aa2a4ddf9c55e2b3f2a2b5d9dbbb81a6eef214fe381b1de2290ee3486e"
+RUNTIME_AARCH64_ADK_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/allspark-runtime/release_v0.25.0/allspark-runtime_release_v0.25.0_adk.ubuntu24.newest.tar.gz"
+RUNTIME_AARCH64_ADK_SHA256=""
+
+############### ACLIB install config ##################
+# ACLIB_VERSION selects the package. ALLSPARK_ACLIB_VERSION overrides it.
+# debug: both builds -> <base>/debug/aclib-debug-<product>-ubuntu24.04-<arch>.tar.gz
+# develop: debug build  -> <base>/debug/aclib-debug-<product>-ubuntu24.04-<arch>.tar.gz
+#          release build -> <base>/develop/aclib-dev-<product>-ubuntu24.04-<arch>.tar.gz
+# <version>, e.g. 0.1.0, both builds:
+#          <base>/release/<version>/aclib-<version>-<product>-ubuntu24.04-<arch>.tar.gz
+# Product names use lowercase chip IDs: gx819x, gx819u, gx819c, gx815p, gx815e.
+ACLIB_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/aclib"
+ACLIB_VERSION="develop"
+ACLIB_GX815P_X86_RELEASE_SHA256="1e5478716fbdc516cd085827a245cb4d6006997e81722693146fe89d83cf2060"
+
+############### GCCL install config ##################
+GCCL_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/gccl/release_v0.1.1/gccl_release_v0.1.1.newest.tar.gz"
+GCCL_SHA256=""
+
+############### ESL install config ##################
+ESL_VERSION_V20="esl_v7_jarvis_v1.0"
+ESL_SUB_VERSION_V20="stable"
+ESL_SUB_VERSION_V20_UBUNTU24="stable"
+ESL_VERSION_V212="esl_v21.2_jarvis_v21.2"
+ESL_SUB_VERSION_V212="stable"
+ESL_SUB_VERSION_V212_UBUNTU24="stable"
+ESL_VERSION_V213="esl_v21.3_jarvis_v21.3"
+ESL_SUB_VERSION_V213="stable"
+ESL_SUB_VERSION_V213_UBUNTU24="stable"
+
+############### Simulator install config ##################
+SIM_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Depends/esl"
+SIM_VERSION_V20="esl_v7_jarvis_v1.0"
+SIM_SUB_VERSION_V20="stable"
+SIM_SUB_VERSION_V20_UBUNTU24="stable"
+SIM_SHA256_V20=""
+SIM_SHA256_V20_UBUNTU24=""
+SIM_VERSION_V212="esl_v21.2_jarvis_v21.2"
+SIM_SUB_VERSION_V212="stable"
+SIM_SUB_VERSION_V212_UBUNTU24="stable"
+SIM_SHA256_V212=""
+SIM_SHA256_V212_UBUNTU24="af284c8bf9a0477e9683733aaa3cc707f8b4b6f7882b50cc57a64e01a1d894ba"
+SIM_VERSION_V213="esl_v21.3_jarvis_v21.3"
+SIM_SUB_VERSION_V213="stable"
+SIM_SUB_VERSION_V213_UBUNTU24="stable"
+SIM_SHA256_V213=""
+SIM_SHA256_V213_UBUNTU24=""

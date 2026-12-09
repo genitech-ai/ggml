@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# Shared platform, chip, and ACLIB package selection for dependency install.
+# Source this file; it defines functions and does not export variables.
+
+allspark_normalize_platform() {
+  case "$1" in
+    x86_sim|x86_infer|aarch64) printf '%s\n' "$1" ;;
+    x86_64|amd64) printf '%s\n' x86_sim ;;
+    arm64) printf '%s\n' aarch64 ;;
+    *)
+      echo "Unsupported platform: $1 (expected x86_sim, x86_infer, or aarch64)" >&2
+      return 2
+      ;;
+  esac
+}
+
+allspark_aclib_product() {
+  local chip
+  case "$1" in
+    GX815[PE]|GX815[PE]_FPGA|GX819[XUC]|GX819[XUC]_FPGA)
+      chip="${1%_FPGA}"
+      printf '%s\n' "${chip,,}"
+      ;;
+    optimus_v20_NPU) printf '%s\n' gx819x ;;
+    *)
+      echo "Unsupported chip version: $1 (expected GX819X, GX819U, GX819C, GX815P, or GX815E)" >&2
+      return 2
+      ;;
+  esac
+}
+
+allspark_sim_for_chip() {
+  case "$1" in
+    GX815P|GX815P_FPGA) printf '%s\n' v21.2 ;;
+    GX819X|GX819X_FPGA|optimus_v20_NPU) printf '%s\n' v20 ;;
+    GX815E|GX815E_FPGA) printf '%s\n' v21.3 ;;
+    *)
+      echo "No default simulator for $1 (configured for GX819X, GX815P, and GX815E)" >&2
+      return 2
+      ;;
+  esac
+}
+
+allspark_sim_dirname() {
+  case "$1" in
+    v20) printf '%s\n' sim_v20 ;;
+    v21.2) printf '%s\n' sim_v21_2 ;;
+    v21.3) printf '%s\n' sim_v21_3 ;;
+    none) printf '\n' ;;
+    *)
+      echo "Unsupported simulator selection: $1" >&2
+      return 2
+      ;;
+  esac
+}
+
+allspark_aclib_arch() {
+  case "$1" in
+    x86_sim|x86_infer|x86_64|amd64) printf '%s\n' x86_64 ;;
+    aarch64|arm64) printf '%s\n' aarch64 ;;
+    *)
+      echo "Unsupported platform: $1" >&2
+      return 2
+      ;;
+  esac
+}
+
+# ACLIB_VERSION=debug: both build modes -> debug/aclib-debug-<product>-...
+# ACLIB_VERSION=develop:
+#   debug   -> debug/aclib-debug-<product>-...
+#   release -> develop/aclib-dev-<product>-...
+# ACLIB_VERSION=<version> (both build modes) -> release/<version>/aclib-<version>-<product>-...
+allspark_aclib_version() {
+  if [[ -n "${ALLSPARK_ACLIB_VERSION:-}" ]]; then
+    printf '%s\n' "$ALLSPARK_ACLIB_VERSION"
+    return 0
+  fi
+  dependency_config_get ACLIB_VERSION
+}
+
+allspark_aclib_url() {
+  local platform="$1" npu="$2" build_mode="${3:-${ALLSPARK_BUILD_MODE:-release}}"
+  local arch product base version
+  arch="$(allspark_aclib_arch "$platform")" || return $?
+  product="$(allspark_aclib_product "$npu")" || return $?
+  base="$(dependency_config_get ACLIB_BASE_URL)"
+  version="$(allspark_aclib_version)" || return $?
+  [[ -n "$version" ]] || { echo "ACLIB_VERSION is empty" >&2; return 2; }
+  case "$version" in
+    debug)
+      printf '%s/debug/aclib-debug-%s-ubuntu24.04-%s.tar.gz\n' "$base" "$product" "$arch"
+      ;;
+    develop)
+      case "$build_mode" in
+        debug)
+          printf '%s/debug/aclib-debug-%s-ubuntu24.04-%s.tar.gz\n' "$base" "$product" "$arch"
+          ;;
+        release)
+          printf '%s/develop/aclib-dev-%s-ubuntu24.04-%s.tar.gz\n' "$base" "$product" "$arch"
+          ;;
+        *)
+          echo "Unsupported build mode: $build_mode (debug|release)" >&2
+          return 2
+          ;;
+      esac
+      ;;
+    *)
+      printf '%s/release/%s/aclib-%s-%s-ubuntu24.04-%s.tar.gz\n' \
+        "$base" "$version" "$version" "$product" "$arch"
+      ;;
+  esac
+}
+
+# Write a sourceable environment for the platform that was just installed.
+# SIM is recorded only for x86_sim. The file unsets ALLSPARK_USE_INFER_RUNTIME.
+write_allspark_env_source() {
+  local platform="$1" npu="$2" runtime_root="$3" aclib_root="$4"
+  local sim_home="${5:-}"
+  local dest="${6:-${ALLSPARK_DEPENDENCY_ROOT:-${PROJECT_DIR}/.deps}/allspark_env.source}"
+  local aclib_arch aclib_libdir
+  platform="$(allspark_normalize_platform "$platform")" || return $?
+  aclib_arch="$(allspark_aclib_arch "$platform")" || return $?
+  if [[ "$aclib_arch" == "aarch64" ]]; then
+    aclib_libdir="lib/aarch64"
+  else
+    aclib_libdir="lib/x86"
+  fi
+  if [[ "$platform" != "x86_sim" ]]; then
+    sim_home=""
+  fi
+  mkdir -p "$(dirname "$dest")"
+  cat > "$dest" <<EOF
+#!/usr/bin/env bash
+# Generated for platform ${platform}, chip ${npu}.
+# Usage: source $(printf '%q' "$dest")
+unset ALLSPARK_USE_INFER_RUNTIME
+export ALLSPARK_PLATFORM=$(printf '%q' "$platform")
+export TARGET_NPU_VERSION=$(printf '%q' "$npu")
+export ALLSPARK_RUNTIME_ROOT=$(printf '%q' "$runtime_root")
+export ALLSPARK_INCLUDE_DIR="\$ALLSPARK_RUNTIME_ROOT/output/inc"
+export ALLSPARK_ACLIB_ROOT=$(printf '%q' "$aclib_root")
+EOF
+  if [[ -n "$sim_home" ]]; then
+    cat >> "$dest" <<EOF
+export ALLSPARK_SIM_HOME=$(printf '%q' "$sim_home")
+case "\${ALLSPARK_SIM_HOME##*/}" in
+  sim_v20) export SIM_V20_HOME="\$ALLSPARK_SIM_HOME" ;;
+  sim_v21_2) export SIM_V212_HOME="\$ALLSPARK_SIM_HOME" ;;
+  sim_v21_3) export SIM_V213_HOME="\$ALLSPARK_SIM_HOME" ;;
+esac
+EOF
+  else
+    printf 'unset ALLSPARK_SIM_HOME\n' >> "$dest"
+  fi
+  cat >> "$dest" <<EOF
+_ALLSPARK_LD=()
+if [[ -d "\$ALLSPARK_RUNTIME_ROOT/output/3rdparty" ]]; then
+  while IFS= read -r _libdir; do
+    _ALLSPARK_LD+=("\$_libdir")
+  done < <(find "\$ALLSPARK_RUNTIME_ROOT/output/3rdparty" -type d -name lib -print)
+fi
+_ALLSPARK_LD+=("\$ALLSPARK_RUNTIME_ROOT/output/lib")
+if [[ -d "\$ALLSPARK_ACLIB_ROOT/${aclib_libdir}" ]]; then
+  _ALLSPARK_LD+=("\$ALLSPARK_ACLIB_ROOT/${aclib_libdir}")
+fi
+EOF
+  if [[ -n "$sim_home" ]]; then
+    printf '[[ -d "$ALLSPARK_SIM_HOME/lib" ]] && _ALLSPARK_LD+=("$ALLSPARK_SIM_HOME/lib")\n' >> "$dest"
+  fi
+  cat >> "$dest" <<'EOF'
+_joined="$(IFS=:; printf '%s' "${_ALLSPARK_LD[*]}")"
+export LD_LIBRARY_PATH="${_joined}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+unset _ALLSPARK_LD _libdir _joined
+EOF
+  if [[ "$platform" == "x86_infer" ]]; then
+    cat >> "$dest" <<'EOF'
+if [[ -f /usr/local/idk/lib/libnxc2c-pcie.so ]]; then
+  export LD_PRELOAD="/usr/local/idk/lib/libnxc2c-pcie.so${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
+EOF
+  fi
+  local gccl_lib="${ALLSPARK_GCCL_ROOT:-${ALLSPARK_DEPENDENCY_ROOT:-${PROJECT_DIR}/.deps}/gccl}/host/lib/libgccl.so"
+  if [[ -f "$gccl_lib" ]]; then
+    printf 'export ALLSPARK_GCCL_LIB=%q\n' "$gccl_lib" >> "$dest"
+  fi
+  printf '%s\n' "$dest"
+}
