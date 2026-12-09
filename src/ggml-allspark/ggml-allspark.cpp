@@ -126,6 +126,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
     switch (dst->op) {
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
+        case GGML_OP_MUL:
+            return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
+        case GGML_OP_SUB:
+            return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -950,6 +954,26 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_MUL:
+        case GGML_OP_SUB: {
+            ggml_allspark_binary_plan plan;
+            if (!ggml_allspark_prepare_binary(op, plan)) {
+                return false;
+            }
+            if (op->op == GGML_OP_MUL &&
+                (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op))) {
+                return false;
+            }
+            const auto a = op->src[0]->type;
+            const auto b = op->src[1]->type;
+            const bool a_float = a == GGML_TYPE_F32 || a == GGML_TYPE_F16 || a == GGML_TYPE_BF16;
+            const bool b_float = b == GGML_TYPE_F32 || b == GGML_TYPE_F16 || b == GGML_TYPE_BF16;
+            const auto promoted = a == b ? a :
+                a_float && b_float ? GGML_TYPE_F32 :
+                a_float ? a : b_float ? b : (a > b ? a : b);
+            return op->type == promoted && (op->op != GGML_OP_MUL || plan.layouts[0].rank <= 8);
+        }
 
         default:
             return false;

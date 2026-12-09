@@ -61,12 +61,12 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 /**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
- * Maps each operand's floating-point type independently.
+ * Maps each operand's supported scalar type independently.
  * Src1 must repeat to src0, and dst must have the shape of src0.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan, usable only on success.
- * @return True if the layouts are valid. Storage is checked at submission.
+ * @return True if the layouts are representable.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan);
 

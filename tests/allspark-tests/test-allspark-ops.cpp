@@ -750,9 +750,9 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
         graph.a->data = nullptr;
         expected_error = "invalid storage for src0";
     } else if (strcmp(name, "unsupported") == 0) {
-        auto * sub = ggml_sub(graph.ctx.get(), graph.y, graph.b);
-        ggml_build_forward_expand(graph.graph, sub);
-        expected_error = "unsupported operation SUB";
+        auto * unsupported = ggml_sqr(graph.ctx.get(), graph.y);
+        ggml_build_forward_expand(graph.graph, unsupported);
+        expected_error = "unsupported operation SQR";
         expected_inflight = 1;
     } else if (strcmp(name, "overlap") == 0) {
         graph.y->data = graph.b->data;

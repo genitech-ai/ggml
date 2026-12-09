@@ -77,6 +77,10 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
         case GGML_TYPE_F32:  return DataType::kFloat32;
         case GGML_TYPE_F16:  return DataType::kFloat16;
         case GGML_TYPE_BF16: return DataType::kBfloat16;
+        case GGML_TYPE_I8:   return DataType::kInt8;
+        case GGML_TYPE_I16:  return DataType::kInt16;
+        case GGML_TYPE_I32:  return DataType::kInt32;
+        case GGML_TYPE_I64:  return DataType::kInt64;
         default:             return DataType::kDefault;
     }
 }
@@ -140,8 +144,22 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i])) {
-            return false;
+        if (tensor->op == GGML_OP_ADD) {
+            if ((tensors[i]->type != GGML_TYPE_F32 && tensors[i]->type != GGML_TYPE_F16 &&
+                 tensors[i]->type != GGML_TYPE_BF16) ||
+                !ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i])) {
+                return false;
+            }
+        } else {
+            if (!ggml_allspark_nbytes(tensors[i], plan.span_bytes[i]) || !plan.span_bytes[i]) {
+                return false;
+            }
+            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                if (tensors[i]->nb[axis] % plan.element_sizes[i] ||
+                    tensors[i]->nb[axis] / plan.element_sizes[i] > INT64_MAX) {
+                    return false;
+                }
+            }
         }
     }
     if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a)) {
