@@ -1,7 +1,6 @@
 """Freeze the AllSpark build handoff and execute the ggml test plan."""
 
 import argparse
-import fcntl
 import hashlib
 import json
 import os
@@ -163,6 +162,7 @@ def runtime_environment(args, payload):
     libraries = payload / "lib"
     expected = {}
     if args.target == "infer":
+        env.pop("SET_CCA_KERNELBUFFER_SIZE", None)
         runtime = args.idk / "lib"
         paths = [runtime, libraries]
         expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
@@ -258,6 +258,17 @@ def test(args):
               "attempt": attempt.name, "cases": []}
     try:
         result["cases"] = [dict(case, status="NOT_RUN") for case in plan(args.timeout)]
+        if args.target == "infer":
+            card_config = {}
+            if args.card_config and args.card_config.is_file():
+                card_config = json.loads(args.card_config.read_text())
+                if not isinstance(card_config, dict):
+                    raise RunError("invalid Device Runtime preflight report")
+                result["card_config"] = card_config
+            if args.card_preflight_error:
+                raise RunError(card_config.get("error") or args.card_preflight_error)
+            if card_config.get("verified") is not True or card_config.get("after_mib") != 256:
+                raise RunError("Infer Test requires Device Runtime preflight from run_infer.sh")
         manifest = verify(args)
         result["payload_sha256"] = manifest["payload_sha256"]
         result["source_mode"] = manifest.get("source_mode", "checkout")
@@ -266,15 +277,6 @@ def test(args):
             payload = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="payload-", dir=args.run_dir)))
             with tarfile.open(args.run_dir / "payload.tgz", "r:gz") as archive:
                 archive.extractall(payload, filter="data")
-            if args.target == "infer":
-                if not args.card_lock or not args.card_lock.is_absolute():
-                    raise RunError("set ALLSPARK_CARD_LOCK to the shared lock file for this physical card")
-                lock = cleanup.enter_context(args.card_lock.open("a"))
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise RunError(f"card is busy: {args.card_lock}") from error
-
             env, expected = runtime_environment(args, payload)
             if args.target == "infer":
                 host_runtime = {name: path for name, path in expected.items() if name != "libop.so"}
@@ -307,7 +309,8 @@ def main():
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--stage", type=Path)
     parser.add_argument("--idk", type=Path)
-    parser.add_argument("--card-lock", type=Path)
+    parser.add_argument("--card-config", type=Path)
+    parser.add_argument("--card-preflight-error")
     parser.add_argument("--manifest-sha256")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, cancel)

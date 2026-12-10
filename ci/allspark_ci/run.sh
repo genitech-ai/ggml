@@ -88,11 +88,20 @@ run_id=${ALLSPARK_RUN_ID:-$target-${run_directory_hash%% *}}
 timeout=${ALLSPARK_CASE_TIMEOUT:-600}
 timeout=${timeout%s}
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || fail "ALLSPARK_CASE_TIMEOUT must be a positive number of seconds"
+
+infer_test() {
+    export ALLSPARK_EXPECTED_COMMIT="$commit" ALLSPARK_RUN_ID="$run_id" ALLSPARK_SOURCE_MODE="$source_mode"
+    exec bash "$here/run_infer.sh" test --run-dir "$run_dir"
+}
+
+if [[ "$action" == test && "$target" == infer && -z "${ALLSPARK_CARD_CONFIG_REPORT:-}" ]]; then
+    infer_test
+fi
 runner=(python3 -B "$here/runner.py")
 contract=(--target "$target" --run-dir "$run_dir" --commit "$commit" --run-id "$run_id"
           --timeout "$timeout" --idk "$idk")
 [[ -z "${ALLSPARK_PREPARED_SHA256:-}" ]] || contract+=(--manifest-sha256 "$ALLSPARK_PREPARED_SHA256")
-[[ -z "${ALLSPARK_CARD_LOCK:-}" ]] || contract+=(--card-lock "$ALLSPARK_CARD_LOCK")
+[[ -z "${ALLSPARK_CARD_CONFIG_REPORT:-}" ]] || contract+=(--card-config "$ALLSPARK_CARD_CONFIG_REPORT")
 
 # A run directory belongs to one job. Serialize local retries and invalidate
 # an old handoff before starting a new build.
@@ -176,5 +185,11 @@ build_payload() (
 case "$action" in
     build) build_payload > >(tee "$run_dir/build.log") 2>&1 ;;
     verify|test) exec "${runner[@]}" "$action" "${contract[@]}" ;;
-    all) build_payload > >(tee "$run_dir/build.log") 2>&1; exec "${runner[@]}" test "${contract[@]}" ;;
+    all)
+        build_payload > >(tee "$run_dir/build.log") 2>&1
+        if [[ "$target" == infer ]]; then
+            exec 9>&-
+            infer_test
+        fi
+        exec "${runner[@]}" test "${contract[@]}" ;;
 esac
