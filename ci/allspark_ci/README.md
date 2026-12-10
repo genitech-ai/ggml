@@ -1,11 +1,12 @@
 # GX815P AllSpark CI
 
-基于 `company/main` 的 GX815P 后端，在 x86-64 Ubuntu 24.04 runner 上运行。构建需要 Bash、Git、CMake、C/C++ 工具链、Python 3.12、binutils、curl、tar 和标准 Linux 工具。SIM 与推理卡复用同一组 ggml 测试目标。
+基于 `company/main` 的 GX815P 后端，在 x86-64 Ubuntu 24.04 runner 上运行。构建需要 Bash、Git、CMake、C/C++ 工具链、Python 3.12、binutils、curl、tar 和标准 Linux 工具。SIM、推理卡和 ASIC 复用同一组 ggml 测试目标。
 
 | 目标 | 构建依赖 | 测试依赖 |
 | --- | --- | --- |
 | SIM | GX815P ACLib、SIM Runtime、SIM v21.2 | 交接包提供 ACLib、SIM Runtime 和 SIM v21.2 |
 | 推理卡 | GX815P ACLib、Mirage PCIe SDK | 交接包提供 ACLib。Host IDK 提供 Runtime、inference API 和 PCIe 用户态库 |
+| ASIC | AArch64 ADK 工具链、ADK Runtime SDK、GX815P AArch64 ACLib | 交接包提供 ACLib。A-core 提供板载 Runtime、inference API 和 NXMAP |
 
 ## Jenkins
 
@@ -80,7 +81,7 @@ Test 报告的 `card_config` 包含卡、chip 和读回结果。专用卡还记�
 
 ## 必跑用例与报告
 
-SIM 和推理卡 CI 自动构建、打包并运行 `tests/allspark-tests/` 下的每个 `.cpp` 测试。每个源文件应包含独立的 `main()`，可执行文件与源文件同名，去掉 `.cpp` 后缀。新增测试文件会自动进入 CI 清单。
+SIM、推理卡和 ASIC CI 自动构建、打包并运行 `tests/allspark-tests/` 下的每个 `.cpp` 测试。每个源文件应包含独立的 `main()`，可执行文件与源文件同名，去掉 `.cpp` 后缀。新增测试文件会自动进入 CI 清单。
 
 - `test-allspark` 检查后端注册和设备初始化。
 - `test-allspark-add` 跑 ADD 专项，覆盖 CPU 对照、广播、原地计算、内存重叠和非法操作数。
@@ -100,3 +101,51 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 安装脚本生成的 `allspark_env.source` 通过 `ALLSPARK_RUNTIME_ROOT` 指向包含 `output/` 的安装目录。存在 GCCL 库时，通过 `ALLSPARK_GCCL_LIB` 记录其路径。
 
 `ALLSPARK_DEPENDENCY_CACHE_DIR` 保存按摘要归档的 SIM Runtime，并可复用模拟器和推理卡 Runtime 归档。通过 `ALLSPARK_ACLIB_TARBALL` 可指定本地 ACLib 归档，显式设置 `ALLSPARK_ACLIB_SHA256` 可固定其摘要。`ALLSPARK_RUNTIME_VERSION_FILE` 可指定另一份依赖配置，例如为 SIM v21.2 提供期望的归档摘要。
+
+## ASIC 板端 CI
+
+`run_asic.sh` 在构建机生成 AArch64 交接包，经上位机 NFS 部署，由 N93P A-core 原生运行。Build 使用 ADK Runtime SDK 和 AArch64 ACLib。Test 使用板载 `/usr/local/lib` 的 Runtime、inference API、NXMAP 以及交接包里的 ACLib。
+
+```bash
+export ALLSPARK_ASIC_TOOLCHAIN_FILE=/path/to/adk-aarch64.cmake
+export ALLSPARK_ASIC_CONFIG=/path/to/asic-boards.json
+export ALLSPARK_ASIC_BOARD=p1a
+bash ci/allspark_ci/run_asic.sh
+```
+
+工具链文件需设置 AArch64/Linux、目标编译器和板卡匹配的 sysroot。ASIC Build 使用 CMake 3.24 及以上版本。通过 `bash ci/allspark_ci/run.sh config --target asic` 查看选包结果。`GX815P_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256` 可固定下载包的摘要。
+
+板卡配置使用 SSH alias 或已配置的 `user@host`。上位机和 A-core 上的两个路径需指向同一个预置 NFS 共享目录，且允许传输账户及板端账户写入对应的运行和结果目录。SSH 使用当前账号的配置和已配置的认证。该板端账户需要 Python 3.12、`ldd`、`fuser`、`findmnt`，并能访问 NPU 和读取 `dmesg`。
+
+```json
+{
+  "p1a": {
+    "jenkins_resource": "site-n93p-p1a",
+    "host_ssh": "asic-upper-p1a",
+    "board_ssh": "asic-acore-p1a",
+    "host_runs_root": "/srv/nfs/ggml-asic/runs",
+    "board_runs_root": "/mnt/ggml-asic/runs",
+    "runtime_lib_dir": "/usr/local/lib",
+    "npu_device": "/dev/nnp0",
+    "kernelbuffer_policy": "check"
+  }
+}
+```
+
+共享板默认只读检查各用例实际选中的 kernel buffer profile。板端通过环境变量选 profile 时，在配置中填写 `profile_env`。仅专用板可配置 `"dedicated": true` 和 `"kernelbuffer_policy": "apply"`，允许持锁备份后把各 profile 更新到 256 MiB。配置 `runtime_log` 指向板端 Runtime 日志的绝对路径，可额外捕获该文件在本轮新增的记录。若站点固定了板载库版本，可在 `runtime_sha256` 中按动态链接器实际解析的库名配置预期 SHA-256，例如以 `libruntime.so` 或 `libnxmap.so.1.0` 为键。默认记录板载库路径和实收摘要。
+
+Jenkins 可独立构建和测试。Build 阶段保存 `payload.tgz`、`prepared.json` 和 Build 输出的 manifest SHA-256。Test 阶段使用站点分配的同板 Jenkins 资源锁，恢复产物，在同提交的 checkout 执行 Test，并发布 `results/junit.xml`、归档 `results/` 和控制台日志。A-core 上还会与 PyTorch runner 共用本地板锁。
+
+```bash
+# Build agent
+export ALLSPARK_RUN_ID=asic-build-123
+export ALLSPARK_EXPECTED_COMMIT="$(git rev-parse HEAD)"
+ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run.sh build --target asic --run-dir "$RUN_DIR"
+sha256sum "$RUN_DIR/prepared.json"
+
+# Test agent, with ALLSPARK_RUN_ID and ALLSPARK_EXPECTED_COMMIT from Build
+export ALLSPARK_PREPARED_SHA256="$BUILD_MANIFEST_SHA256"
+bash ci/allspark_ci/run_asic.sh test --run-dir "$RUN_DIR"
+```
+
+一键运行的输出位于 `out/allspark-asic/manual.*/`。Build 日志为 `ci-run/build.log`，Test 控制台为 `test-console.log`，设备侧证据保存在 `ci-run/results/attempt-*/results/board/`。共用交接摘要会在控制端和解包前分别核验。SSH 中断且无终态报告时，先从本轮 `remote_run` 核对板端结束状态，板端依靠本地设备锁和用例超时限制并发与残留任务。

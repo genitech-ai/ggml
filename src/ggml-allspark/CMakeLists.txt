@@ -24,7 +24,8 @@ find_path(ALLSPARK_RUNTIME_INCLUDE_DIR
     NAMES rt/interface_device.h
     HINTS "${ALLSPARK_RUNTIME_ROOT}"
     PATH_SUFFIXES include/runtime_api include/cca/include include inc/cca/include
-    NO_DEFAULT_PATH)
+    NO_DEFAULT_PATH
+    NO_CMAKE_FIND_ROOT_PATH)
 mark_as_advanced(ALLSPARK_RUNTIME_INCLUDE_DIR)
 if (NOT ALLSPARK_RUNTIME_INCLUDE_DIR)
     message(FATAL_ERROR "AllSpark: Runtime headers not found under ${ALLSPARK_RUNTIME_ROOT}; expected include/runtime_api, include/cca/include, include or inc/cca/include")

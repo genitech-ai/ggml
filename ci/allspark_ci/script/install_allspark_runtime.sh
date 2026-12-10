@@ -466,7 +466,9 @@ install_adk_runtime() {
   archive="$(cache_archive "$url" "$package_name" "$expected")"
   if [[ -f "$RUNTIME_ROOT/output/lib/libruntime.so" ]]; then
     local allow_external=0
-    [[ "$RUNTIME_ROOT" == "$CANONICAL_RUNTIME_ROOT" ]] || allow_external=1
+    if [[ "${ALLSPARK_CI_ASIC_RUNTIME:-0}" != 1 && "$RUNTIME_ROOT" != "$CANONICAL_RUNTIME_ROOT" ]]; then
+      allow_external=1
+    fi
     [[ "$allow_external" == 1 ]] || dependency_require_sha256 "$expected" "aarch64 Runtime"
     verify_installed_source "$RUNTIME_ROOT" "$url" "$expected" "output/lib/libruntime.so" "$allow_external"
     return

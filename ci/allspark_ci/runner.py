@@ -64,19 +64,27 @@ def plan(timeout):
     return cases
 
 
-def check_elf(path):
+def check_elf(path, arch="x86_64"):
     with path.open("rb") as stream:
         header = stream.read(20)
-    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-        raise RunError(f"expected x86-64 ELF: {path}")
+    machine = {"x86_64": b"\x3e\x00", "aarch64": b"\xb7\x00"}[arch]
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != machine:
+        raise RunError(f"expected {arch} ELF: {path}")
 
 
 def prepare(args):
     stage = args.stage
     cases = plan(args.timeout)
+    arch = "aarch64" if args.target == "asic" else "x86_64"
     for case in cases:
-        check_elf(stage / "bin" / case["argv"][0])
-    check_elf(stage / "lib/libop.so")
+        check_elf(stage / "bin" / case["argv"][0], arch)
+    check_elf(stage / "lib/libop.so", arch)
+    if args.target == "asic":
+        for library in (stage / "lib").iterdir():
+            if re.match(r"lib(?:runtime|inference_api|nxmap|nxc2c-pcie|jarvis)\.so", library.name):
+                raise RunError(f"board-provided library must stay out of payload: {library}")
+            if ".so" in library.name:
+                check_elf(library, arch)
 
     def archive_member(member):
         if member.name.removeprefix("./") in SIM_SOURCE_LINKS and member.issym() and member.linkname.startswith("/"):
@@ -104,12 +112,16 @@ def prepare(args):
             for name in sorted(stage.glob("*-source.tsv"))
         },
     }
+    if args.target == "asic":
+        manifest["arch"] = arch
     write_json(args.run_dir / "prepared.json", manifest)
     print(f"PREPARED {args.target} {args.commit} {args.run_id}", flush=True)
 
 
 def verify(args):
     descriptor = args.run_dir / "prepared.json"
+    if args.target == "asic" and not args.manifest_sha256:
+        raise RunError("ASIC Test requires the prepared.json SHA-256 from Build")
     if args.manifest_sha256 and digest(descriptor) != args.manifest_sha256:
         raise RunError("prepared.json SHA-256 does not match the Build stage output")
     manifest = json.loads(descriptor.read_text())
@@ -118,6 +130,8 @@ def verify(args):
     for field, expected in (("target", args.target), ("commit", args.commit), ("run_id", args.run_id)):
         if manifest.get(field) != expected:
             raise RunError(f"prepared {field} does not match this Test stage")
+    if args.target == "asic" and manifest.get("arch") != "aarch64":
+        raise RunError("invalid ASIC payload architecture")
     cases = manifest.get("cases")
     if not isinstance(cases, list) or not cases or not isinstance(cases[0], dict):
         raise RunError("missing frozen test plan")
@@ -127,7 +141,7 @@ def verify(args):
     payload = args.run_dir / "payload.tgz"
     if not payload.is_file():
         raise RunError(f"missing Build payload: {payload}")
-    if args.target == "infer" and digest(payload) != manifest.get("payload_sha256"):
+    if args.target in {"infer", "asic"} and digest(payload) != manifest.get("payload_sha256"):
         raise RunError("payload.tgz SHA-256 does not match prepared.json")
     return manifest
 
@@ -136,8 +150,9 @@ def cancel(signum, _frame):
     raise Cancelled(signal.Signals(signum).name)
 
 
-def run_command(argv, cwd, env, stdout, stderr, timeout):
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True) as process:
+def run_command(argv, cwd, env, stdout, stderr, timeout, stdin=None):
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                          start_new_session=True) as process:
         try:
             return process.wait(timeout=timeout)
         except (subprocess.TimeoutExpired, Cancelled):
@@ -181,8 +196,8 @@ def runtime_environment(args, payload):
     return env, expected
 
 
-def check_infer_bindings(program, attempt, env, expected):
-    check_elf(program)
+def check_bindings(program, attempt, env, expected, arch="x86_64"):
+    check_elf(program, arch)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
         status = run_command(["ldd", "-r", program], attempt, env, output, subprocess.STDOUT, 60)
@@ -194,7 +209,13 @@ def check_infer_bindings(program, attempt, env, expected):
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
             raise RunError(f"{program.name} did not resolve {name} to {path}; see {log}")
-    if re.search(r"libjarvis\.so", text):
+    return bindings
+
+
+def check_infer_bindings(program, attempt, env, expected):
+    bindings = check_bindings(program, attempt, env, expected)
+    log = attempt / f"{program.name}.ldd"
+    if any(name.startswith("libjarvis.so") for name in bindings):
         raise RunError(f"unexpected simulator dependency in PCIe mode: {log}")
     pcie = {name: Path(path) for name, path in bindings.items() if re.fullmatch(r"libnxc2c-pcie\.so(?:\..+)?", name)}
     host_lib = expected["libruntime.so"].parent
@@ -212,7 +233,7 @@ def run_case(case, program, attempt, env, target):
         if status:
             case.update(status="TEST_FAIL", exit_code=status, message=f"process exited {status}")
             return
-        if target == "infer":
+        if target in {"infer", "asic"}:
             for path in (log, log.with_suffix(".stderr.log")):
                 with path.open(errors="replace") as stream:
                     if any(re.search(r"RegisterFatBin(?:ary)?.*(?:fail|rtError=10000)", line, re.IGNORECASE)
@@ -301,7 +322,7 @@ def test(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("targets", "prepare", "verify", "test"))
-    parser.add_argument("--target", choices=("sim", "infer"), required=True)
+    parser.add_argument("--target", choices=("sim", "infer", "asic"), required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--source-mode", choices=("checkout", "worktree"), default="checkout")
@@ -325,6 +346,8 @@ def main():
             verify(args)
             print(f"Verified {args.target} {args.commit} {args.run_id}")
         else:
+            if args.target == "asic":
+                raise RunError("use run_asic.sh to start board tests")
             return test(args)
     except Cancelled:
         return 130
