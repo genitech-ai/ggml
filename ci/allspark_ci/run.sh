@@ -176,6 +176,7 @@ build_payload() (
             sdk_links+=" $link_flag"
         done
         cmake_flags+=("-DCMAKE_TOOLCHAIN_FILE=$toolchain" "-DGGML_OPENMP=OFF"
+            "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=$installer/asic_find_root.cmake"
             "-DCMAKE_EXE_LINKER_FLAGS=$sdk_links" "-DCMAKE_SHARED_LINKER_FLAGS=$sdk_links")
         # CMake caches compiler and sysroot from the first configure.
         # A retry may select a different toolchain or sysroot.
