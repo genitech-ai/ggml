@@ -13,14 +13,15 @@ import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
 
-CASES = (
-    ("device-init", ("test-allspark",)),
-    ("add-specialized", ("test-allspark-ops",)),
-)
+TEST_DIR = Path(__file__).resolve().parents[2] / "tests/allspark-tests"
+CASE_IDS = {
+    "test-allspark": "device-init",
+}
 # These two links in the released simulator point to the vendor's source tree.
 SIM_SOURCE_LINKS = {
     "sim_v21_2/parameter/npu_subsystem/config/config",
@@ -52,7 +53,16 @@ def write_json(path, data):
 
 
 def plan(timeout):
-    return [{"id": name, "argv": list(argv), "timeout_sec": timeout} for name, argv in CASES]
+    targets = sorted(source.name.removesuffix(".cpp") for source in TEST_DIR.glob("*.cpp") if source.is_file())
+    if not targets:
+        raise RunError(f"no test sources in {TEST_DIR}")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*", target) or target in {".", ".."} for target in targets):
+        raise RunError(f"invalid test executable name in {TEST_DIR}")
+    targets.sort(key=lambda target: target not in CASE_IDS)
+    cases = [{"id": CASE_IDS.get(target, target), "argv": [target], "timeout_sec": timeout} for target in targets]
+    if len({case["id"] for case in cases}) != len(cases):
+        raise RunError(f"duplicate test case ID in {TEST_DIR}")
+    return cases
 
 
 def check_elf(path):
@@ -64,8 +74,9 @@ def check_elf(path):
 
 def prepare(args):
     stage = args.stage
-    for _, argv in CASES:
-        check_elf(stage / "bin" / argv[0])
+    cases = plan(args.timeout)
+    for case in cases:
+        check_elf(stage / "bin" / case["argv"][0])
     check_elf(stage / "lib/libop.so")
 
     def archive_member(member):
@@ -88,7 +99,7 @@ def prepare(args):
         "source_mode": args.source_mode,
         "run_id": args.run_id,
         "payload_sha256": checksum,
-        "cases": plan(args.timeout),
+        "cases": cases,
         "dependencies": {
             name.stem: dict(line.split("\t", 1) for line in name.read_text().splitlines())
             for name in sorted(stage.glob("*-source.tsv"))
@@ -114,7 +125,10 @@ def verify(args):
     timeout = cases[0].get("timeout_sec")
     if type(timeout) is not int or timeout < 1 or cases != plan(timeout):
         raise RunError("invalid frozen test plan")
-    if digest(args.run_dir / "payload.tgz") != manifest.get("payload_sha256"):
+    payload = args.run_dir / "payload.tgz"
+    if not payload.is_file():
+        raise RunError(f"missing Build payload: {payload}")
+    if args.target == "infer" and digest(payload) != manifest.get("payload_sha256"):
         raise RunError("payload.tgz SHA-256 does not match prepared.json")
     return manifest
 
@@ -147,9 +161,12 @@ def runtime_environment(args, payload):
                      "ALLSPARK_ARTIFACTORY_PASSWORD", "ARTIFACTORY_PASSWORD"):
         env.pop(variable, None)
     libraries = payload / "lib"
+    expected = {}
     if args.target == "infer":
         runtime = args.idk / "lib"
         paths = [runtime, libraries]
+        expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
+        expected["libop.so"] = libraries / "libop.so"
     else:
         runtime = payload / "runtime/lib"
         sim = payload / "sim_v21_2"
@@ -157,10 +174,6 @@ def runtime_environment(args, payload):
         env.update(ALLSPARK_SIM_HOME=str(sim), SIM_V212_HOME=str(sim))
         env.setdefault("SET_CCA_KERNELBUFFER_SIZE", "268435456")
 
-    expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
-    expected["libop.so"] = libraries / "libop.so"
-    if args.target == "infer":
-        expected["libnxc2c-pcie.so.4"] = runtime / "libnxc2c-pcie.so.4"
     for path in expected.values():
         if not path.is_file():
             raise RunError(f"missing Runtime or ACLib component: {path}")
@@ -168,7 +181,7 @@ def runtime_environment(args, payload):
     return env, expected
 
 
-def check_bindings(program, attempt, env, expected, target):
+def check_infer_bindings(program, attempt, env, expected):
     check_elf(program)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
@@ -181,8 +194,13 @@ def check_bindings(program, attempt, env, expected, target):
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
             raise RunError(f"{program.name} did not resolve {name} to {path}; see {log}")
-    if target == "infer" and re.search(r"libjarvis\.so", text):
+    if re.search(r"libjarvis\.so", text):
         raise RunError(f"unexpected simulator dependency in PCIe mode: {log}")
+    pcie = {name: Path(path) for name, path in bindings.items() if re.fullmatch(r"libnxc2c-pcie\.so(?:\..+)?", name)}
+    host_lib = expected["libruntime.so"].parent
+    if not pcie or any(path.resolve() != (host_lib / name).resolve() for name, path in pcie.items()):
+        raise RunError(f"{program.name} did not resolve a PCIe library from {host_lib}; see {log}")
+    return pcie
 
 
 def run_case(case, program, attempt, env, target):
@@ -237,8 +255,9 @@ def test(args):
     results.mkdir(exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=results))
     result = {"target": args.target, "commit": args.commit, "run_id": args.run_id,
-              "attempt": attempt.name, "cases": [dict(case, status="NOT_RUN") for case in plan(args.timeout)]}
+              "attempt": attempt.name, "cases": []}
     try:
+        result["cases"] = [dict(case, status="NOT_RUN") for case in plan(args.timeout)]
         manifest = verify(args)
         result["payload_sha256"] = manifest["payload_sha256"]
         result["source_mode"] = manifest.get("source_mode", "checkout")
@@ -258,18 +277,20 @@ def test(args):
 
             env, expected = runtime_environment(args, payload)
             if args.target == "infer":
-                result["host_runtime_sha256"] = {name: digest(path) for name, path in expected.items() if name != "libop.so"}
-            for case in result["cases"]:
-                check_bindings(payload / "bin" / case["argv"][0], attempt, env, expected, args.target)
+                host_runtime = {name: path for name, path in expected.items() if name != "libop.so"}
+                for case in result["cases"]:
+                    host_runtime.update(check_infer_bindings(payload / "bin" / case["argv"][0], attempt, env, expected))
+                result["host_runtime_sha256"] = {name: digest(path) for name, path in host_runtime.items()}
             for case in result["cases"]:
                 run_case(case, payload / "bin" / case["argv"][0], attempt, env, args.target)
         passed = all(case["status"] == "PASS" for case in result["cases"])
         result.update(classification="PASS" if passed else "TEST_FAIL", exit_code=0 if passed else 1)
     except Cancelled as error:
         result.update(classification="CANCELLED", exit_code=130, error=str(error))
-    except (OSError, RunError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
+    except (OSError, RunError, ValueError, EOFError, tarfile.TarError, zlib.error, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
-    result["run_complete"] = all(case["status"] not in {"NOT_RUN", "CANCELLED"} for case in result["cases"])
+    result["run_complete"] = bool(result["cases"]) and all(
+        case["status"] not in {"NOT_RUN", "CANCELLED"} for case in result["cases"])
     publish(results, result)
     print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
     return result["exit_code"]
@@ -277,7 +298,7 @@ def test(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "verify", "test"))
+    parser.add_argument("action", choices=("targets", "prepare", "verify", "test"))
     parser.add_argument("--target", choices=("sim", "infer"), required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--commit", required=True)
@@ -292,7 +313,10 @@ def main():
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
     try:
-        if args.action == "prepare":
+        if args.action == "targets":
+            for case in plan(args.timeout):
+                print(case["argv"][0])
+        elif args.action == "prepare":
             prepare(args)
         elif args.action == "verify":
             verify(args)

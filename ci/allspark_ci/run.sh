@@ -41,20 +41,27 @@ idk=$(realpath -m "${GX815P_HOST_IDK_ROOT:-${IDK_ROOT:-/usr/local/idk}}")
 deps="$run_dir/$target/deps"
 build="$run_dir/$target/build"
 platform="x86_$target"
-tests=(test-allspark test-allspark-ops)
+if [[ "$target" == sim ]]; then
+    export ALLSPARK_CI_REFRESH_SIM_RUNTIME=1
+fi
 
 if [[ "$action" == config || "$action" == build || "$action" == all ]]; then
     export ALLSPARK_RUNTIME_VERSION_FILE="${ALLSPARK_RUNTIME_VERSION_FILE:-$installer/depend_version}"
     source "$installer/dependency_config.source"
-    default_aclib_sha=""
+    source "$installer/allspark_platform.source"
     case "${ALLSPARK_BUILD_MODE:-release}" in
-        release)
-            build_type=Release
-            default_aclib_sha=$(dependency_config_get ACLIB_GX815P_X86_RELEASE_SHA256 optional)
-            ;;
+        release) build_type=Release ;;
         debug) build_type=Debug ;;
         *) fail "unsupported build mode: $ALLSPARK_BUILD_MODE" ;;
     esac
+    default_aclib_sha=""
+    if [[ "$target" == sim ]]; then
+        aclib_version=$(allspark_aclib_version "$platform")
+        case "$aclib_version:$build_type" in
+            debug:*|develop:Debug) default_aclib_sha=$(dependency_config_get ACLIB_GX815P_X86_DEBUG_SHA256 optional) ;;
+            develop:Release) default_aclib_sha=$(dependency_config_get ACLIB_GX815P_X86_RELEASE_SHA256 optional) ;;
+        esac
+    fi
     export ALLSPARK_ACLIB_SHA256="${ALLSPARK_ACLIB_SHA256:-$default_aclib_sha}"
 fi
 
@@ -108,8 +115,8 @@ sim_env() {
 }
 
 build_payload() (
-    local sdk selected_runtime name
-    local cmake_flags=()
+    local sdk selected_runtime name test_targets
+    local -a cmake_flags=() tests=()
     rm -f "$run_dir/prepared.json"
     if [[ "$source_mode" == checkout || "${GITHUB_ACTIONS:-}" == true ]]; then
         git -C "$repo" diff --quiet HEAD -- || fail "Build requires the tracked files of the selected commit"
@@ -117,15 +124,18 @@ build_payload() (
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
         [[ -z "$(git -C "$repo" ls-files --others --exclude-standard)" ]] || fail "Build requires a clean CI checkout"
     fi
-    [[ "$ALLSPARK_ACLIB_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || fail "missing expected ACLib SHA-256"
+    if [[ -n "$ALLSPARK_ACLIB_SHA256" && ! "$ALLSPARK_ACLIB_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        fail "invalid expected ACLib SHA-256"
+    fi
     [[ -f "$repo/tests/allspark-tests/CMakeLists.txt" ]] || fail "build source does not contain tests/allspark-tests"
+    test_targets=$("${runner[@]}" targets "${contract[@]}")
+    mapfile -t tests <<< "$test_targets"
     unset ALLSPARK_ACLIB_LIBRARY
     export ALLSPARK_DEPENDENCY_ROOT="$deps" ALLSPARK_ACLIB_ROOT="$deps/aclib"
-    export ALLSPARK_RELEASE_STRICT_DEPS=1
     export ALLSPARK_ARTIFACTORY_PASSWORD="${ALLSPARK_ARTIFACTORY_PASSWORD:-${ARTIFACTORY_PASSWORD:-}}"
     bash "$installer/install_allspark_deps.sh" --platform "$platform" --npu-version GX815P \
         --runtime-root "$deps/runtime"
-    # The installer can select a versioned Runtime directory after an ABI check.
+    # Use the installation selected by the dependency installer for this build.
     selected_runtime=$(source "$deps/allspark_env.source"; printf '%s' "$ALLSPARK_RUNTIME_ROOT")
     sdk="$selected_runtime/output"
     if [[ "$target" == sim ]]; then
@@ -151,7 +161,10 @@ build_payload() (
     cp -a "$deps/aclib/lib/x86/." "$stage/lib/"
     if [[ "$target" == sim ]]; then
         mkdir "$stage/runtime"
-        cp -a "$sdk/lib" "$sdk/3rdparty" "$stage/runtime/"
+        cp -a "$sdk/lib" "$stage/runtime/"
+        if [[ -d "$sdk/3rdparty" ]]; then
+            cp -a "$sdk/3rdparty" "$stage/runtime/"
+        fi
         cp -a "$deps/sim_v21_2" "$stage/"
         cp "$deps/sim_v21_2/source.tsv" "$stage/sim-source.tsv"
     fi

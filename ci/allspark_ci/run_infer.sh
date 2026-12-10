@@ -36,7 +36,7 @@ card_index=${BASH_REMATCH[1]}
 for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
     [[ -c "$device" ]] || fail "missing device: $device"
 done
-for library in libruntime.so libinference_api.so libnxc2c-pcie.so.4; do
+for library in libruntime.so libinference_api.so; do
     [[ -f "$idk/lib/$library" ]] || fail "missing Host IDK library: $idk/lib/$library"
 done
 mkdir -p "$lock_root" "$sdk/downloads" "$repo/out/allspark-infer"
@@ -69,11 +69,9 @@ fi
 owner="$(id -u):$(id -g)"
 build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
     -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
+    -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
     -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
     -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
-if [[ -f "$sdk/aclib.tar.gz" ]]; then
-    build_args+=(-e "ALLSPARK_ACLIB_TARBALL=$sdk/aclib.tar.gz")
-fi
 
 cleanup() {
     docker stop -t 15 "$container" >/dev/null 2>&1 || true
