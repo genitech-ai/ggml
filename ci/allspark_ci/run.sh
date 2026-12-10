@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Run GX815P ggml tests against the simulator or the PCIe Host IDK.
+# Run GX815P ggml tests on SIM, PCIe inference cards or ASIC boards.
 set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: bash ci/allspark_ci/run.sh {config|build|verify|test|all} --target {sim|infer} [--run-dir DIR]
+Usage: bash ci/allspark_ci/run.sh {config|build|verify|test|all} --target {sim|infer|asic} [--run-dir DIR]
   config  Print the resolved AllSpark SDK configuration, without downloading.
   build   Install pinned SDKs, compile ggml tests and freeze the payload.
   verify  Check the Build identity, test plan and payload digest.
@@ -35,15 +35,16 @@ while (( $# )); do
         *) fail "unknown option $1" ;;
     esac
 done
-case "$target" in sim|infer) ;; *) fail "select --target sim or infer" ;; esac
+case "$target" in sim|infer|asic) ;; *) fail "select --target sim, infer or asic" ;; esac
 run_dir=$(realpath -m "${run_dir:-$repo/out/allspark/$target}")
 idk=$(realpath -m "${GX815P_HOST_IDK_ROOT:-${IDK_ROOT:-/usr/local/idk}}")
 deps="$run_dir/$target/deps"
 build="$run_dir/$target/build"
-platform="x86_$target"
-if [[ "$target" == sim ]]; then
-    export ALLSPARK_CI_REFRESH_SIM_RUNTIME=1
-fi
+case "$target" in
+    sim) platform=x86_sim; aclib_arch=x86; export ALLSPARK_CI_REFRESH_SIM_RUNTIME=1 ;;
+    infer) platform=x86_infer; aclib_arch=x86 ;;
+    asic) platform=aarch64; aclib_arch=aarch64; export ALLSPARK_CI_ASIC_RUNTIME=1 ;;
+esac
 
 if [[ "$action" == config || "$action" == build || "$action" == all ]]; then
     export ALLSPARK_RUNTIME_VERSION_FILE="${ALLSPARK_RUNTIME_VERSION_FILE:-$installer/depend_version}"
@@ -70,6 +71,9 @@ if [[ "$action" == config ]]; then
     bash "$installer/install_allspark_runtime.sh" --platform "$platform" --npu-version GX815P --print-config
     printf 'aclib_sha256=%s\n' "$ALLSPARK_ACLIB_SHA256"
     if [[ "$target" == infer ]]; then printf 'test_idk_root=%s\n' "$idk"; fi
+    if [[ "$target" == asic ]]; then
+        printf 'toolchain_file=%s\n' "${ALLSPARK_ASIC_TOOLCHAIN_FILE:-}"
+    fi
     exit 0
 fi
 
@@ -88,11 +92,29 @@ run_id=${ALLSPARK_RUN_ID:-$target-${run_directory_hash%% *}}
 timeout=${ALLSPARK_CASE_TIMEOUT:-600}
 timeout=${timeout%s}
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || fail "ALLSPARK_CASE_TIMEOUT must be a positive number of seconds"
+
+infer_test() {
+    export ALLSPARK_EXPECTED_COMMIT="$commit" ALLSPARK_RUN_ID="$run_id" ALLSPARK_SOURCE_MODE="$source_mode"
+    exec bash "$here/run_infer.sh" test --run-dir "$run_dir"
+}
+
+if [[ "$action" == test && "$target" == infer && -z "${ALLSPARK_CARD_CONFIG_REPORT:-}" ]]; then
+    infer_test
+fi
+asic_test() {
+    export ALLSPARK_EXPECTED_COMMIT="$commit" ALLSPARK_RUN_ID="$run_id" ALLSPARK_SOURCE_MODE="$source_mode"
+    exec bash "$here/run_asic.sh" test --run-dir "$run_dir"
+}
+
+if [[ "$action" == test && "$target" == asic ]]; then
+    asic_test
+fi
+
 runner=(python3 -B "$here/runner.py")
 contract=(--target "$target" --run-dir "$run_dir" --commit "$commit" --run-id "$run_id"
           --timeout "$timeout" --idk "$idk")
 [[ -z "${ALLSPARK_PREPARED_SHA256:-}" ]] || contract+=(--manifest-sha256 "$ALLSPARK_PREPARED_SHA256")
-[[ -z "${ALLSPARK_CARD_LOCK:-}" ]] || contract+=(--card-lock "$ALLSPARK_CARD_LOCK")
+[[ -z "${ALLSPARK_CARD_CONFIG_REPORT:-}" ]] || contract+=(--card-config "$ALLSPARK_CARD_CONFIG_REPORT")
 
 # A run directory belongs to one job. Serialize local retries and invalidate
 # an old handoff before starting a new build.
@@ -115,7 +137,7 @@ sim_env() {
 }
 
 build_payload() (
-    local sdk selected_runtime name test_targets
+    local sdk selected_runtime name test_targets toolchain dir link_flag sdk_links=
     local -a cmake_flags=() tests=()
     rm -f "$run_dir/prepared.json"
     if [[ "$source_mode" == checkout || "${GITHUB_ACTIONS:-}" == true ]]; then
@@ -126,6 +148,10 @@ build_payload() (
     fi
     if [[ -n "$ALLSPARK_ACLIB_SHA256" && ! "$ALLSPARK_ACLIB_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
         fail "invalid expected ACLib SHA-256"
+    fi
+    if [[ "$target" == asic ]]; then
+        [[ -f "${ALLSPARK_ASIC_TOOLCHAIN_FILE:-}" ]] || fail "set ALLSPARK_ASIC_TOOLCHAIN_FILE to the AArch64 ADK toolchain file"
+        toolchain=$(realpath -- "$ALLSPARK_ASIC_TOOLCHAIN_FILE")
     fi
     [[ -f "$repo/tests/allspark-tests/CMakeLists.txt" ]] || fail "build source does not contain tests/allspark-tests"
     test_targets=$("${runner[@]}" targets "${contract[@]}")
@@ -140,6 +166,21 @@ build_payload() (
     sdk="$selected_runtime/output"
     if [[ "$target" == sim ]]; then
         sim_env "$sdk" "$deps/sim_v21_2" "$deps/aclib/lib/x86"
+    elif [[ "$target" == asic ]]; then
+        python3 -B "$here/script/asic.py" sdk "$sdk" "$deps/aclib/lib/$aclib_arch/libop.so"
+        # Link the probe and tests against the ADK's target libraries without
+        # putting ARM libraries in the build host's dynamic loader search path.
+        for dir in "$sdk/lib" "$sdk"/3rdparty/*/lib "$deps/aclib/lib/$aclib_arch"; do
+            [[ -d "$dir" ]] || continue
+            printf -v link_flag '%q' "-Wl,-rpath-link,$dir"
+            sdk_links+=" $link_flag"
+        done
+        cmake_flags+=("-DCMAKE_TOOLCHAIN_FILE=$toolchain" "-DGGML_OPENMP=OFF"
+            "-DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=$installer/asic_find_root.cmake"
+            "-DCMAKE_EXE_LINKER_FLAGS=$sdk_links" "-DCMAKE_SHARED_LINKER_FLAGS=$sdk_links")
+        # CMake caches compiler and sysroot from the first configure.
+        # A retry may select a different toolchain or sysroot.
+        cmake_flags+=(--fresh)
     else
         # The Mirage build SDK omits Host services (e.g. libnx_supervisor_client).
         # Resolve ggml's direct API references here and check transitive imports on the Host.
@@ -150,7 +191,7 @@ build_payload() (
         -DGGML_ALLSPARK=ON -DGGML_CPU=ON -DGGML_BUILD_TESTS=ON -DGGML_BACKEND_DL=OFF \
         -DBUILD_SHARED_LIBS=ON -DCMAKE_SKIP_RPATH=ON \
         -DALLSPARK_RUNTIME_ROOT="$sdk" -DALLSPARK_ACLIB_ROOT="$deps/aclib" \
-        -DALLSPARK_ACLIB_LIBRARY="$deps/aclib/lib/x86/libop.so" "${cmake_flags[@]}"
+        -DALLSPARK_ACLIB_LIBRARY="$deps/aclib/lib/$aclib_arch/libop.so" "${cmake_flags[@]}"
     cmake --build "$build" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-8}" --target "${tests[@]}"
 
     stage=$(mktemp -d "$run_dir/.payload.XXXXXX")
@@ -158,7 +199,7 @@ build_payload() (
     mkdir -p "$stage/bin" "$stage/lib"
     for name in "${tests[@]}"; do cp "$build/bin/$name" "$stage/bin/"; done
     cp -a "$build/src"/libggml*.so* "$build/src/ggml-allspark"/libggml-allspark.so* "$stage/lib/"
-    cp -a "$deps/aclib/lib/x86/." "$stage/lib/"
+    cp -a "$deps/aclib/lib/$aclib_arch/." "$stage/lib/"
     if [[ "$target" == sim ]]; then
         mkdir "$stage/runtime"
         cp -a "$sdk/lib" "$stage/runtime/"
@@ -167,14 +208,34 @@ build_payload() (
         fi
         cp -a "$deps/sim_v21_2" "$stage/"
         cp "$deps/sim_v21_2/source.tsv" "$stage/sim-source.tsv"
+    elif [[ "$target" == asic ]]; then
+        python3 -B "$installer/asic.py" elf "$stage" > "$run_dir/elf-build.log"
+        mkdir "$stage/control"
+        cp "$here/runner.py" "$installer/asic.py" "$stage/control/"
+        python3 -B "$installer/asic.py" toolchain "$toolchain" "$build" > "$stage/toolchain-source.tsv"
     fi
     cp "$deps/aclib/source.tsv" "$stage/aclib-source.tsv"
     cp "$selected_runtime/source.tsv" "$stage/runtime-source.tsv"
     "${runner[@]}" prepare "${contract[@]}" --source-mode "$source_mode" --stage "$stage"
 )
 
+if [[ "$target" == asic && ( "$action" == build || "$action" == all ) ]]; then
+    trap 'exit 2' ERR
+fi
+
 case "$action" in
     build) build_payload > >(tee "$run_dir/build.log") 2>&1 ;;
     verify|test) exec "${runner[@]}" "$action" "${contract[@]}" ;;
-    all) build_payload > >(tee "$run_dir/build.log") 2>&1; exec "${runner[@]}" test "${contract[@]}" ;;
+    all)
+        build_payload > >(tee "$run_dir/build.log") 2>&1
+        if [[ "$target" == infer ]]; then
+            exec 9>&-
+            infer_test
+        elif [[ "$target" == asic ]]; then
+            digest=$(sha256sum "$run_dir/prepared.json")
+            export ALLSPARK_PREPARED_SHA256=${digest%% *}
+            exec 9>&-
+            asic_test
+        fi
+        exec "${runner[@]}" test "${contract[@]}" ;;
 esac
