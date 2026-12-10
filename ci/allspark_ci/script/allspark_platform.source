@@ -75,6 +75,10 @@ allspark_aclib_version() {
     printf '%s\n' "$ALLSPARK_ACLIB_VERSION"
     return 0
   fi
+  if [[ "${1:-${ALLSPARK_PLATFORM:-x86_sim}}" == x86_infer ]]; then
+    printf '%s\n' debug
+    return 0
+  fi
   dependency_config_get ACLIB_VERSION
 }
 
@@ -84,7 +88,7 @@ allspark_aclib_url() {
   arch="$(allspark_aclib_arch "$platform")" || return $?
   product="$(allspark_aclib_product "$npu")" || return $?
   base="$(dependency_config_get ACLIB_BASE_URL)"
-  version="$(allspark_aclib_version)" || return $?
+  version="$(allspark_aclib_version "$platform")" || return $?
   [[ -n "$version" ]] || { echo "ACLIB_VERSION is empty" >&2; return 2; }
   case "$version" in
     debug)

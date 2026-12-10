@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zlib
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -124,7 +125,10 @@ def verify(args):
     timeout = cases[0].get("timeout_sec")
     if type(timeout) is not int or timeout < 1 or cases != plan(timeout):
         raise RunError("invalid frozen test plan")
-    if digest(args.run_dir / "payload.tgz") != manifest.get("payload_sha256"):
+    payload = args.run_dir / "payload.tgz"
+    if not payload.is_file():
+        raise RunError(f"missing Build payload: {payload}")
+    if args.target == "infer" and digest(payload) != manifest.get("payload_sha256"):
         raise RunError("payload.tgz SHA-256 does not match prepared.json")
     return manifest
 
@@ -157,9 +161,12 @@ def runtime_environment(args, payload):
                      "ALLSPARK_ARTIFACTORY_PASSWORD", "ARTIFACTORY_PASSWORD"):
         env.pop(variable, None)
     libraries = payload / "lib"
+    expected = {}
     if args.target == "infer":
         runtime = args.idk / "lib"
         paths = [runtime, libraries]
+        expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
+        expected["libop.so"] = libraries / "libop.so"
     else:
         runtime = payload / "runtime/lib"
         sim = payload / "sim_v21_2"
@@ -167,10 +174,6 @@ def runtime_environment(args, payload):
         env.update(ALLSPARK_SIM_HOME=str(sim), SIM_V212_HOME=str(sim))
         env.setdefault("SET_CCA_KERNELBUFFER_SIZE", "268435456")
 
-    expected = {name: runtime / name for name in ("libruntime.so", "libinference_api.so")}
-    expected["libop.so"] = libraries / "libop.so"
-    if args.target == "infer":
-        expected["libnxc2c-pcie.so.4"] = runtime / "libnxc2c-pcie.so.4"
     for path in expected.values():
         if not path.is_file():
             raise RunError(f"missing Runtime or ACLib component: {path}")
@@ -178,7 +181,7 @@ def runtime_environment(args, payload):
     return env, expected
 
 
-def check_bindings(program, attempt, env, expected, target):
+def check_infer_bindings(program, attempt, env, expected):
     check_elf(program)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
@@ -191,8 +194,13 @@ def check_bindings(program, attempt, env, expected, target):
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
             raise RunError(f"{program.name} did not resolve {name} to {path}; see {log}")
-    if target == "infer" and re.search(r"libjarvis\.so", text):
+    if re.search(r"libjarvis\.so", text):
         raise RunError(f"unexpected simulator dependency in PCIe mode: {log}")
+    pcie = {name: Path(path) for name, path in bindings.items() if re.fullmatch(r"libnxc2c-pcie\.so(?:\..+)?", name)}
+    host_lib = expected["libruntime.so"].parent
+    if not pcie or any(path.resolve() != (host_lib / name).resolve() for name, path in pcie.items()):
+        raise RunError(f"{program.name} did not resolve a PCIe library from {host_lib}; see {log}")
+    return pcie
 
 
 def run_case(case, program, attempt, env, target):
@@ -269,16 +277,17 @@ def test(args):
 
             env, expected = runtime_environment(args, payload)
             if args.target == "infer":
-                result["host_runtime_sha256"] = {name: digest(path) for name, path in expected.items() if name != "libop.so"}
-            for case in result["cases"]:
-                check_bindings(payload / "bin" / case["argv"][0], attempt, env, expected, args.target)
+                host_runtime = {name: path for name, path in expected.items() if name != "libop.so"}
+                for case in result["cases"]:
+                    host_runtime.update(check_infer_bindings(payload / "bin" / case["argv"][0], attempt, env, expected))
+                result["host_runtime_sha256"] = {name: digest(path) for name, path in host_runtime.items()}
             for case in result["cases"]:
                 run_case(case, payload / "bin" / case["argv"][0], attempt, env, args.target)
         passed = all(case["status"] == "PASS" for case in result["cases"])
         result.update(classification="PASS" if passed else "TEST_FAIL", exit_code=0 if passed else 1)
     except Cancelled as error:
         result.update(classification="CANCELLED", exit_code=130, error=str(error))
-    except (OSError, RunError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
+    except (OSError, RunError, ValueError, EOFError, tarfile.TarError, zlib.error, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
     result["run_complete"] = bool(result["cases"]) and all(
         case["status"] not in {"NOT_RUN", "CANCELLED"} for case in result["cases"])

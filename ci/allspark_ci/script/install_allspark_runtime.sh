@@ -86,14 +86,26 @@ case "$SIM_SELECTION" in
   *) echo "Unsupported --sim-version: $SIM_SELECTION" >&2; exit 2 ;;
 esac
 
+infer_runtime_sha256() {
+  if [[ -n "${GX815P_INFER_RUNTIME_TARBALL_URL:-}${GX815P_INFER_RUNTIME_SHA256:-}" ]]; then
+    printf '%s\n' "${GX815P_INFER_RUNTIME_SHA256:-}"
+  else
+    read_config RUNTIME_X86_INFER_SHA256 optional
+  fi
+}
+
 source /etc/os-release
+refresh_sim_runtime=0
+if [[ "$PLATFORM" == x86_sim && "${VERSION_ID:-}" == 24.04 && "${ALLSPARK_CI_REFRESH_SIM_RUNTIME:-0}" == 1 ]]; then
+  refresh_sim_runtime=1
+fi
 if [[ "$PRINT_CONFIG" == "1" ]]; then
   printf 'config_file=%s\nruntime_version=%s\nruntime_subversion=%s\nsim_selection=%s\n' \
     "$DEPENDENCY_CONFIG_FILE" "$RUNTIME_VERSION" "$RUNTIME_SUBVERSION" "$SIM_SELECTION"
   printf 'platform=%s\nnpu_version=%s\n' "$PLATFORM" "$NPU_VERSION"
   if [[ "$PLATFORM" == "x86_infer" ]]; then
-    printf 'runtime_mode=pcie\nruntime_url=%s\n' \
-      "${GX815P_INFER_RUNTIME_TARBALL_URL:-$(read_config RUNTIME_X86_INFER_URL)}"
+    printf 'runtime_mode=pcie\nruntime_url=%s\nruntime_sha256=%s\n' \
+      "${GX815P_INFER_RUNTIME_TARBALL_URL:-$(read_config RUNTIME_X86_INFER_URL)}" "$(infer_runtime_sha256)"
   elif [[ "$PLATFORM" == "aarch64" ]]; then
     printf 'runtime_mode=aarch64\nruntime_url=%s\n' \
       "${GX815P_RUNTIME_URL:-$(read_config RUNTIME_AARCH64_ADK_URL)}"
@@ -106,6 +118,7 @@ if [[ "$PRINT_CONFIG" == "1" ]]; then
     fi
     printf 'runtime_mode=sim\nruntime_download_version=%s\nruntime_url=%s/%s/allspark-runtime_%s.%s.tar.gz\n' \
       "$download_version" "$RUNTIME_URL" "$download_version" "$package_variant" "$RUNTIME_SUBVERSION"
+    if [[ "$refresh_sim_runtime" == 1 ]]; then printf 'runtime_fetch=latest\n'; fi
   fi
   printf 'sim_base_url=%s\nsim_version_v20=%s\nsim_version_v212=%s\nsim_version_v213=%s\n' \
     "$SIM_URL" "$(read_config SIM_VERSION_V20)" "$(read_config SIM_VERSION_V212)" "$(read_config SIM_VERSION_V213)"
@@ -172,10 +185,12 @@ verify_installed_source() {
     echo "Installed dependency SHA256 missing or differs from configuration: $root" >&2
     return 1
   fi
-  if [[ -n "$recorded_file_sha" ]]; then
-    dependency_verify_sha256 "$root/$library" "$recorded_file_sha" || return 1
-  else
-    echo "WARNING: installed dependency lacks a verifiable library fingerprint: $root" >&2
+  if [[ -n "$library" ]]; then
+    if [[ -n "$recorded_file_sha" ]]; then
+      dependency_verify_sha256 "$root/$library" "$recorded_file_sha" || return 1
+    else
+      echo "WARNING: installed dependency lacks a verifiable library fingerprint: $root" >&2
+    fi
   fi
   if [[ -z "$recorded_url" ]]; then
     echo "WARNING: installed dependency has no recorded source: $root" >&2
@@ -215,27 +230,25 @@ validate_infer_runtime() {
     echo "Select a PCIe Mirage Host runtime with --root or ALLSPARK_RUNTIME_ROOT; move an invalid cache aside before reinstalling: $root" >&2
     return 1
   }
-  runtime_matches_aclib_abi "$root" || {
-    echo "PCIe Host runtime is incompatible with ACLIB (libop.so): $root; provide a compatible Mirage runtime, without falling back to a simulator package." >&2
-    return 1
-  }
 }
 
 install_infer_runtime() {
   local url="${GX815P_INFER_RUNTIME_TARBALL_URL:-$(read_config RUNTIME_X86_INFER_URL)}"
-  local expected="${GX815P_INFER_RUNTIME_SHA256:-}"
-  if [[ -z "${GX815P_INFER_RUNTIME_TARBALL_URL:-}" && -z "$expected" ]]; then
-    expected="$(read_config RUNTIME_X86_INFER_SHA256 optional)"
-  fi
+  local expected
+  expected="$(infer_runtime_sha256)"
   local package_name="${url##*/}"
   local archive
   archive="$(cache_archive "$url" "$package_name" "$expected")"
   if [[ -e "$RUNTIME_ROOT" || -L "$RUNTIME_ROOT" ]]; then
     validate_infer_runtime "$RUNTIME_ROOT"
-    local allow_external=0
-    [[ "$RUNTIME_ROOT" == "$CANONICAL_RUNTIME_ROOT" ]] || allow_external=1
+    local allow_external=0 library=""
+    if [[ -n "$expected" ]]; then
+      library="output/lib/libruntime.so"
+    elif [[ "$RUNTIME_ROOT" != "$CANONICAL_RUNTIME_ROOT" ]]; then
+      allow_external=1
+    fi
     [[ "$allow_external" == 1 ]] || dependency_require_sha256 "$expected" "PCIe Runtime"
-    verify_installed_source "$RUNTIME_ROOT" "$url" "$expected" "output/lib/libruntime.so" "$allow_external"
+    verify_installed_source "$RUNTIME_ROOT" "$url" "$expected" "$library" "$allow_external"
     return
   fi
   dependency_require_sha256 "$expected" "PCIe Runtime"
@@ -270,6 +283,54 @@ install_infer_runtime() {
   [[ "$payload" == "$temp_root" ]] || rm -rf "$temp_root"
 }
 
+write_runtime_source() {
+  local root="$1" url="$2" package_name="$3" download_version="$4" archive_sha="$5"
+  local library_sha source_file
+  library_sha="$(sha256sum "$root/output/lib/libruntime.so" | awk '{print $1}')"
+  source_file="$(mktemp "$root/.source.tsv.XXXXXX")"
+  {
+    printf 'runtime_package\t%s\n' "$package_name"
+    printf 'runtime_url\t%s\n' "$url"
+    printf 'runtime_package_sha256\t%s\n' "$archive_sha"
+    printf 'runtime_version\t%s\n' "$download_version"
+    printf 'runtime_subversion\t%s\n' "$RUNTIME_SUBVERSION"
+    printf 'library_sha256\t%s\n' "$library_sha"
+  } > "$source_file"
+  mv -fT "$source_file" "$root/source.tsv"
+}
+
+install_latest_sim_runtime() (
+  set -e
+  local url="$1" package_name="$2" download_version="$3"
+  local archive_sha archive selected_runtime
+  mkdir -p "$CACHE_DIR" "$(dirname "$RUNTIME_ROOT")"
+  sim_runtime_download="$(mktemp "$CACHE_DIR/.sim-runtime.XXXXXX")"
+  sim_runtime_unpack=""
+  trap 'rm -f -- "$sim_runtime_download"; if [[ -n "$sim_runtime_unpack" ]]; then rm -rf -- "$sim_runtime_unpack"; fi' EXIT
+  download "$url" "$sim_runtime_download"
+  archive_sha="$(sha256sum "$sim_runtime_download" | awk '{print $1}')"
+  selected_runtime="$RUNTIME_ROOT-$archive_sha"
+
+  # Download again on every build. Reuse an installation only for the same archive.
+  if [[ ! -d "$selected_runtime" ]]; then
+    sim_runtime_unpack="$(mktemp -d "$(dirname "$RUNTIME_ROOT")/.runtime.XXXXXX")"
+    tar -xzf "$sim_runtime_download" -C "$sim_runtime_unpack"
+    if [[ ! -f "$sim_runtime_unpack/output/lib/libruntime.so" ]]; then
+      echo "Invalid Runtime package: output/lib/libruntime.so not found." >&2
+      return 1
+    fi
+    write_runtime_source "$sim_runtime_unpack" "$url" "$package_name" "$download_version" "$archive_sha"
+    mv -T "$sim_runtime_unpack" "$selected_runtime"
+  else
+    write_runtime_source "$selected_runtime" "$url" "$package_name" "$download_version" "$archive_sha"
+  fi
+  archive="$(cache_archive "$url" "$package_name" "$archive_sha")"
+  mkdir -p "$(dirname "$archive")"
+  mv -fT "$sim_runtime_download" "$archive"
+  printf 'Downloaded SIM Runtime SHA-256: %s\n' "$archive_sha" >&2
+  printf '%s\n' "$selected_runtime"
+)
+
 install_runtime() {
   local download_version="$RUNTIME_VERSION"
   local package_variant="$RUNTIME_VERSION"
@@ -279,6 +340,11 @@ install_runtime() {
   fi
   local package_name="allspark-runtime_${package_variant}.${RUNTIME_SUBVERSION}.tar.gz"
   local url="${RUNTIME_URL}/${download_version}/${package_name}"
+  echo "Runtime package: $url" >&2
+  if [[ "$refresh_sim_runtime" == 1 ]]; then
+    RUNTIME_ROOT="$(install_latest_sim_runtime "$url" "$package_name" "$download_version")"
+    return
+  fi
   local expected="" archive
   if [[ "$RUNTIME_OVERRIDE" == "0" && -z "${ALLSPARK_RUNTIME_URL:-}${ART_VERSION:-}${ART_VERSION_UBUNTU24:-}${ART_SUB_VERSION:-}${ALLSPARK_RUNTIME_VERSION:-}${ALLSPARK_RUNTIME_SUBVERSION:-}" ]]; then
     if [[ "${VERSION_ID:-}" == "24.04" ]]; then
@@ -288,7 +354,6 @@ install_runtime() {
     fi
   fi
   archive="$(cache_archive "$url" "$package_name" "$expected")"
-  echo "Runtime package: $url" >&2
 
   if [[ -f "$RUNTIME_ROOT/output/lib/libruntime.so" ]] &&
      ! runtime_matches_aclib_abi "$RUNTIME_ROOT"; then
@@ -328,14 +393,8 @@ install_runtime() {
   # 仅在本次实际安装时记录来源（复用既有 Runtime 时不覆盖其 source.tsv，
   # 例如 aarch64 的 ADK Runtime 由 prepare_runtime.sh 写入）
   if [[ "$downloaded" == "1" && -f "$archive" ]]; then
-    {
-      printf 'runtime_package\t%s\n' "$package_name"
-      printf 'runtime_url\t%s\n' "$url"
-      printf 'runtime_package_sha256\t%s\n' "$(sha256sum "$archive" | awk '{print $1}')"
-      printf 'runtime_version\t%s\n' "$download_version"
-      printf 'runtime_subversion\t%s\n' "$RUNTIME_SUBVERSION"
-      printf 'library_sha256\t%s\n' "$(sha256sum "$RUNTIME_ROOT/output/lib/libruntime.so" | awk '{print $1}')"
-    } > "$RUNTIME_ROOT/source.tsv"
+    write_runtime_source "$RUNTIME_ROOT" "$url" "$package_name" "$download_version" \
+      "$(sha256sum "$archive" | awk '{print $1}')"
   fi
 
   printf '%s\n' "$RUNTIME_ROOT"

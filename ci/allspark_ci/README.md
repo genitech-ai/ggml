@@ -18,13 +18,15 @@ ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_infer.sh
 
 两条命令用于各自的 Jenkins 作业。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
 
+Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
+
 ## 本地与手动运行
 
 ```bash
 bash ci/allspark_ci/run_sim.sh
 ```
 
-本地 SIM 直接从当前工作区构建，包括尚未提交的源码和测试改动。如通过 `ALLSPARK_SIM_REF` 指定与当前 `HEAD` 不同的提交，脚本会为该提交创建独立 checkout。SIM 和推理卡的构建源码都需要包含 `tests/allspark-tests/`。每轮结果写入 `out/allspark-sim/manual.*/ci-run/results/`。SDK 缓存默认位于 `~/.cache/ggml/allspark-sim`，`downloads/` 存放 Runtime 和 SIM 归档，`aclib.tar.gz` 可提供锁定的 ACLib 归档。需要下载制品时，从环境变量读取 `ALLSPARK_ARTIFACTORY_PASSWORD`。
+本地 SIM 直接从当前工作区构建，包括尚未提交的源码和测试改动。如通过 `ALLSPARK_SIM_REF` 指定与当前 `HEAD` 不同的提交，脚本会为该提交创建独立 checkout。SIM 和推理卡的构建源码都需要包含 `tests/allspark-tests/`。每轮结果写入 `out/allspark-sim/manual.*/ci-run/results/`。SDK 缓存默认位于 `~/.cache/ggml/allspark-sim`，`downloads/` 存放 Runtime 和 SIM 归档，`aclib.tar.gz` 可提供本地 ACLib 归档。
 
 可用 `bash ci/allspark_ci/run.sh config --target sim` 查看所选 SDK，将 `sim` 改为 `infer` 可查看推理卡配置。
 
@@ -34,7 +36,7 @@ bash ci/allspark_ci/run_sim.sh
 bash ci/allspark_ci/run_infer.sh
 ```
 
-脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 容器校验构建产物、获取卡锁并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包，`aclib.tar.gz` 可提供锁定的 ACLib 归档。204 真机验证使用的板端 `default.kernelbuffer_size` 为 256 MiB。
+脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 容器校验构建产物、获取卡锁并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包。推理卡 CI 每轮 Build 从与 PyTorch Infer 相同的地址下载 `debug/aclib-debug-gx815p-ubuntu24.04-x86_64.tar.gz`，下载凭据通过环境变量传入。204 真机验证使用的板端 `default.kernelbuffer_size` 为 256 MiB。
 
 需要在不同机器分别执行 Build 和 Test 时，从待测提交的干净 checkout 构建，并指定唯一的 run ID。
 
@@ -52,7 +54,9 @@ bash ci/allspark_ci/run.sh verify --target infer --run-dir "$RUN_DIR"
 bash ci/allspark_ci/run.sh test --target infer --run-dir "$RUN_DIR"
 ```
 
-Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 先校验再解包，运行前用 `ldd -r` 核对实际动态库路径。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。
+Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 核对提交、run ID、目标和测试清单。SIM 随后直接解包执行，Infer 在解包前还会复算 `payload.tgz` 的 SHA-256。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。
+
+推理卡 Build 使用 Mirage SDK 和 Debug ACLib。默认仅记录两份归档的实收 SHA-256，采用发布方提供的 Runtime 和 ACLib 组合直接构建。需要固定制品时，可显式设置 `GX815P_INFER_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256`。上卡 Test 用 `ldd -r` 检查 Host IDK 的库与符号。PCIe 库版本由动态链接器根据依赖选择，报告记录实际加载库的 SHA-256。
 
 ## 必跑用例与报告
 
@@ -65,14 +69,14 @@ SIM 和推理卡 CI 自动构建、打包并运行 `tests/allspark-tests/` 下�
 
 ggml 原生 ADD 测试保留为手动诊断入口。
 
-每轮 Test 在 `results/` 保留用例日志、`ldd` 输出、`final-result.json` 和 `junit.xml`。Test 前置失败会把受阻用例标为 `NOT_RUN`。全部必跑用例通过时返回 `0`，测试失败或超时返回 `1`，交接或测试环境失败返回 `2`，取消返回 `130`。推理卡运行也会检查 kernel 注册失败日志。验收逐算子真机执行时，需关联当轮设备侧 trace。
+每轮 Test 在 `results/` 保留用例日志、`final-result.json` 和 `junit.xml`，推理卡另保留 `ldd` 输出。Test 前置失败会把受阻用例标为 `NOT_RUN`。全部必跑用例通过时返回 `0`，测试失败或超时返回 `1`，交接或测试环境失败返回 `2`，取消返回 `130`。推理卡运行也会检查 kernel 注册失败日志。验收逐算子真机执行时，需关联当轮设备侧 trace。
 
 ## 依赖来源与更新
 
-`script/` 提供 Runtime、SIM 和 ACLib 的安装脚本。`script/depend_version` 用 SHA-256 锁定 Ubuntu 24.04 GX815P release 制品。CI Build 启用严格校验，`newest` URL 内容变化会触发失败。升级时核验实际归档，更新对应哈希，再验证两个目标。
+`script/` 提供 Runtime、SIM 和 ACLib 的安装脚本。Ubuntu 24.04 SIM CI 每轮 Build 从配置的 `newest` URL 下载当前 Runtime，记录实收 SHA-256 并按内容归档。SIM ACLib 和 SIM v21.2 模拟器归档默认仅记录实收摘要。复用已安装的 SIM v21.2 时，安装器会按 `source.tsv` 中已记录的摘要检查 `libjarvis.so`。
 
 依赖安装脚本使用 `GX819X`、`GX819U`、`GX819C`、`GX815P`、`GX815E` 作为芯片参数。默认 SIM 分别配置给 `GX819X`（v20）、`GX815P`（v21.2）和 `GX815E`（v21.3）。CI 的实际测试目标为 `GX815P`。
 
 安装脚本生成的 `allspark_env.source` 通过 `ALLSPARK_RUNTIME_ROOT` 指向包含 `output/` 的安装目录。存在 GCCL 库时，通过 `ALLSPARK_GCCL_LIB` 记录其路径。
 
-可通过 `ALLSPARK_DEPENDENCY_CACHE_DIR` 复用校验后的 Runtime 和模拟器归档，通过 `ALLSPARK_ACLIB_TARBALL` 使用匹配 SHA-256 的本地 ACLib 归档。用 `ALLSPARK_ACLIB_VERSION` 或 debug 模式选择不同 ACLib 时，同时设置对应的 `ALLSPARK_ACLIB_SHA256`。`ALLSPARK_RUNTIME_VERSION_FILE` 可指定另一份依赖锁定清单。
+`ALLSPARK_DEPENDENCY_CACHE_DIR` 保存按摘要归档的 SIM Runtime，并可复用模拟器和推理卡 Runtime 归档。通过 `ALLSPARK_ACLIB_TARBALL` 可指定本地 ACLib 归档，显式设置 `ALLSPARK_ACLIB_SHA256` 可固定其摘要。`ALLSPARK_RUNTIME_VERSION_FILE` 可指定另一份依赖配置，例如为 SIM v21.2 提供期望的归档摘要。

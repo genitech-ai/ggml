@@ -154,7 +154,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: $0 [--tarball PATH | --url URL] [--npu-version GX819X|GX819U|GX819C|GX815P|GX815E]"
       echo ""
-      echo "ACLIB_VERSION=debug: both build modes fetch debug (repository default)."
+      echo "ACLIB_VERSION=debug: both build modes fetch debug (x86_infer default)."
       echo "ACLIB_VERSION=develop: debug build fetches debug, release build fetches develop."
       echo "ACLIB_VERSION=<version>: both build modes fetch release/<version>."
       echo "ALLSPARK_ACLIB_VERSION overrides the configured value. The chip ID selects the ACLib product."
@@ -183,13 +183,13 @@ echo "  ACLIB 算子库安装脚本"
 echo "==========================================="
 echo ""
 
-# 来源决策：--url 优先，其次显式 tarball，否则拉取默认 dev 包。
+# 来源决策：--url 优先，其次显式 tarball，否则使用当前平台的默认包。
 if [ -z "$OPLIB_URL" ] && [ "$TARBALL_EXPLICIT" -eq 0 ]; then
     if [[ -z "$DEFAULT_OPLIB_URL" ]]; then
         aclib_platform="${ALLSPARK_PLATFORM:-${ALLSPARK_TARGET_ARCH:-$(uname -m)}}"
         build_mode="${ALLSPARK_BUILD_MODE:-release}"
         DEFAULT_OPLIB_URL="$(allspark_aclib_url "$aclib_platform" "$NPU_VERSION" "$build_mode")" || exit 1
-        echo "  ACLIB package (ACLIB_VERSION=$(allspark_aclib_version), ${build_mode}, ${NPU_VERSION}):"
+        echo "  ACLIB package (ACLIB_VERSION=$(allspark_aclib_version "$aclib_platform"), ${build_mode}, ${NPU_VERSION}):"
     fi
     OPLIB_URL="$DEFAULT_OPLIB_URL"
     echo "  Fetching the latest default release source:"
