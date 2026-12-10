@@ -41,7 +41,6 @@ idk=$(realpath -m "${GX815P_HOST_IDK_ROOT:-${IDK_ROOT:-/usr/local/idk}}")
 deps="$run_dir/$target/deps"
 build="$run_dir/$target/build"
 platform="x86_$target"
-tests=(test-allspark test-allspark-ops)
 
 if [[ "$action" == config || "$action" == build || "$action" == all ]]; then
     export ALLSPARK_RUNTIME_VERSION_FILE="${ALLSPARK_RUNTIME_VERSION_FILE:-$installer/depend_version}"
@@ -108,8 +107,8 @@ sim_env() {
 }
 
 build_payload() (
-    local sdk selected_runtime name
-    local cmake_flags=()
+    local sdk selected_runtime name test_targets
+    local -a cmake_flags=() tests=()
     rm -f "$run_dir/prepared.json"
     if [[ "$source_mode" == checkout || "${GITHUB_ACTIONS:-}" == true ]]; then
         git -C "$repo" diff --quiet HEAD -- || fail "Build requires the tracked files of the selected commit"
@@ -119,6 +118,8 @@ build_payload() (
     fi
     [[ "$ALLSPARK_ACLIB_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || fail "missing expected ACLib SHA-256"
     [[ -f "$repo/tests/allspark-tests/CMakeLists.txt" ]] || fail "build source does not contain tests/allspark-tests"
+    test_targets=$("${runner[@]}" targets "${contract[@]}")
+    mapfile -t tests <<< "$test_targets"
     unset ALLSPARK_ACLIB_LIBRARY
     export ALLSPARK_DEPENDENCY_ROOT="$deps" ALLSPARK_ACLIB_ROOT="$deps/aclib"
     export ALLSPARK_RELEASE_STRICT_DEPS=1

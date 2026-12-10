@@ -17,10 +17,10 @@ from contextlib import ExitStack
 from pathlib import Path
 
 
-CASES = (
-    ("device-init", ("test-allspark",)),
-    ("add-specialized", ("test-allspark-ops",)),
-)
+TEST_DIR = Path(__file__).resolve().parents[2] / "tests/allspark-tests"
+CASE_IDS = {
+    "test-allspark": "device-init",
+}
 # These two links in the released simulator point to the vendor's source tree.
 SIM_SOURCE_LINKS = {
     "sim_v21_2/parameter/npu_subsystem/config/config",
@@ -52,7 +52,16 @@ def write_json(path, data):
 
 
 def plan(timeout):
-    return [{"id": name, "argv": list(argv), "timeout_sec": timeout} for name, argv in CASES]
+    targets = sorted(source.name.removesuffix(".cpp") for source in TEST_DIR.glob("*.cpp") if source.is_file())
+    if not targets:
+        raise RunError(f"no test sources in {TEST_DIR}")
+    if any(not re.fullmatch(r"[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*", target) or target in {".", ".."} for target in targets):
+        raise RunError(f"invalid test executable name in {TEST_DIR}")
+    targets.sort(key=lambda target: target not in CASE_IDS)
+    cases = [{"id": CASE_IDS.get(target, target), "argv": [target], "timeout_sec": timeout} for target in targets]
+    if len({case["id"] for case in cases}) != len(cases):
+        raise RunError(f"duplicate test case ID in {TEST_DIR}")
+    return cases
 
 
 def check_elf(path):
@@ -64,8 +73,9 @@ def check_elf(path):
 
 def prepare(args):
     stage = args.stage
-    for _, argv in CASES:
-        check_elf(stage / "bin" / argv[0])
+    cases = plan(args.timeout)
+    for case in cases:
+        check_elf(stage / "bin" / case["argv"][0])
     check_elf(stage / "lib/libop.so")
 
     def archive_member(member):
@@ -88,7 +98,7 @@ def prepare(args):
         "source_mode": args.source_mode,
         "run_id": args.run_id,
         "payload_sha256": checksum,
-        "cases": plan(args.timeout),
+        "cases": cases,
         "dependencies": {
             name.stem: dict(line.split("\t", 1) for line in name.read_text().splitlines())
             for name in sorted(stage.glob("*-source.tsv"))
@@ -237,8 +247,9 @@ def test(args):
     results.mkdir(exist_ok=True)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=results))
     result = {"target": args.target, "commit": args.commit, "run_id": args.run_id,
-              "attempt": attempt.name, "cases": [dict(case, status="NOT_RUN") for case in plan(args.timeout)]}
+              "attempt": attempt.name, "cases": []}
     try:
+        result["cases"] = [dict(case, status="NOT_RUN") for case in plan(args.timeout)]
         manifest = verify(args)
         result["payload_sha256"] = manifest["payload_sha256"]
         result["source_mode"] = manifest.get("source_mode", "checkout")
@@ -269,7 +280,8 @@ def test(args):
         result.update(classification="CANCELLED", exit_code=130, error=str(error))
     except (OSError, RunError, ValueError, tarfile.TarError, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
-    result["run_complete"] = all(case["status"] not in {"NOT_RUN", "CANCELLED"} for case in result["cases"])
+    result["run_complete"] = bool(result["cases"]) and all(
+        case["status"] not in {"NOT_RUN", "CANCELLED"} for case in result["cases"])
     publish(results, result)
     print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
     return result["exit_code"]
@@ -277,7 +289,7 @@ def test(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "verify", "test"))
+    parser.add_argument("action", choices=("targets", "prepare", "verify", "test"))
     parser.add_argument("--target", choices=("sim", "infer"), required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--commit", required=True)
@@ -292,7 +304,10 @@ def main():
     signal.signal(signal.SIGTERM, cancel)
     signal.signal(signal.SIGINT, cancel)
     try:
-        if args.action == "prepare":
+        if args.action == "targets":
+            for case in plan(args.timeout):
+                print(case["argv"][0])
+        elif args.action == "prepare":
             prepare(args)
         elif args.action == "verify":
             verify(args)

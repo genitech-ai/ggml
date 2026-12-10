@@ -56,10 +56,12 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 必跑用例与报告
 
-两个测试目标均在 `tests/allspark-tests/` 中定义。
+SIM 和推理卡 CI 自动构建、打包并运行 `tests/allspark-tests/` 下的每个 `.cpp` 测试。每个源文件应包含独立的 `main()`，可执行文件与源文件同名，去掉 `.cpp` 后缀。新增测试文件会自动进入 CI 清单。
 
 - `test-allspark` 检查后端注册和设备初始化。
-- `test-allspark-ops` 跑 AllSpark 专项 ADD，并与 CPU 结果对照。
+- `test-allspark-add` 跑 ADD 专项，覆盖 CPU 对照、广播、原地计算、内存重叠和非法操作数。
+- `test-allspark-backend` 跑后端回归，覆盖搬运、内存池、异步执行、视图和错误处理。
+- `test-allspark-mul` 和 `test-allspark-sub` 分别跑 MUL 和 SUB 专项，并与 CPU 结果对照。
 
 ggml 原生 ADD 测试保留为手动诊断入口。
 

@@ -9,14 +9,18 @@ set_property(TEST test-allspark-registration PROPERTY ENVIRONMENT "LLVM_PROFILE_
 
 if (GGML_CPU)
     # The operator tests require an AllSpark device and use the CPU as a reference.
-    add_executable(test-allspark-ops test-allspark-ops.cpp)
-    target_link_libraries(test-allspark-ops PRIVATE ggml ggml-allspark)
-    target_include_directories(test-allspark-ops PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
-    target_include_directories(test-allspark-ops SYSTEM PRIVATE
-        "${ALLSPARK_ACLIB_ROOT}/include"
-        "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
-    add_executable(test-allspark-mul test-allspark-mul.cpp)
-    target_link_libraries(test-allspark-mul PRIVATE ggml ggml-allspark)
-    add_executable(test-allspark-sub test-allspark-sub.cpp)
-    target_link_libraries(test-allspark-sub PRIVATE ggml ggml-allspark)
+    file(GLOB allspark_test_sources LIST_DIRECTORIES false RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
+        CONFIGURE_DEPENDS "*.cpp")
+    list(REMOVE_ITEM allspark_test_sources test-allspark.cpp)
+    foreach(test_source IN LISTS allspark_test_sources)
+        string(REGEX REPLACE "\\.cpp$" "" test_target "${test_source}")
+        add_executable(${test_target} "${test_source}")
+        target_link_libraries(${test_target} PRIVATE ggml ggml-allspark)
+        if (test_target STREQUAL "test-allspark-add" OR test_target STREQUAL "test-allspark-backend")
+            target_include_directories(${test_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
+            target_include_directories(${test_target} SYSTEM PRIVATE
+                "${ALLSPARK_ACLIB_ROOT}/include"
+                "${ALLSPARK_RUNTIME_INCLUDE_DIR}")
+        endif()
+    endforeach()
 endif()
