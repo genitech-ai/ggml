@@ -86,6 +86,37 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
 }
 
 /**
+ * @brief Prepares four-dimensional unary operand descriptors.
+ *
+ * Preserves all ggml axes and element strides, including non-contiguous input.
+ * @param tensor Destination with one source.
+ * @param plan Output metadata, valid only on success.
+ * @return True for representable nonempty scalar layouts.
+ */
+bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary_plan & plan) {
+    if (!tensor || !tensor->src[0]) {
+        return false;
+    }
+    const std::array<const ggml_tensor *, 2> operands = { tensor->src[0], tensor };
+    for (size_t operand = 0; operand < operands.size(); ++operand) {
+        const auto * current = operands[operand];
+        plan.dtypes[operand] = ggml_allspark_dtype(current->type);
+        if (plan.dtypes[operand] == allspark::aclib::DataType::kDefault) {
+            return false;
+        }
+        const size_t element_size = ggml_type_size(current->type);
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            if (current->ne[axis] <= 0 || current->nb[axis] % element_size ||
+                current->nb[axis] / element_size > INT64_MAX) {
+                return false;
+            }
+            plan.layouts[operand].append(current->ne[axis], current->nb[axis] / element_size);
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Checks whether a tensor layout can be represented by ACLIB.
  *
  * Validates the byte span and element-aligned strides. When overlap checking

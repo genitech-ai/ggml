@@ -44,6 +44,18 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Submits constant or circular padding to the backend stream.
+ *
+ * Uses all four ggml axes and preserves input strides. Circular negative
+ * padding is excluded because ACLIB and ggml have different semantics.
+ * @param ctx Backend context owning the stream and in-flight resources.
+ * @param dst Padding destination and source.
+ * @return True when queued, false on submission failure.
+ * @pre The node has passed the device support checks.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
  * ADD retains its existing storage checks. Other binary operations use a
