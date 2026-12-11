@@ -86,6 +86,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+if (( $# == 0 )); then
+    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
+    mkdir -p "$sdk/downloads"
+    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
+        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
+        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
+        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
+        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
+    container="ggml-infer-$ALLSPARK_RUN_ID-build"
+    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
+        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
+    container=""
+    digest=$(sha256sum "$run_dir/prepared.json")
+    export ALLSPARK_PREPARED_SHA256=${digest%% *}
+fi
+
 mkdir -p "$run_dir"
 exec 7>>"$run_dir/.infer-test.lock"
 flock -n 7 || fail "Test is already using $run_dir"
@@ -110,7 +126,7 @@ preflight_fail() {
 }
 
 mapping=${ALLSPARK_INFER_CARD_CONFIG:-}
-[[ -n "$mapping" ]] || preflight_fail "set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file for the assigned card"
+[[ -n "$mapping" ]] || preflight_fail "set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file for the assigned card on Test Host $(hostname)"
 if [[ -n "${JENKINS_URL:-}" || "${BUILD_TAG:-}" == jenkins-* ]]; then
     [[ -n "${ALLSPARK_PCIE_DEVICE:-}" ]] || preflight_fail "set ALLSPARK_PCIE_DEVICE to the PCIe device assigned by Jenkins"
 fi
@@ -118,28 +134,12 @@ fi
 card_index=${BASH_REMATCH[1]}
 [[ -f "$mapping" && -r "$mapping" ]] || preflight_fail "cannot read the Host PCIe-to-ADB mapping file: $mapping"
 
-# Keep the same mapping for the check before Build and the locked Test.
+# Use the same mapping for the Host check and locked board preflight.
 mapping_snapshot="$preflight_dir/card-mapping.json"
 cp -- "$mapping" "$mapping_snapshot" || preflight_fail "cannot copy the Host PCIe-to-ADB mapping file: $mapping"
 mapping_error=$(python3 -B "$here/script/infer_card_mapping.py" --pcie "$pcie" --mapping "$mapping_snapshot" 2>&1) \
     || preflight_fail "invalid Host PCIe-to-ADB mapping $mapping: $mapping_error"
 [[ -c "$pcie" ]] || preflight_fail "invalid PCIe device: $pcie"
-
-if (( $# == 0 )); then
-    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
-    mkdir -p "$sdk/downloads"
-    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
-        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
-        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
-        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
-        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
-    container="ggml-infer-$ALLSPARK_RUN_ID-build"
-    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
-        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
-    container=""
-    digest=$(sha256sum "$run_dir/prepared.json")
-    export ALLSPARK_PREPARED_SHA256=${digest%% *}
-fi
 
 for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
     [[ -c "$device" ]] || preflight_fail "missing device: $device"

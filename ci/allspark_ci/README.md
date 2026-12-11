@@ -25,7 +25,7 @@ ALLSPARK_INFER_CARD_CONFIG="$ASSIGNED_CARD_CONFIG" \
     bash ci/allspark_ci/run_infer.sh
 ```
 
-一键入口在 Build 之前校验 PCIe 节点及其映射项。配置缺失或无效时返回 `INFRA_FAIL` 并生成 JUnit。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
+一键入口先生成 Build 交接包，再在 Test 阶段校验 PCIe 节点及其映射项。Test 配置缺失或无效时，保留 Build 日志和交接包，并生成 `INFRA_FAIL` 报告和 JUnit。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
 
 Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
 
