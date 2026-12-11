@@ -61,7 +61,7 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 推理卡 Device Runtime 配置
 
-将 `ALLSPARK_INFER_CARD_CONFIG` 指向 Test Host 上的 JSON 文件，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、ADB 和 Python，板端需要 Python 3。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
+将 `ALLSPARK_INFER_CARD_CONFIG` 指向 Test Host 上的 JSON 文件，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、ADB 和 Python 3.8 或更高版本，板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
 
 ```json
 {

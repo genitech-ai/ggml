@@ -37,8 +37,11 @@ class Cancelled(Exception):
 
 
 def digest(path):
+    checksum = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
 
 
 def write_atomic(path, contents):
@@ -52,7 +55,7 @@ def write_json(path, data):
 
 
 def plan(timeout):
-    targets = sorted(source.name.removesuffix(".cpp") for source in TEST_DIR.glob("*.cpp") if source.is_file())
+    targets = sorted(source.name[:-len(".cpp")] for source in TEST_DIR.glob("*.cpp") if source.is_file())
     if not targets:
         raise RunError(f"no test sources in {TEST_DIR}")
     if any(not re.fullmatch(r"[a-zA-Z0-9_.+][a-zA-Z0-9_.+-]*", target) or target in {".", ".."} for target in targets):
