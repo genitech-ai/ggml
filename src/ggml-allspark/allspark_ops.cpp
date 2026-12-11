@@ -363,3 +363,87 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
+
+/**
+ * @brief Checks a unary node's descriptor types, shapes and strides.
+ * @param dst Destination and its input; storage is not inspected.
+ * @return True when both descriptors are representable and nonempty.
+ */
+bool ggml_allspark_unary_supported(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
+        ggml_allspark_dtype(dst->type) == allspark::aclib::DataType::kDefault) {
+        return false;
+    }
+    for (const ggml_tensor * tensor : std::array<const ggml_tensor *, 2>{ dst->src[0], dst }) {
+        const size_t element_size = ggml_type_size(tensor->type);
+        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+            if (tensor->ne[axis] <= 0 || tensor->nb[axis] % element_size ||
+                tensor->nb[axis] / element_size > INT64_MAX) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Binds unary descriptors using four reversed ggml axes.
+ * @param dst Destination node and input with representable metadata.
+ * @return A record owning non-owning descriptors through stream completion.
+ * @pre Input and output storage remains valid until stream completion.
+ */
+static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_unary(ggml_tensor * dst) {
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (ggml_tensor * tensor : { dst->src[0], dst }) {
+        ggml_allspark_tensor_layout layout;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            layout.append(tensor->ne[axis], tensor->nb[axis] / ggml_type_size(tensor->type));
+        }
+        auto descriptor = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(tensor->type), tensor->data, layout);
+        (tensor == dst ? pending->outputs : pending->inputs).push_back(std::move(descriptor));
+    }
+    return pending;
+}
+
+/**
+ * @brief Submits a row-wise F32 sum with a retained reduction axis.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Sum destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    auto pending = ggml_allspark_bind_unary(dst);
+    pending->op = std::make_unique<allspark::aclib::SumOp>(pending->inputs, pending->outputs,
+        allspark::aclib::SumAttrs(int64_t(-1), true), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a contiguous F32 inclusive row-wise scan.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Scan destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    auto pending = ggml_allspark_bind_unary(dst);
+    pending->op = std::make_unique<allspark::aclib::CumsumOp>(pending->inputs, pending->outputs,
+        allspark::aclib::CumsumAttrs(-1), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a periodic repeat using four reversed ggml axes.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Repeat destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    std::vector<int64_t> repeats;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        repeats.push_back(dst->ne[axis] / dst->src[0]->ne[axis]);
+    }
+    auto pending = ggml_allspark_bind_unary(dst);
+    pending->op = std::make_unique<allspark::aclib::RepeatOp>(pending->inputs, pending->outputs,
+        allspark::aclib::RepeatAttrs(std::move(repeats)), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
