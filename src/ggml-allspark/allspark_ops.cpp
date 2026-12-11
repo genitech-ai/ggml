@@ -271,6 +271,40 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
 }
 
 /**
+ * @brief Submits a four-axis constant or circular padding operation.
+ *
+ * Uses element strides for the input and a continuous output. Circular padding
+ * is limited to nonnegative widths by the ACLIB GGML compatibility contract.
+ * @param ctx Backend context owning the stream and temporary memory pool.
+ * @param dst PAD destination and its source.
+ * @return True when queued, false on submission failure.
+ * @pre The node metadata is supported by the AllSpark device.
+ * @note Descriptors and the operator remain alive until stream completion.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const size_t element_size = ggml_type_size(src->type);
+    ggml_allspark_tensor_layout input_layout, output_layout;
+    std::vector<int64_t> padding;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        padding.push_back(ggml_get_op_params_i32(dst, 2 * axis));
+        padding.push_back(ggml_get_op_params_i32(dst, 2 * axis + 1));
+    }
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input_layout.append(src->ne[axis], src->nb[axis] / element_size);
+        output_layout.append(dst->ne[axis], dst->nb[axis] / element_size);
+    }
+    const auto dtype = ggml_allspark_dtype(src->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(dtype, src->data, input_layout) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(dtype, dst->data, output_layout) };
+    const char * mode = ggml_get_op_params_i32(dst, 8) ? "circular" : "constant";
+    pending->op = std::make_unique<allspark::aclib::PadOp>(pending->inputs, pending->outputs,
+        allspark::aclib::PadAttrs(std::move(padding), mode, 0.0), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Binds prepared binary operands to a new in-flight record.
  * @param dst Destination node and its sources.
  * @param plan Prepared operand descriptors.

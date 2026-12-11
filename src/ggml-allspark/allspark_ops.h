@@ -44,6 +44,19 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Submits a four-axis constant or circular padding operation.
+ *
+ * Uses element strides for the input and a continuous output. Circular padding
+ * is limited to nonnegative widths by the ACLIB GGML compatibility contract.
+ * @param ctx Backend context owning the stream and temporary memory pool.
+ * @param dst PAD destination and its source.
+ * @return True when queued, false on submission failure.
+ * @pre The node metadata is supported by the AllSpark device.
+ * @note Descriptors and the operator remain alive until stream completion.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
  * ADD retains its existing storage checks. Other binary operations use a

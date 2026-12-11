@@ -46,6 +46,13 @@ struct ggml_allspark_binary_plan {
 };
 
 /**
+ * @brief Maps a ggml scalar type to an ACLIB data type.
+ * @param type The ggml element type.
+ * @return The ACLIB type, or kDefault if it cannot be represented.
+ */
+allspark::aclib::DataType ggml_allspark_dtype(ggml_type type);
+
+/**
  * @brief Computes the byte span of a ggml tensor.
  *
  * The span includes gaps between strided elements and matches ggml_nbytes for
