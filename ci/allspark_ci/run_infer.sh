@@ -4,8 +4,8 @@ set -euo pipefail
 
 usage() {
     cat <<'USAGE'
-Usage: bash ci/allspark_ci/run_infer.sh
-       bash ci/allspark_ci/run_infer.sh test --run-dir DIR
+Usage: bash ci/allspark_ci/run_infer.sh [--board ID --config FILE]
+       bash ci/allspark_ci/run_infer.sh test --run-dir DIR [--board ID --config FILE]
 Build the current ggml working tree and test it on the assigned inference card.
 
 Environment overrides:
@@ -13,7 +13,9 @@ Environment overrides:
   ALLSPARK_INFER_IMAGE       Local Ubuntu 24.04 ADK image
   ALLSPARK_INFER_SDK_DIR     SDK cache (default: ~/.cache/ggml/allspark-infer)
   ALLSPARK_PCIE_DEVICE      Assigned PCIe device (default: /dev/nxc2c_pcie_c0)
-  ALLSPARK_INFER_CARD_CONFIG  Host JSON mapping of PCIe devices to ADB serials
+  ALLSPARK_INFER_BOARD      Assigned board ID
+  ALLSPARK_INFER_CONFIG     Site JSON mapping of Infer board IDs
+  ALLSPARK_INFER_CARD_CONFIG  Legacy Host PCIe-to-ADB mapping
   ALLSPARK_INFER_ADB_PORT   ADB server port override
   GX815P_HOST_IDK_ROOT       Host IDK root (default: /usr/local/idk)
 USAGE
@@ -22,23 +24,20 @@ USAGE
 fail() { printf 'AllSpark inference CI: %s\n' "$*" >&2; exit 2; }
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then usage; exit 0; fi
-case $# in
-    0) ;;
-    3) [[ "$1" == test && "$2" == --run-dir && -n "$3" ]] || fail "expected test --run-dir DIR" ;;
-    *) usage >&2; exit 2 ;;
-esac
-
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+source "$here/script/board_options.source"
+board=${ALLSPARK_INFER_BOARD:-}
+board_config=${ALLSPARK_INFER_CONFIG:-}
+parse_board_options "$@"
 repo=$(git -C "$here" rev-parse --show-toplevel)
 image=${ALLSPARK_INFER_IMAGE:-sha256:ec75c94ffd6ba259359c03b6b4ef4289204908510a986e4c88ccc6254036150a}
 idk=$(realpath -m "${GX815P_HOST_IDK_ROOT:-${IDK_ROOT:-/usr/local/idk}}")
-pcie=${ALLSPARK_PCIE_DEVICE:-/dev/nxc2c_pcie_c0}
 lock_root=/var/lock/ggml-allspark
 
 docker image inspect "$image" >/dev/null || fail "set ALLSPARK_INFER_IMAGE to an installed Ubuntu 24.04 ADK image"
 checkout=$(git -C "$repo" rev-parse HEAD)
-if (( $# )); then
-    run_dir=$(realpath -m "$3")
+if (( test_only )); then
+    run_dir=$(realpath -m "$run_dir")
     run=$run_dir
     run_directory_hash=$(printf '%s' "$run_dir" | sha256sum)
     ALLSPARK_RUN_ID=${ALLSPARK_RUN_ID:-infer-${run_directory_hash%% *}}
@@ -86,22 +85,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-if (( $# == 0 )); then
-    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
-    mkdir -p "$sdk/downloads"
-    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
-        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
-        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
-        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
-        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
-    container="ggml-infer-$ALLSPARK_RUN_ID-build"
-    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
-        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
-    container=""
-    digest=$(sha256sum "$run_dir/prepared.json")
-    export ALLSPARK_PREPARED_SHA256=${digest%% *}
-fi
-
 mkdir -p "$run_dir"
 exec 7>>"$run_dir/.infer-test.lock"
 flock -n 7 || fail "Test is already using $run_dir"
@@ -124,6 +107,36 @@ preflight_fail() {
     fi
     exit 2
 }
+
+card_config=(python3 -B "$here/script/infer_card_config.py")
+if [[ -n "$board" || -n "$board_config" ]]; then
+    card_args=(--board "$board")
+    mapping=$board_config
+    requested_pcie=${ALLSPARK_PCIE_DEVICE:-}
+else
+    card_args=()
+    mapping=${ALLSPARK_INFER_CARD_CONFIG:-}
+    requested_pcie=${ALLSPARK_PCIE_DEVICE:-/dev/nxc2c_pcie_c0}
+fi
+[[ -z "$mapping" ]] || card_args+=(--mapping "$mapping")
+pcie=$("${card_config[@]}" --print-pcie "${card_args[@]}" --pcie "$requested_pcie" 2>&1) || preflight_fail "$pcie"
+printf 'Infer Test Host %s, board %s, PCIe %s\n' "$(hostname)" "${board:-legacy}" "$pcie"
+
+if (( ! test_only )); then
+    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
+    mkdir -p "$sdk/downloads"
+    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
+        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
+        -e ALLSPARK_ACLIB_TARBALL -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
+        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
+        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
+    container="ggml-infer-$ALLSPARK_RUN_ID-build"
+    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
+        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
+    container=""
+    digest=$(sha256sum "$run_dir/prepared.json")
+    export ALLSPARK_PREPARED_SHA256=${digest%% *}
+fi
 
 [[ -c "$pcie" && "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
 card_index=${BASH_REMATCH[1]}
@@ -171,11 +184,9 @@ payload_sha=$(docker exec "$container" "${runner[@]}" payload-sha256 "${contract
 verification=$(cd "$run_dir" && printf '%s  payload.tgz\n' "$payload_sha" | sha256sum -c - 2>&1) || preflight_fail "$verification"
 printf '%s\n' "$verification"
 
-card_args=(--pcie "$pcie" --card "$card_index" --report "$card_report")
-[[ -z "${ALLSPARK_INFER_CARD_CONFIG:-}" ]] || card_args+=(--mapping "$ALLSPARK_INFER_CARD_CONFIG")
 [[ -z "${ALLSPARK_INFER_ADB_PORT:-}" ]] || card_args+=(--adb-port "$ALLSPARK_INFER_ADB_PORT")
 preflight_status=0
-python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" || preflight_status=$?
+"${card_config[@]}" "${card_args[@]}" --pcie "$pcie" --card "$card_index" --report "$card_report" || preflight_status=$?
 if [[ -f "$preflight_dir/card-before.log" ]]; then cp "$preflight_dir/card-before.log" "$run/card-before.log"; fi
 (( preflight_status == 0 )) || preflight_fail "Device Runtime configuration check failed"
 

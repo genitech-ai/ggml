@@ -10,14 +10,14 @@
 
 ## Jenkins
 
-在 Jenkins agent 的 ggml checkout 根目录执行对应命令。设置 `ALLSPARK_SOURCE_MODE=checkout` 后，构建前会校验已跟踪文件与 checkout 的提交一致。推理卡使用带 Docker、PCIe 设备和 Host IDK 的 agent。
+在 Jenkins agent 的 ggml checkout 根目录执行对应命令。设置 `ALLSPARK_SOURCE_MODE=checkout` 后，构建前会校验已跟踪文件与 checkout 的提交一致。推理卡由 Jenkins 的板卡资源分配提供 `BOARD_ID` 和对应站点的 `BOARD_CONFIG`。推理卡入口在配有 Docker、PCIe 设备和 Host IDK 的 Test Host 执行。
 
 ```bash
 ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_sim.sh
-ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_infer.sh
+ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_infer.sh --board "$BOARD_ID" --config "$BOARD_CONFIG"
 ```
 
-两条命令用于各自的 Jenkins 作业。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。为推理卡 agent 配置下文的 PCIe 到 ADB 映射。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
+这些命令用于各自的 Jenkins 作业。推理卡一键入口在编译前校验站点配置。推理卡独立 Test 阶段在 `test --run-dir "$RUN_DIR"` 后传同样的板卡参数。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置 SDK 缓存。
 
 Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
 
@@ -52,7 +52,8 @@ sha256sum "$PWD/out/$ALLSPARK_RUN_ID/prepared.json"
 
 ```bash
 bash ci/allspark_ci/run.sh verify --target infer --run-dir "$RUN_DIR"
-bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
+bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR" \
+    --board "$ALLSPARK_INFER_BOARD" --config "$ALLSPARK_INFER_CONFIG"
 ```
 
 Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 核对提交、run ID、目标和测试清单。SIM 随后直接解包执行，Infer 在解包前还会复算 `payload.tgz` 的 SHA-256。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。
@@ -61,21 +62,27 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 推理卡 Device Runtime 配置
 
-将 `ALLSPARK_INFER_CARD_CONFIG` 指向 Test Host 上的 JSON 文件，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。Host 的 Python 用于板端配置检查，板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
+通过 `--board ID --config FILE` 选择 Test Host 站点配置中的板卡，也可使用 `ALLSPARK_INFER_BOARD` 和 `ALLSPARK_INFER_CONFIG`。ID 对应 Jenkins 分配的板卡资源，`expected_host` 填实际执行 `hostname` 的输出。Test Host 需要 `npu-smi`、`sha256sum`、已配置的 ADB 服务和 Python 3.8 或更高版本，板端需要 Python 3。ADB 服务端口可通过 `ALLSPARK_INFER_ADB_PORT` 指定。Build 和 Test 容器使用镜像内的 Python 3.12。
 
 ```json
 {
-    "/dev/nxc2c_pcie_c0": {
+    "infer-a": {
+        "expected_host": "assigned-test-host",
+        "pcie_device": "/dev/nxc2c_pcie_c0",
         "adb_serial": "assigned-board-serial",
         "apply": true
     }
 }
 ```
 
+已有按 PCIe 设备为键的映射可继续通过 `ALLSPARK_INFER_CARD_CONFIG` 传入，配合 `ALLSPARK_PCIE_DEVICE` 选卡。使用板卡 ID 时，PCIe 节点以站点配置为准。显式传入的 `ALLSPARK_PCIE_DEVICE` 须与所选板卡一致。离线构建可通过 `ALLSPARK_ACLIB_TARBALL` 指定位于 `ALLSPARK_INFER_SDK_DIR` 中的预置归档，并设置 `ALLSPARK_ACLIB_SHA256` 校验。
+
 Host 在读取板端 `/etc/config/art/async_copy_buffer_config.json` 前锁定该物理卡、确认 chip 0 上没有 `npu_worker`，并持锁到测试容器退出。
 
-- **CI 专用卡**默认使用 `apply: true`，可省略 `apply`。将所有 profile 的 `kernelbuffer_size` 设为整数 `256` MiB，补齐缺失的字段。值全部符合时直接通过。需要更新时，脚本保留原配置备份、属主和权限，原子替换后回读所有 profile。读回失败时尝试恢复备份并终止测试。
-- **共享卡**需显式设置 `apply: false`。只读检查 CI 使用的 profile，按板端进程名、板端环境指定的 profile、`default` 的顺序匹配。`worker` 默认为 `npu_worker`，`profile_env` 填写板端启动器实际为该进程设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`，未设置时留空。选中的 profile 未配置为 `256` MiB 时报告 `INFRA_FAIL`。
+- **CI 专用卡**在站点配置中显式设置 `apply: true`。将所有 profile 的 `kernelbuffer_size` 设为整数 `256` MiB，补齐缺失的字段。值全部符合时直接通过。需要更新时，脚本保留原配置备份、属主和权限，原子替换后回读所有 profile。读回失败时尝试恢复备份并终止测试。
+- **共享卡**使用 `apply: false`，按板卡 ID 配置时也可省略该字段。只读检查 CI 使用的 profile，按板端进程名、板端环境指定的 profile、`default` 的顺序匹配。`worker` 默认为 `npu_worker`，`profile_env` 填写板端启动器实际为该进程设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`，未设置时留空。选中的 profile 未配置为 `256` MiB 时报告 `INFRA_FAIL`。
+
+旧版按 PCIe 为键的映射省略 `apply` 时默认执行更新。
 
 Test 报告的 `card_config` 包含卡、chip 和读回结果。专用卡还记录各 profile 的原值和已更新的 profile 列表，共享卡记录选中的 profile 及其检查值。真机验收时，从当轮板端 `allspark_runtime.log` 核对 `kernelbuffer_size[268435456]`，并检查该测试窗口内是否新增 `RegisterFatBin` 或 `kernelBufferSegAllocator_ AllocMulti failed`。
 

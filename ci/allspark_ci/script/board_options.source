@@ -1,0 +1,28 @@
+# Parse Infer board selection and standalone Test options.
+parse_board_options() {
+    test_only=0
+    run_dir=""
+    if [[ "${1:-}" == test ]]; then
+        test_only=1
+        shift
+    fi
+    while (( $# )); do
+        case "$1" in
+            --board|--config|--run-dir)
+                [[ $# -ge 2 && -n "$2" ]] || { usage >&2; return 2; }
+                case "$1" in
+                    --board) board=$2 ;;
+                    --config) board_config=$2 ;;
+                    --run-dir) run_dir=$2 ;;
+                esac
+                shift 2
+                ;;
+            *) usage >&2; return 2 ;;
+        esac
+    done
+    if { (( test_only )) && [[ -z "$run_dir" ]]; } ||
+       { (( ! test_only )) && [[ -n "$run_dir" ]]; }; then
+        usage >&2
+        return 2
+    fi
+}
