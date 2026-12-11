@@ -46,6 +46,27 @@ struct ggml_allspark_binary_plan {
 };
 
 /**
+ * @brief Holds non-owning unary operand layouts and types for one submission.
+ *
+ * The plan owns only metadata and lives until descriptors have been bound.
+ * Entries are ordered as source and destination.
+ */
+struct ggml_allspark_unary_plan {
+    std::array<ggml_allspark_tensor_layout, 2> layouts;
+    std::array<allspark::aclib::DataType, 2> dtypes{};
+};
+
+/**
+ * @brief Prepares four-dimensional unary operand descriptors.
+ *
+ * Preserves all ggml axes and element strides, including non-contiguous input.
+ * @param tensor Destination with one source.
+ * @param plan Output metadata, valid only on success.
+ * @return True for representable nonempty scalar layouts.
+ */
+bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary_plan & plan);
+
+/**
  * @brief Computes the byte span of a ggml tensor.
  *
  * The span includes gaps between strided elements and matches ggml_nbytes for

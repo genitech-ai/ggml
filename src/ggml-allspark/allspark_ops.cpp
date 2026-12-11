@@ -363,3 +363,30 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
+
+/**
+ * @brief Submits constant or circular padding to the backend stream.
+ *
+ * Uses all four ggml axes and preserves input strides. Circular negative
+ * padding is excluded because ACLIB and ggml have different semantics.
+ * @param ctx Backend context owning the stream and in-flight resources.
+ * @param dst Padding destination and source.
+ * @return True when queued, false on submission failure.
+ * @pre The node has passed the device support checks.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    if (!ggml_allspark_prepare_unary(dst, plan)) {
+        return false;
+    }
+    std::vector<int64_t> pads;
+    for (int index = 0; index < 2 * GGML_MAX_DIMS; ++index) {
+        pads.push_back(ggml_get_op_params_i32(dst, index));
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(plan.dtypes[0], dst->src[0]->data, plan.layouts[0]) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(plan.dtypes[1], dst->data, plan.layouts[1]) };
+    pending->op = std::make_unique<allspark::aclib::PadOp>(pending->inputs, pending->outputs,
+        allspark::aclib::PadAttrs(std::move(pads), ggml_get_op_params_i32(dst, 8) ? "circular" : "constant", 0.0), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}

@@ -126,6 +126,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
     switch (dst->op) {
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
+        case GGML_OP_PAD:
+            return ggml_allspark_pad(ctx, dst);
         case GGML_OP_MUL:
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
@@ -954,6 +956,22 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_PAD: {
+            ggml_allspark_unary_plan plan;
+            if (!ggml_allspark_prepare_unary(op, plan) || op->type != op->src[0]->type ||
+                !ggml_is_contiguous(op)) {
+                return false;
+            }
+            if (ggml_get_op_params_i32(op, 8)) {
+                for (int index = 0; index < 2 * GGML_MAX_DIMS; ++index) {
+                    if (ggml_get_op_params_i32(op, index) < 0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
 
         case GGML_OP_MUL:
         case GGML_OP_SUB: {
