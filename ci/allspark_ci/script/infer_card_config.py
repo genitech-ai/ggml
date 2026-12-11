@@ -115,7 +115,7 @@ def preflight(args, report):
     if not isinstance(card, dict):
         raise ValueError(f"no Device Runtime mapping for {args.pcie}")
     serial = card.get("adb_serial")
-    apply = card.get("apply", False)
+    apply = card.get("apply", True)
     if not isinstance(serial, str) or not serial or type(apply) is not bool:
         raise ValueError(f"invalid Device Runtime mapping for {args.pcie}")
     if any(device != args.pcie and isinstance(entry, dict) and entry.get("adb_serial") == serial
