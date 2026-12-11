@@ -14,10 +14,18 @@
 
 ```bash
 ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_sim.sh
-ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_infer.sh
 ```
 
-两条命令用于各自的 Jenkins 作业。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。为推理卡 agent 配置下文的 PCIe 到 ADB 映射。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
+推理卡作业先分配并锁定板卡，再在对应的 Test Host 上执行。将资源分配结果中的 PCIe 节点和该 Host 可读的 PCIe 到 ADB 映射文件路径分别传给 `ALLSPARK_PCIE_DEVICE` 和 `ALLSPARK_INFER_CARD_CONFIG`。示例中的 `ASSIGNED_PCIE_DEVICE` 和 `ASSIGNED_CARD_CONFIG` 由作业根据本轮分配的资源填充。
+
+```bash
+ALLSPARK_SOURCE_MODE=checkout \
+ALLSPARK_PCIE_DEVICE="$ASSIGNED_PCIE_DEVICE" \
+ALLSPARK_INFER_CARD_CONFIG="$ASSIGNED_CARD_CONFIG" \
+    bash ci/allspark_ci/run_infer.sh
+```
+
+一键入口在 Build 之前校验 PCIe 节点及其映射项。配置缺失或无效时返回 `INFRA_FAIL` 并生成 JUnit。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
 
 Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
 
@@ -52,7 +60,9 @@ sha256sum "$PWD/out/$ALLSPARK_RUN_ID/prepared.json"
 
 ```bash
 bash ci/allspark_ci/run.sh verify --target infer --run-dir "$RUN_DIR"
-bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
+ALLSPARK_PCIE_DEVICE="$ASSIGNED_PCIE_DEVICE" \
+ALLSPARK_INFER_CARD_CONFIG="$ASSIGNED_CARD_CONFIG" \
+    bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
 ```
 
 Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 核对提交、run ID、目标和测试清单。SIM 随后直接解包执行，Infer 在解包前还会复算 `payload.tgz` 的 SHA-256。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。

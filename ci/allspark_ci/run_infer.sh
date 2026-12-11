@@ -12,7 +12,7 @@ Environment overrides:
   ALLSPARK_SOURCE_MODE      worktree (default) or checkout (require clean tracked files)
   ALLSPARK_INFER_IMAGE       Local Ubuntu 24.04 ADK image
   ALLSPARK_INFER_SDK_DIR     SDK cache (default: ~/.cache/ggml/allspark-infer)
-  ALLSPARK_PCIE_DEVICE      Assigned PCIe device (default: /dev/nxc2c_pcie_c0)
+  ALLSPARK_PCIE_DEVICE      Assigned PCIe device (manual default: /dev/nxc2c_pcie_c0)
   ALLSPARK_INFER_CARD_CONFIG  Host JSON mapping of PCIe devices to ADB serials
   ALLSPARK_INFER_ADB_PORT   ADB server port override
   GX815P_HOST_IDK_ROOT       Host IDK root (default: /usr/local/idk)
@@ -86,22 +86,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-if (( $# == 0 )); then
-    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
-    mkdir -p "$sdk/downloads"
-    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
-        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
-        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
-        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
-        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
-    container="ggml-infer-$ALLSPARK_RUN_ID-build"
-    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
-        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
-    container=""
-    digest=$(sha256sum "$run_dir/prepared.json")
-    export ALLSPARK_PREPARED_SHA256=${digest%% *}
-fi
-
 mkdir -p "$run_dir"
 exec 7>>"$run_dir/.infer-test.lock"
 flock -n 7 || fail "Test is already using $run_dir"
@@ -125,8 +109,38 @@ preflight_fail() {
     exit 2
 }
 
-[[ -c "$pcie" && "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
+mapping=${ALLSPARK_INFER_CARD_CONFIG:-}
+[[ -n "$mapping" ]] || preflight_fail "set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file for the assigned card"
+if [[ -n "${JENKINS_URL:-}" || "${BUILD_TAG:-}" == jenkins-* ]]; then
+    [[ -n "${ALLSPARK_PCIE_DEVICE:-}" ]] || preflight_fail "set ALLSPARK_PCIE_DEVICE to the PCIe device assigned by Jenkins"
+fi
+[[ "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
 card_index=${BASH_REMATCH[1]}
+[[ -f "$mapping" && -r "$mapping" ]] || preflight_fail "cannot read the Host PCIe-to-ADB mapping file: $mapping"
+
+# Keep the same mapping for the check before Build and the locked Test.
+mapping_snapshot="$preflight_dir/card-mapping.json"
+cp -- "$mapping" "$mapping_snapshot" || preflight_fail "cannot copy the Host PCIe-to-ADB mapping file: $mapping"
+mapping_error=$(python3 -B "$here/script/infer_card_mapping.py" --pcie "$pcie" --mapping "$mapping_snapshot" 2>&1) \
+    || preflight_fail "invalid Host PCIe-to-ADB mapping $mapping: $mapping_error"
+[[ -c "$pcie" ]] || preflight_fail "invalid PCIe device: $pcie"
+
+if (( $# == 0 )); then
+    sdk=$(realpath -m "${ALLSPARK_INFER_SDK_DIR:-$HOME/.cache/ggml/allspark-infer}")
+    mkdir -p "$sdk/downloads"
+    build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
+        -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
+        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
+        -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
+        -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
+    container="ggml-infer-$ALLSPARK_RUN_ID-build"
+    docker run "${common_args[@]}" --name "$container" --user "$owner" "${build_args[@]}" "$image" \
+        ci/allspark_ci/run.sh build --target infer --run-dir "$run_dir" 2>&1 | tee "$run/build-console.log"
+    container=""
+    digest=$(sha256sum "$run_dir/prepared.json")
+    export ALLSPARK_PREPARED_SHA256=${digest%% *}
+fi
+
 for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
     [[ -c "$device" ]] || preflight_fail "missing device: $device"
 done
@@ -171,8 +185,7 @@ payload_sha=$(docker exec "$container" "${runner[@]}" payload-sha256 "${contract
 verification=$(cd "$run_dir" && printf '%s  payload.tgz\n' "$payload_sha" | sha256sum -c - 2>&1) || preflight_fail "$verification"
 printf '%s\n' "$verification"
 
-card_args=(--pcie "$pcie" --card "$card_index" --report "$card_report")
-[[ -z "${ALLSPARK_INFER_CARD_CONFIG:-}" ]] || card_args+=(--mapping "$ALLSPARK_INFER_CARD_CONFIG")
+card_args=(--pcie "$pcie" --card "$card_index" --report "$card_report" --mapping "$mapping_snapshot")
 [[ -z "${ALLSPARK_INFER_ADB_PORT:-}" ]] || card_args+=(--adb-port "$ALLSPARK_INFER_ADB_PORT")
 preflight_status=0
 python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" || preflight_status=$?

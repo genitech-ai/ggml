@@ -106,29 +106,14 @@ def configure_device(args, report):
 
 
 def preflight(args, report):
-    if not args.mapping:
-        raise ValueError("set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file")
-    mapping = json.loads(args.mapping.read_text())
-    if not isinstance(mapping, dict):
-        raise ValueError("expected a Device Runtime mapping keyed by PCIe device")
-    card = mapping.get(args.pcie)
-    if not isinstance(card, dict):
-        raise ValueError(f"no Device Runtime mapping for {args.pcie}")
-    serial = card.get("adb_serial")
-    apply = card.get("apply", True)
-    if not isinstance(serial, str) or not serial or type(apply) is not bool:
-        raise ValueError(f"invalid Device Runtime mapping for {args.pcie}")
-    if any(device != args.pcie and isinstance(entry, dict) and entry.get("adb_serial") == serial
-           for device, entry in mapping.items()):
-        raise ValueError(f"ADB serial {serial!r} maps to multiple PCIe devices")
+    # This import is only used on the Test Host. The Device executes --device.
+    from infer_card_mapping import card_settings
+
+    serial, apply, worker, profile_env = card_settings(args.pcie, args.mapping)
     report.update(adb_serial=serial, mode="apply" if apply else "check")
     if apply:
         device_args = ["--apply"]
     else:
-        worker = card.get("worker", "npu_worker")
-        profile_env = card.get("profile_env", "")
-        if not isinstance(worker, str) or not worker or not isinstance(profile_env, str):
-            raise ValueError(f"invalid Device Runtime profile mapping for {args.pcie}")
         report["worker"] = worker
         device_args = ["--worker=" + worker, "--profile-env=" + profile_env]
 
