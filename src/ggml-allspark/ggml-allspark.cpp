@@ -130,6 +130,12 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
             return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
+        case GGML_OP_SUM_ROWS:
+            return ggml_allspark_sum_rows(ctx, dst);
+        case GGML_OP_CUMSUM:
+            return ggml_allspark_cumsum(ctx, dst);
+        case GGML_OP_REPEAT:
+            return ggml_allspark_repeat(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -954,6 +960,21 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_SUM_ROWS:
+            return ggml_allspark_unary_supported(op) && op->type == GGML_TYPE_F32 &&
+                   ggml_is_contiguous(op) && op->ne[0] == 1 &&
+                   op->ne[1] == op->src[0]->ne[1] && op->ne[2] == op->src[0]->ne[2] &&
+                   op->ne[3] == op->src[0]->ne[3];
+
+        case GGML_OP_CUMSUM:
+            return ggml_allspark_unary_supported(op) && op->type == GGML_TYPE_F32 &&
+                   ggml_are_same_shape(op, op->src[0]) && ggml_is_contiguous(op->src[0]) &&
+                   ggml_is_contiguous(op);
+
+        case GGML_OP_REPEAT:
+            return ggml_allspark_unary_supported(op) && ggml_can_repeat(op->src[0], op) &&
+                   ggml_is_contiguous(op);
 
         case GGML_OP_MUL:
         case GGML_OP_SUB: {

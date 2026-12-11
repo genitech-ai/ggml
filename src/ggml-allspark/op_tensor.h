@@ -59,6 +59,13 @@ struct ggml_allspark_binary_plan {
 bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 
 /**
+ * @brief Maps a scalar ggml type to its ACLIB representation.
+ * @param type The ggml scalar type.
+ * @return The ACLIB type, or kDefault when it is not representable.
+ */
+allspark::aclib::DataType ggml_allspark_dtype(ggml_type type);
+
+/**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
  * Maps each representable scalar operand type independently.

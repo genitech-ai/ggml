@@ -44,6 +44,37 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Submits a row-wise F32 sum with a retained reduction axis.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Sum destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a contiguous F32 inclusive row-wise scan.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Scan destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a periodic repeat using four reversed ggml axes.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Repeat destination and input.
+ * @return True if queued, false on submission failure.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a unary node's descriptor types, shapes and strides.
+ * @param dst Destination and its input; storage is not inspected.
+ * @return True when both descriptors are representable and nonempty.
+ */
+bool ggml_allspark_unary_supported(const ggml_tensor * dst);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
  * ADD retains its existing storage checks. Other binary operations use a
