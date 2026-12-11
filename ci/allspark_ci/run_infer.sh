@@ -107,19 +107,24 @@ exec 7>>"$run_dir/.infer-test.lock"
 flock -n 7 || fail "Test is already using $run_dir"
 preflight_dir=$(mktemp -d "$run_dir/.card-preflight.XXXXXX")
 card_report="$preflight_dir/card-config.json"
+container_report=/run/allspark-card-preflight/card-config.json
 runner=(python3 -B "$here/runner.py")
 timeout=${ALLSPARK_CASE_TIMEOUT:-600}
 contract=(--target infer --run-dir "$run_dir" --commit "$ALLSPARK_EXPECTED_COMMIT" --run-id "$ALLSPARK_RUN_ID"
           --timeout "${timeout%s}")
-[[ -z "${ALLSPARK_PREPARED_SHA256:-}" ]] || contract+=(--manifest-sha256 "$ALLSPARK_PREPARED_SHA256")
+preflight_mount=(-v "$preflight_dir:/run/allspark-card-preflight:ro")
 
 preflight_fail() {
-    "${runner[@]}" test "${contract[@]}" --card-config "$card_report" --card-preflight-error "$1"
+    local report_args=("${runner[@]}" test "${contract[@]}" --card-config "$container_report" --card-preflight-error "$1")
+    if [[ -n "$container" ]]; then
+        docker exec --user "$owner" "$container" "${report_args[@]}" || true
+    else
+        docker run "${common_args[@]}" --user "$owner" "${preflight_mount[@]}" "$image" \
+            -c 'exec "$@"' bash "${report_args[@]}" || true
+    fi
     exit 2
 }
 
-verification=$("${runner[@]}" verify "${contract[@]}" 2>&1) || preflight_fail "$verification"
-printf '%s\n' "$verification"
 [[ -c "$pcie" && "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
 card_index=${BASH_REMATCH[1]}
 for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
@@ -136,6 +141,36 @@ card_lock="$lock_root/$card_key.lock"
 exec 8<"$card_lock" || preflight_fail "cannot open the lock for $pcie"
 flock -n 8 || preflight_fail "card $card_index is busy"
 
+# The Test container stays available for manifest verification and reporting.
+container=$(docker run "${common_args[@]}" -d --name "ggml-infer-${preflight_dir##*.}-test" --ulimit core=0 \
+    --device "$pcie" --device /dev/nxc2c_pcie_ctrl \
+    --device /dev/dma_heap/system --device /dev/udmabuf \
+    -v "$idk:$idk:ro" "${preflight_mount[@]}" \
+    -e "GX815P_HOST_IDK_ROOT=$idk" -e "ALLSPARK_CARD_CONFIG_REPORT=$container_report" \
+    -e ALLSPARK_CASE_TIMEOUT \
+    "$image" -c '
+        stop_test() {
+            if read -r test_pid 2>/dev/null </run/allspark-test.pid; then
+                kill -TERM "$test_pid" 2>/dev/null || true
+                while [[ -e /run/allspark-test.pid ]]; do sleep 0.1; done
+            fi
+            exit 0
+        }
+        trap stop_test INT TERM
+        sleep infinity &
+        wait
+    ') || preflight_fail "cannot start Infer Test container"
+
+if [[ -z "${ALLSPARK_PREPARED_SHA256:-}" ]]; then
+    digest=$(sha256sum "$run_dir/prepared.json" 2>&1) || preflight_fail "$digest"
+    export ALLSPARK_PREPARED_SHA256=${digest%% *}
+fi
+contract+=(--manifest-sha256 "$ALLSPARK_PREPARED_SHA256")
+payload_sha=$(docker exec "$container" "${runner[@]}" payload-sha256 "${contract[@]}" 2>&1) || preflight_fail "$payload_sha"
+[[ "$payload_sha" =~ ^[0-9a-f]{64}$ ]] || preflight_fail "invalid payload SHA-256 from Test container"
+verification=$(cd "$run_dir" && printf '%s  payload.tgz\n' "$payload_sha" | sha256sum -c - 2>&1) || preflight_fail "$verification"
+printf '%s\n' "$verification"
+
 card_args=(--pcie "$pcie" --card "$card_index" --report "$card_report")
 [[ -z "${ALLSPARK_INFER_CARD_CONFIG:-}" ]] || card_args+=(--mapping "$ALLSPARK_INFER_CARD_CONFIG")
 [[ -z "${ALLSPARK_INFER_ADB_PORT:-}" ]] || card_args+=(--adb-port "$ALLSPARK_INFER_ADB_PORT")
@@ -144,19 +179,19 @@ python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" || preflight_st
 if [[ -f "$preflight_dir/card-before.log" ]]; then cp "$preflight_dir/card-before.log" "$run/card-before.log"; fi
 (( preflight_status == 0 )) || preflight_fail "Device Runtime configuration check failed"
 
-container="ggml-infer-${preflight_dir##*.}-test"
-docker run "${common_args[@]}" --name "$container" --ulimit core=0 \
-    --device "$pcie" --device /dev/nxc2c_pcie_ctrl \
-    --device /dev/dma_heap/system --device /dev/udmabuf \
-    -v "$idk:$idk:ro" -v "$card_report:/run/allspark-card-config.json:ro" \
-    -e "GX815P_HOST_IDK_ROOT=$idk" -e "ALLSPARK_CARD_CONFIG_REPORT=/run/allspark-card-config.json" \
-    -e ALLSPARK_PREPARED_SHA256 -e ALLSPARK_CASE_TIMEOUT \
-    "$image" -c '
-        trap '\''[[ ! -d "$1/results" ]] || chown -hR -- "$2" "$1/results"'\'' EXIT
-        bash ci/allspark_ci/run.sh test --target infer --run-dir "$1" &
-        test_pid=$!
-        trap '\''kill -TERM "$test_pid" 2>/dev/null || true; wait "$test_pid"; exit 130'\'' INT TERM
-        wait "$test_pid"
-    ' bash "$run_dir" "$owner" 2>&1 | tee "$run/test-console.log"
+docker exec -e ALLSPARK_PREPARED_SHA256 "$container" bash -c '
+    run_dir=$1
+    owner=$2
+    finish_test() {
+        [[ ! -d "$run_dir/results" ]] || chown -hR -- "$owner" "$run_dir/results"
+        rm -f /run/allspark-test.pid
+    }
+    trap finish_test EXIT
+    bash ci/allspark_ci/run.sh test --target infer --run-dir "$run_dir" &
+    test_pid=$!
+    printf "%s\n" "$test_pid" >/run/allspark-test.pid
+    wait "$test_pid"
+' bash "$run_dir" "$owner" 2>&1 | tee "$run/test-console.log" &
+wait "$!"
 
 printf 'Reports: %s/results/{final-result.json,junit.xml}\n' "$run_dir"

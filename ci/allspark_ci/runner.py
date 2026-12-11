@@ -121,13 +121,14 @@ def prepare(args):
     print(f"PREPARED {args.target} {args.commit} {args.run_id}", flush=True)
 
 
-def verify(args):
+def read_manifest(args):
     descriptor = args.run_dir / "prepared.json"
     if args.target == "asic" and not args.manifest_sha256:
         raise RunError("ASIC Test requires the prepared.json SHA-256 from Build")
-    if args.manifest_sha256 and digest(descriptor) != args.manifest_sha256:
+    content = descriptor.read_bytes()
+    if args.manifest_sha256 and hashlib.sha256(content).hexdigest() != args.manifest_sha256:
         raise RunError("prepared.json SHA-256 does not match the Build stage output")
-    manifest = json.loads(descriptor.read_text())
+    manifest = json.loads(content.decode())
     if not isinstance(manifest, dict) or (manifest.get("schema_version"), manifest.get("state")) != (1, "PREPARED"):
         raise RunError("unsupported or incomplete Build handoff")
     for field, expected in (("target", args.target), ("commit", args.commit), ("run_id", args.run_id)):
@@ -141,6 +142,11 @@ def verify(args):
     timeout = cases[0].get("timeout_sec")
     if type(timeout) is not int or timeout < 1 or cases != plan(timeout):
         raise RunError("invalid frozen test plan")
+    return manifest
+
+
+def verify(args):
+    manifest = read_manifest(args)
     payload = args.run_dir / "payload.tgz"
     if not payload.is_file():
         raise RunError(f"missing Build payload: {payload}")
@@ -324,7 +330,7 @@ def test(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("targets", "prepare", "verify", "test"))
+    parser.add_argument("action", choices=("targets", "prepare", "payload-sha256", "verify", "test"))
     parser.add_argument("--target", choices=("sim", "infer", "asic"), required=True)
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--commit", required=True)
@@ -345,6 +351,11 @@ def main():
                 print(case["argv"][0])
         elif args.action == "prepare":
             prepare(args)
+        elif args.action == "payload-sha256":
+            checksum = read_manifest(args).get("payload_sha256")
+            if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+                raise RunError("invalid payload SHA-256 in prepared.json")
+            print(checksum)
         elif args.action == "verify":
             verify(args)
             print(f"Verified {args.target} {args.commit} {args.run_id}")
