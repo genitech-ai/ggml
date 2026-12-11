@@ -13,7 +13,7 @@ Environment overrides:
   ALLSPARK_INFER_IMAGE       Local Ubuntu 24.04 ADK image
   ALLSPARK_INFER_SDK_DIR     SDK cache (default: ~/.cache/ggml/allspark-infer)
   ALLSPARK_PCIE_DEVICE      Assigned PCIe device (manual default: /dev/nxc2c_pcie_c0)
-  ALLSPARK_INFER_CARD_CONFIG  Host JSON mapping of PCIe devices to ADB serials
+  ALLSPARK_INFER_CARD_CONFIG  Host PCIe-to-ADB mapping (default: /etc/ggml-ci/infer-cards.json)
   ALLSPARK_INFER_ADB_PORT   ADB server port override
   GX815P_HOST_IDK_ROOT       Host IDK root (default: /usr/local/idk)
 USAGE
@@ -100,6 +100,9 @@ if (( $# == 0 )); then
     container=""
     digest=$(sha256sum "$run_dir/prepared.json")
     export ALLSPARK_PREPARED_SHA256=${digest%% *}
+    printf 'To rerun Test from this checkout with the assigned card, run\n'
+    printf 'ALLSPARK_EXPECTED_COMMIT=%q ALLSPARK_RUN_ID=%q ALLSPARK_PREPARED_SHA256=%q bash ci/allspark_ci/run_infer.sh test --run-dir %q\n' \
+        "$ALLSPARK_EXPECTED_COMMIT" "$ALLSPARK_RUN_ID" "$ALLSPARK_PREPARED_SHA256" "$run_dir"
 fi
 
 mkdir -p "$run_dir"
@@ -125,14 +128,13 @@ preflight_fail() {
     exit 2
 }
 
-mapping=${ALLSPARK_INFER_CARD_CONFIG:-}
-[[ -n "$mapping" ]] || preflight_fail "set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file for the assigned card on Test Host $(hostname)"
+mapping=${ALLSPARK_INFER_CARD_CONFIG:-/etc/ggml-ci/infer-cards.json}
 if [[ -n "${JENKINS_URL:-}" || "${BUILD_TAG:-}" == jenkins-* ]]; then
     [[ -n "${ALLSPARK_PCIE_DEVICE:-}" ]] || preflight_fail "set ALLSPARK_PCIE_DEVICE to the PCIe device assigned by Jenkins"
 fi
 [[ "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
 card_index=${BASH_REMATCH[1]}
-[[ -f "$mapping" && -r "$mapping" ]] || preflight_fail "cannot read the Host PCIe-to-ADB mapping file: $mapping"
+[[ -f "$mapping" && -r "$mapping" ]] || preflight_fail "cannot read PCIe-to-ADB mapping $mapping on Test Host $(hostname) for $pcie"
 
 # Use the same mapping for the Host check and locked board preflight.
 mapping_snapshot="$preflight_dir/card-mapping.json"

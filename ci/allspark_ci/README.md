@@ -16,16 +16,14 @@
 ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_sim.sh
 ```
 
-推理卡作业先分配并锁定板卡，再在对应的 Test Host 上执行。将资源分配结果中的 PCIe 节点和该 Host 可读的 PCIe 到 ADB 映射文件路径分别传给 `ALLSPARK_PCIE_DEVICE` 和 `ALLSPARK_INFER_CARD_CONFIG`。示例中的 `ASSIGNED_PCIE_DEVICE` 和 `ASSIGNED_CARD_CONFIG` 由作业根据本轮分配的资源填充。
+在实际持卡的 Test Host 上，将已核对的 PCIe 到 ADB 映射部署为 `/etc/ggml-ci/infer-cards.json`，并允许 Jenkins agent 读取。若站点使用其他路径，通过 `ALLSPARK_INFER_CARD_CONFIG` 覆盖。推理卡作业在板卡资源锁内，将本轮分配的 PCIe 节点传给 `ALLSPARK_PCIE_DEVICE`。示例中的 `ASSIGNED_PCIE_DEVICE` 由作业填充。
 
 ```bash
-ALLSPARK_SOURCE_MODE=checkout \
-ALLSPARK_PCIE_DEVICE="$ASSIGNED_PCIE_DEVICE" \
-ALLSPARK_INFER_CARD_CONFIG="$ASSIGNED_CARD_CONFIG" \
+ALLSPARK_SOURCE_MODE=checkout ALLSPARK_PCIE_DEVICE="$ASSIGNED_PCIE_DEVICE" \
     bash ci/allspark_ci/run_infer.sh
 ```
 
-一键入口先生成 Build 交接包，再在 Test 阶段校验 PCIe 节点及其映射项。Test 配置缺失或无效时，保留 Build 日志和交接包，并生成 `INFRA_FAIL` 报告和 JUnit。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
+一键入口先生成 Build 交接包，再在 Test 阶段校验 PCIe 节点及其映射项。Build 完成时输出独立 Test 的重跑命令，包含原提交、run ID、清单摘要和交接包目录。Test 配置缺失或无效时，保留 Build 日志和交接包，并生成 `INFRA_FAIL` 报告和 JUnit。补齐配置后，在 Jenkins 对应的板卡资源锁内进入原提交的 checkout，设置 `ALLSPARK_PCIE_DEVICE`，即可执行该命令。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
 
 Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
 
@@ -61,7 +59,6 @@ sha256sum "$PWD/out/$ALLSPARK_RUN_ID/prepared.json"
 ```bash
 bash ci/allspark_ci/run.sh verify --target infer --run-dir "$RUN_DIR"
 ALLSPARK_PCIE_DEVICE="$ASSIGNED_PCIE_DEVICE" \
-ALLSPARK_INFER_CARD_CONFIG="$ASSIGNED_CARD_CONFIG" \
     bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
 ```
 
@@ -71,7 +68,7 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 推理卡 Device Runtime 配置
 
-将 `ALLSPARK_INFER_CARD_CONFIG` 指向 Test Host 上的 JSON 文件，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。Host 的 Python 用于板端配置检查，板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
+在 Test Host 的映射文件中，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。Host 的 Python 用于板端配置检查，板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
 
 ```json
 {
