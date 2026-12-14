@@ -1,0 +1,72 @@
+"""Resolve a Jenkins assignment to one GX815P upper host and A-core."""
+
+import json
+import os
+from pathlib import Path
+import re
+
+import runner
+
+
+BOARD_LIBRARY = re.compile(r"lib(?:runtime|inference_api|nxmap|nx_buffer|nx_log)\.so(?:\.[A-Za-z0-9_.-]+)?")
+DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/asic_boards.json"
+
+
+def board_settings(config, board_id):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", board_id or "") or board_id == "auto":
+        raise runner.RunError("set ALLSPARK_ASIC_BOARD to the locked board ID")
+    boards = json.loads(Path(config or DEFAULT_CONFIG).read_text())
+    board = boards.get(board_id) if isinstance(boards, dict) else None
+    if not isinstance(board, dict):
+        raise runner.RunError(f"unknown ASIC board: {board_id}")
+    settings = dict(runtime_lib_dir="/usr/local/lib", npu_device="/dev/nnp0", kernelbuffer_policy="check") | board
+    if "host_ssh" in board or "board_ssh" in board:
+        # Existing site files use two SSH aliases with their own authentication and routing.
+        for key in ("host_ssh", "board_ssh"):
+            if not isinstance(board.get(key), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", board[key]):
+                raise runner.RunError(f"invalid SSH destination: {key}")
+    else:
+        for endpoint in ("host", "board"):
+            for key in (endpoint, endpoint + "_user"):
+                if not isinstance(board.get(key), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", board[key]):
+                    raise runner.RunError(f"invalid SSH setting: {key}")
+            port = board.get(endpoint + "_port")
+            if type(port) is not int or not 1 <= port <= 65535:
+                raise runner.RunError(f"invalid SSH port for {endpoint}")
+        for key in ("host_nfs_root", "mount_point"):
+            if not isinstance(board.get(key), str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", board[key]):
+                raise runner.RunError(f"invalid ASIC NFS path: {key}")
+        settings["host_runs_root"] = board["host_nfs_root"] + "/ggml-asic/runs"
+        settings["board_runs_root"] = board["mount_point"] + "/ggml-asic/runs"
+    for key in ("host_runs_root", "board_runs_root", "runtime_lib_dir", "npu_device", "runtime_log"):
+        if key == "runtime_log" and key not in settings:
+            continue
+        value = settings.get(key)
+        if not isinstance(value, str) or not value.startswith("/") or ".." in Path(value).parts or any(
+                character in value for character in "\r\n\0"):
+            raise runner.RunError(f"invalid absolute path: {key}")
+    policy = os.environ.get("GX815P_KERNELBUFFER_POLICY", settings["kernelbuffer_policy"])
+    if policy not in ("check", "apply") or (policy == "apply" and config and settings.get("dedicated") is not True):
+        raise runner.RunError("kernelbuffer apply requires a managed CI board or dedicated site board")
+    settings["kernelbuffer_policy"] = policy
+    profile = settings.get("profile_env", "")
+    if not isinstance(profile, str) or "\0" in profile:
+        raise runner.RunError("invalid kernelbuffer profile_env")
+    baseline = settings.get("runtime_sha256", {})
+    if not isinstance(baseline, dict) or any(
+            not BOARD_LIBRARY.fullmatch(name) or not isinstance(value, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", value)
+            for name, value in baseline.items()):
+        raise runner.RunError("invalid board runtime_sha256 baseline")
+    return settings
+
+
+def bind_board(settings, board_id, hostname):
+    # The board image and the shared CI lock namespace use the same platform prefix.
+    match = re.fullmatch(r"([a-zA-Z0-9]+)-[a-zA-Z0-9.-]+-" + re.escape(board_id), hostname, re.I)
+    if not match:
+        raise runner.RunError(f"ASIC board identity does not match {board_id}")
+    prefix = match[1].lower()
+    settings["hostname"] = hostname
+    if "host_ssh" in settings:
+        return Path(settings["host_runs_root"]) / ".locks"
+    return Path(settings["host_nfs_root"]) / f"{prefix}-ci" / ".locks"

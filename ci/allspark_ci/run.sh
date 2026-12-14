@@ -211,7 +211,7 @@ build_payload() (
     elif [[ "$target" == asic ]]; then
         python3 -B "$installer/asic.py" elf "$stage" > "$run_dir/elf-build.log"
         mkdir "$stage/control"
-        cp "$here/runner.py" "$installer/asic.py" "$stage/control/"
+        cp "$here/runner.py" "$installer/asic.py" "$installer/asic_board_config.py" "$stage/control/"
         python3 -B "$installer/asic.py" toolchain "$toolchain" "$build" > "$stage/toolchain-source.tsv"
     fi
     cp "$deps/aclib/source.tsv" "$stage/aclib-source.tsv"

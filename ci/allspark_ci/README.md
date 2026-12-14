@@ -111,37 +111,32 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 
 ## ASIC 板端 CI
 
-`run_asic.sh` 在构建机生成 AArch64 交接包，经上位机 NFS 部署，由 GX815P A-core 原生运行。Build 使用 ADK Runtime SDK 和 AArch64 ACLib。Test 使用板载 `/usr/local/lib` 的 Runtime、inference API、NXMAP 以及交接包里的 ACLib。
+使用 `ci/allspark_ci/Jenkinsfile.asic` 创建 Pipeline from SCM 作业。Build 先在 x86-64 agent 上用 ADK 交叉编译 AArch64 测试程序。Test 再申请一块共享板，通过上位机部署到 NFS，在 GX815P A-core 原生执行。测试包携带 ACLib，Runtime、inference API 和 NXMAP 由板端 `/usr/local/lib` 提供。
 
-```bash
-export ALLSPARK_ASIC_TOOLCHAIN_FILE=/path/to/adk-aarch64.cmake
-export ALLSPARK_ASIC_CONFIG=/path/to/asic-boards.json
-export ALLSPARK_ASIC_BOARD=p1a
-bash ci/allspark_ci/run_asic.sh
-```
+### Jenkins 配置
 
-工具链文件需设置 AArch64/Linux、目标编译器和板卡匹配的 sysroot。ASIC Build 使用 CMake 3.24 及以上版本。通过 `bash ci/allspark_ci/run.sh config --target asic` 查看选包结果。`GX815P_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256` 可固定下载包的摘要。
+| 变量 | 用途 |
+|---|---|
+| `GX815P_ASIC_AGENT` | 同时具备交叉编译环境和上位机网络访问权限的 agent 标签，默认 `linux` |
+| `ALLSPARK_ASIC_TOOLCHAIN_FILE` | 预装的 AArch64 ADK CMake 工具链，需配置目标编译器和 sysroot |
+| `GX815P_BOARD_POOL` | 与 PyTorch 共用的 Lockable Resources 标签，默认 `asic-37.202` |
+| `GX815P_HOST_CREDENTIAL_ID` | PyTorch 上位机 Secret File 的 Jenkins 凭据 ID |
+| `GX815P_BOARD_CREDENTIAL_ID` | PyTorch A-core Secret File 的 Jenkins 凭据 ID |
+| `GX815P_KERNELBUFFER_POLICY` | 默认 `check`，获准管理的 CI 板设置为 `apply` |
 
-板卡配置使用 SSH alias 或已配置的 `user@host`。上位机和 A-core 上的两个路径需指向同一个预置 NFS 共享目录，且允许传输账户及板端账户写入对应的运行和结果目录。SSH 使用当前账号的配置和已配置的认证。该板端账户需要 Python 3.12、`ldd`、`fuser`、`findmnt`，并能访问 NPU 和读取 `dmesg`。
+作业参数 `GX815P_BOARD_SELECTION` 默认 `auto`，也可指定 `p1a` 或 `p1b`。资源名为 `<池标签>_<板卡 ID>`。Pipeline 取得锁后从资源名提取 `ALLSPARK_ASIC_BOARD`，仅在 Test 阶段绑定 `GX815P_HOST_PASSWORD_FILE` 和 `GX815P_BOARD_PASSWORD_FILE`。两份文件各含一行密码。只在受信任的 checkout 上使用板卡凭据。
 
-```json
-{
-  "p1a": {
-    "jenkins_resource": "site-gx815p-p1a",
-    "host_ssh": "asic-upper-p1a",
-    "board_ssh": "asic-acore-p1a",
-    "host_runs_root": "/srv/nfs/ggml-asic/runs",
-    "board_runs_root": "/mnt/ggml-asic/runs",
-    "runtime_lib_dir": "/usr/local/lib",
-    "npu_device": "/dev/nnp0",
-    "kernelbuffer_policy": "check"
-  }
-}
-```
+默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、SCP 和 Python `pexpect`。上位机需支持 SSH、SCP、`flock`、`tar`、`sha256sum`，并能访问对应 A-core。两跳 SSH 接受首次连接的主机密钥，拒绝密钥变更。A-core 需具备 Python 3.12+、`findmnt`、`sha256sum`、`ldd`、`fuser`，允许访问 NPU 和读取 `dmesg`。
 
-共享板默认只读检查各用例实际选中的 kernel buffer profile。板端通过环境变量选 profile 时，在配置中填写 `profile_env`。仅专用板可配置 `"dedicated": true` 和 `"kernelbuffer_policy": "apply"`，允许持锁备份后把各 profile 更新到 256 MiB。配置 `runtime_log` 指向板端 Runtime 日志的绝对路径，可额外捕获该文件在本轮新增的记录。若站点固定了板载库版本，可在 `runtime_sha256` 中按动态链接器实际解析的库名配置预期 SHA-256，例如以 `libruntime.so` 或 `libnxmap.so.1.0` 为键。默认记录板载库路径和实收摘要。
+上位机的 `/home/jenkins/nfs/ggml-asic/runs` 和板端的 `/mnt_nfs/ggml-asic/runs` 需指向同一可写共享目录。CI 从板端主机名 `<平台>-<站点>-<板卡 ID>` 核对分配结果，使用现有 PyTorch 上位机锁目录和板端设备锁。部署后检查 NFS 挂载点、结果目录写权限和两个制品的 SHA-256。上位机只续租和释放本轮持有的锁。
 
-Jenkins 可独立构建和测试。Build 阶段保存 `payload.tgz`、`prepared.json` 和 Build 输出的 manifest SHA-256。Test 阶段使用站点分配的同板 Jenkins 资源锁，恢复产物，在同提交的 checkout 执行 Test，并发布 `results/junit.xml`、归档 `results/` 和控制台日志。A-core 上还会与 PyTorch runner 共用本地板锁。
+所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
+
+### 手动运行与分阶段执行
+
+在已独占分配的板上设置 `ALLSPARK_ASIC_BOARD`、两份密码文件路径和工具链路径，执行 `bash ci/allspark_ci/run_asic.sh`。手动执行不会向 Jenkins 申请资源。Build 需要 CMake 3.24+。通过 `bash ci/allspark_ci/run.sh config --target asic` 查看选包结果。`GX815P_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256` 可固定下载包摘要。
+
+独立 Test 需恢复 Build 的 `prepared.json`、`payload.tgz`、manifest 摘要、提交和运行 ID。
 
 ```bash
 # Build agent
@@ -155,4 +150,6 @@ export ALLSPARK_PREPARED_SHA256="$BUILD_MANIFEST_SHA256"
 bash ci/allspark_ci/run_asic.sh test --run-dir "$RUN_DIR"
 ```
 
-一键运行的输出位于 `out/allspark-asic/manual.*/`。Build 日志为 `ci-run/build.log`，Test 控制台为 `test-console.log`，设备侧证据保存在 `ci-run/results/attempt-*/results/board/`。共用交接摘要会在控制端和解包前分别核验。SSH 中断且无终态报告时，先从本轮 `remote_run` 核对板端结束状态，板端依靠本地设备锁和用例超时限制并发与残留任务。
+一键运行输出位于 `out/allspark-asic/manual.*/`。Jenkins 归档 `build.log`、`test-console.log`、`prepared.json` 及 `results/`，发布 `results/junit.xml`。SSH 中断时仍会尝试回收终态。无法确认结束时，控制端写入取消请求，在 `results/final-result.json` 记录 `remote_state=DETACHED` 和 `remote_run`，保留上位机锁。核对该目录的终态报告、板端进程和锁持有者后再处理，禁止直接抢锁。
+
+离线回归使用 `python3 -B -m unittest discover -s ci/allspark_ci/tests`。

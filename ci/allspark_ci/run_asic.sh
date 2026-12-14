@@ -10,8 +10,11 @@ Usage: bash ci/allspark_ci/run_asic.sh
 Environment overrides:
   ALLSPARK_ASIC_TOOLCHAIN_FILE  Preinstalled AArch64 ADK CMake toolchain (Build)
   ALLSPARK_ASIC_SDK_DIR        Dependency cache (default: ~/.cache/ggml/allspark-asic)
-  ALLSPARK_ASIC_CONFIG         Site JSON mapping of ASIC boards (Test)
-  ALLSPARK_ASIC_BOARD          Assigned board ID (Test)
+  ALLSPARK_ASIC_CONFIG         Optional override for config/asic_boards.json
+  ALLSPARK_ASIC_BOARD          Locked board ID, e.g. p1a or p1b (Test)
+  GX815P_HOST_PASSWORD_FILE    Upper-host Jenkins Secret File
+  GX815P_BOARD_PASSWORD_FILE   A-core Jenkins Secret File
+  GX815P_KERNELBUFFER_POLICY   check (default) or apply on managed boards
   ALLSPARK_SOURCE_MODE         worktree (manual Build default) or checkout
   ALLSPARK_PREPARED_SHA256     Build's prepared.json digest (standalone Test)
 USAGE
