@@ -44,6 +44,34 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Submits floating-point division with ggml repetition semantics.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst The quotient with dividend and divisor in source order.
+ * @param plan Validated layouts and the path chosen before output staging.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_div(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
+
+/**
+ * @brief Submits absolute value for F32, F16 or BF16 tensors.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The ABS node with a row-contiguous input and output.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits CLAMP, preserving ACLIB NaN propagation.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The CLAMP node with ordered lower and upper bounds.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
  * ADD retains its existing storage checks. Other binary operations use a
@@ -64,7 +92,8 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
-    for (size_t i = 0; dst->op == GGML_OP_ADD && i < tensors.size(); ++i) {
+    const bool check_storage = dst->op == GGML_OP_ADD || dst->op == GGML_OP_DIV;
+    for (size_t i = 0; check_storage && i < tensors.size(); ++i) {
         if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
             (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
             GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
@@ -84,6 +113,8 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
                                                  rtMemcpyDeviceToDevice, ctx.stream), "binary output staging", ctx.device)) {
             return false;
         }
+        // Keep aliased division on DivOp even though the staged output is disjoint.
+        plan.use_div_true = false;
         ggml_tensor staged = *dst;
         staged.data = temporary.data();
         if (!binary_op(ctx, &staged, plan) ||

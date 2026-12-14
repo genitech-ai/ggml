@@ -644,9 +644,9 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
         graph.a->data = nullptr;
         expected_error = "invalid storage for src0";
     } else if (strcmp(name, "unsupported") == 0) {
-        auto * div = ggml_div(graph.ctx.get(), graph.y, graph.b);
-        ggml_build_forward_expand(graph.graph, div);
-        expected_error = "unsupported operation DIV";
+        auto * sqr = ggml_sqr(graph.ctx.get(), graph.y);
+        ggml_build_forward_expand(graph.graph, sqr);
+        expected_error = "unsupported operation SQR";
         expected_inflight = 1;
     } else if (strcmp(name, "overlap") == 0) {
         graph.y->data = graph.b->data;

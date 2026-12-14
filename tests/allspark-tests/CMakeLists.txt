@@ -16,7 +16,7 @@ if (GGML_CPU)
         string(REGEX REPLACE "\\.cpp$" "" test_target "${test_source}")
         add_executable(${test_target} "${test_source}")
         target_link_libraries(${test_target} PRIVATE ggml ggml-allspark)
-        if (test_target STREQUAL "test-allspark-add" OR test_target STREQUAL "test-allspark-backend")
+        if (test_target MATCHES "^test-allspark-(add|backend|div|abs|clamp)$")
             target_include_directories(${test_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
             target_include_directories(${test_target} SYSTEM PRIVATE
                 "${ALLSPARK_ACLIB_ROOT}/include"

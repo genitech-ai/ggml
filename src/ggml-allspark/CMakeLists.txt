@@ -85,20 +85,31 @@ function(ggml_allspark_check_sdk)
             rtMemcpyAsync(data, data, 0, rtMemcpyDeviceToDevice, stream);
             rtMemset(data, 0, 0);
             rtFree(data);
-            allspark::aclib::Context context;
-            allspark::aclib::AddOp op({}, {}, allspark::aclib::AddAttrs(1.0), context);
-            int64_t bytes = 0;
-            op.GetWorkspaceSize(bytes);
-            op.SetWorkspace(nullptr);
-            op.ExecutorASync();
-            allspark::aclib::AddOp_ inplace({}, {}, allspark::aclib::AddAttrs(1.0), context);
-            inplace.GetWorkspaceSize(bytes);
-            inplace.SetWorkspace(nullptr);
-            return static_cast<int>(inplace.ExecutorASync());
+            using namespace allspark::aclib;
+            Context context;
+            auto check_op = [](auto & op) {
+                int64_t bytes = 0;
+                op.GetWorkspaceSize(bytes);
+                op.SetWorkspace(nullptr);
+                op.ExecutorASync();
+            };
+            AddOp add({}, {}, AddAttrs(1.0), context);
+            AddOp_ inplace({}, {}, AddAttrs(1.0), context);
+            DivOp div(MixedInputs{}, {}, DivAttrs(std::nullopt), context);
+            DivTrueOp div_true({}, {}, DivTrueAttrs{}, context);
+            AbsOp abs({}, {}, AbsAttrs{}, context);
+            ClampOp clamp({}, {}, ClampAttrs(-1.0, 1.0), context);
+            check_op(add);
+            check_op(inplace);
+            check_op(div);
+            check_op(div_true);
+            check_op(abs);
+            check_op(clamp);
+            return 0;
         }
     ]] GGML_ALLSPARK_SDK_LINKS)
     if (NOT GGML_ALLSPARK_SDK_LINKS)
-        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_ support, target architecture, ABI and Runtime dependencies in the CMake error log")
+        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_, DivOp/DivTrueOp, AbsOp and ClampOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
     endif()
 endfunction()
 
