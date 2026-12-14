@@ -4,6 +4,16 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Submits a logical, bitwise copy using ACLIB Contiguous.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The duplication node and its input.
+ * @return True if all work was queued, false on failure.
+ * @pre The node has representable, nonempty scalar descriptors.
+ * @note Stream completion is required before accessing the result.
+ */
+bool ggml_allspark_contiguous(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,

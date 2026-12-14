@@ -130,6 +130,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
             return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
+        case GGML_OP_DUP:
+            return ggml_allspark_contiguous(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -954,6 +956,25 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_DUP: {
+            const ggml_tensor * src = op->src[0];
+            if (!src || src->type != op->type || ggml_allspark_dtype(src->type) == allspark::aclib::DataType::kDefault) {
+                return false;
+            }
+            const size_t element_size = ggml_type_size(src->type);
+            int64_t elements = 1;
+            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                if (src->ne[axis] <= 0 || src->ne[axis] != op->ne[axis] ||
+                    src->ne[axis] > INT64_MAX / elements ||
+                    src->nb[axis] % element_size || op->nb[axis] % element_size ||
+                    src->nb[axis] / element_size > INT64_MAX || op->nb[axis] / element_size > INT64_MAX) {
+                    return false;
+                }
+                elements *= src->ne[axis];
+            }
+            return (uint64_t) elements <= (uint64_t) INT64_MAX / element_size;
+        }
 
         case GGML_OP_MUL:
         case GGML_OP_SUB: {

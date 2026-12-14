@@ -71,7 +71,7 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size) {
  * @param type The ggml tensor type.
  * @return The corresponding ACLIB type, or kDefault for an unsupported type.
  */
-static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
+allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
     using allspark::aclib::DataType;
     switch (type) {
         case GGML_TYPE_F32:  return DataType::kFloat32;

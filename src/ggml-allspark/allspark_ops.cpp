@@ -220,13 +220,13 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Enqueues an ACLIB binary operator and retains its descriptors and workspace.
+ * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
  *
  * Workspace can be reused by later operations on this stream after submission.
  * The in-flight record owns the operator and its descriptors until completion.
  *
  * @param ctx The backend context owning the stream and temporary pool.
- * @param dst The binary node used for diagnostics.
+ * @param dst The graph node used for diagnostics.
  * @param pending The operator and its bound descriptors, passed by ownership.
  * @return True on successful submission.
  *
@@ -362,4 +362,56 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     auto pending = ggml_allspark_bind_binary(dst, plan);
     pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a logical, bitwise copy using ACLIB Contiguous.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The duplication node and its input.
+ * @return True if all work was queued, false on failure.
+ * @pre The node has representable, nonempty scalar descriptors.
+ * @note Stream completion is required before accessing the result.
+ */
+bool ggml_allspark_contiguous(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src = dst->src[0];
+    const size_t element_size = ggml_type_size(src->type);
+    const size_t bytes = ggml_nelements(dst) * element_size;
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (!temporary.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+    temporary.defer_release();
+    ggml_allspark_tensor_layout input_layout, output_layout;
+    size_t stride = 1;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input_layout.append(src->ne[axis], src->nb[axis] / element_size);
+    }
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        output_layout.shape[GGML_MAX_DIMS - 1 - axis] = dst->ne[axis];
+        output_layout.strides[GGML_MAX_DIMS - 1 - axis] = stride;
+        stride *= dst->ne[axis];
+    }
+    output_layout.rank = GGML_MAX_DIMS;
+    const auto dtype = ggml_allspark_dtype(src->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(dtype, src->data, input_layout) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), output_layout) };
+    pending->op = std::make_unique<allspark::aclib::ContiguousOp>(pending->inputs, pending->outputs,
+                                                                 allspark::aclib::ContiguousAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (ggml_is_contiguous(dst)) {
+        if (!ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), bytes, rtMemcpyDeviceToDevice, ctx.stream),
+                                 "contiguous copyback", ctx.device)) return false;
+    } else {
+        size_t offset = 0;
+        for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3)
+            for (int64_t i2 = 0; i2 < dst->ne[2]; ++i2)
+                for (int64_t i1 = 0; i1 < dst->ne[1]; ++i1)
+                    for (int64_t i0 = 0; i0 < dst->ne[0]; ++i0, offset += element_size) {
+                        char * out = static_cast<char *>(dst->data) + i0*dst->nb[0] + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+                        char * in = static_cast<char *>(temporary.data()) + offset;
+                        if (!ggml_allspark_check(ctx.memcpy_async(out, in, element_size, rtMemcpyDeviceToDevice, ctx.stream),
+                                                 "contiguous strided copyback", ctx.device)) return false;
+                    }
+    }
+    temporary.allow_release();
+    return true;
 }
