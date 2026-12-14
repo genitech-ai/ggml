@@ -28,7 +28,7 @@ class BoardConfigTest(unittest.TestCase):
 
     def test_assignment_selects_both_hops_and_shared_locks(self):
         for board_id, host, device in (("p1a", "10.116.37.202", "192.168.1.10"),
-                                       ("p1b", "10.116.89.160", "192.168.1.20")):
+                                       ("p1b", "10.116.37.202", "192.168.1.20")):
             with self.subTest(board=board_id):
                 board = board_settings(None, board_id)
                 self.assertEqual((board["host"], board["host_port"]), (host, 1000))
