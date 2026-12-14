@@ -227,6 +227,10 @@ case "$action" in
     build) build_payload > >(tee "$run_dir/build.log") 2>&1 ;;
     verify|test) exec "${runner[@]}" "$action" "${contract[@]}" ;;
     all)
+        if [[ "$target" == infer ]]; then
+            ALLSPARK_RUN_ID="$run_id" ALLSPARK_EXPECTED_COMMIT="$commit" \
+                bash "$here/run_infer.sh" check-host --run-dir "$run_dir"
+        fi
         build_payload > >(tee "$run_dir/build.log") 2>&1
         if [[ "$target" == infer ]]; then
             exec 9>&-

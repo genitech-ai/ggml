@@ -61,18 +61,32 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 推理卡 Device Runtime 配置
 
-将 `ALLSPARK_INFER_CARD_CONFIG` 指向 Test Host 上的 JSON 文件，按分配的 PCIe 设备填写已核对的 ADB 序列号。Test Host 需要 `npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。Host 的 Python 用于板端配置检查，板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。ADB 使用 Host 上已配置的服务，可通过 `ALLSPARK_INFER_ADB_PORT` 指定服务端口。映射示例中的序列号需替换为对应设备的实际值。
+在每台 Test Host 上配置一次 PCIe 到 ADB 的映射。将 [映射模板](config/infer_cards.example.json) 中的空 `adb_serial` 换成已核对的设备序列号，保存为 `/etc/ggml/allspark/infer_cards.json`，并允许 Jenkins agent 用户读取。多卡 Host 为每个 PCIe 设备填写独立条目，不能按 `adb devices -l` 的输出顺序推断对应关系。模板默认只读。
+
+可在执行 `run_infer.sh` 的 Host 环境中设置 `ALLSPARK_INFER_CARD_CONFIG` 覆盖默认路径。显式指定的文件不可读或无效时直接报错。通过 `ALLSPARK_PCIE_DEVICE` 选择分配的卡，默认使用 `/dev/nxc2c_pcie_c0`。以下为共享卡示例。
 
 ```json
 {
     "/dev/nxc2c_pcie_c0": {
         "adb_serial": "assigned-board-serial",
-        "apply": true
+        "apply": false
     }
 }
 ```
 
-Host 在读取板端 `/etc/config/art/async_copy_buffer_config.json` 前锁定该物理卡、确认 chip 0 上没有 `npu_worker`，并持锁到测试容器退出。
+Test Host 需要 Docker、本地 ADK 镜像、Host IDK、`flock`、`npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。可通过 `ALLSPARK_INFER_ADB_PORT` 指定 Host ADB 服务端口。
+
+节点初始化后，以 Jenkins agent 的执行用户运行只读诊断。
+
+```bash
+bash ci/allspark_ci/run_infer.sh doctor
+```
+
+`doctor` 检查映射、Host 工具、设备节点、IDK 和 Docker 镜像，随后持物理卡锁检查 chip 0 空闲状态、ADB 连接和实际使用的 profile。即使配置了 `apply: true`，诊断也只读。当前值未达到要求时退出 2，不启动容器、不构建、不运行测试。专用卡需要自动更新时可直接运行正式流程。
+
+同机 Build/Test 在下载和编译前先做 Host 静态检查，可单独运行 `bash ci/allspark_ci/run_infer.sh check-host --run-dir "$RUN_DIR"`。此时不占用物理卡，不连接 ADB。独立的 `run.sh build --target infer` 不需要推理卡配置。若 Build 成功后 Test 失败，在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+
+正式 Test 持卡锁校验交接包，重新读取映射，确认 chip 0 上没有 `npu_worker` 后再通过 ADB 访问板端 `/etc/config/art/async_copy_buffer_config.json`，并持锁到测试容器退出。
 
 - **CI 专用卡**默认使用 `apply: true`，可省略 `apply`。将所有 profile 的 `kernelbuffer_size` 设为整数 `256` MiB，补齐缺失的字段。值全部符合时直接通过。需要更新时，脚本保留原配置备份、属主和权限，原子替换后回读所有 profile。读回失败时尝试恢复备份并终止测试。
 - **共享卡**需显式设置 `apply: false`。只读检查 CI 使用的 profile，按板端进程名、板端环境指定的 profile、`default` 的顺序匹配。`worker` 默认为 `npu_worker`，`profile_env` 填写板端启动器实际为该进程设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`，未设置时留空。选中的 profile 未配置为 `256` MiB 时报告 `INFRA_FAIL`。
