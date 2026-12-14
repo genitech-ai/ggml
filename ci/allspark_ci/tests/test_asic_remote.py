@@ -15,6 +15,9 @@ from unittest.mock import patch
 
 CI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI / "script"))
+import ast
+import hashlib
+import tarfile
 import asic
 import asic_remote
 from asic_board_config import board_settings
@@ -61,6 +64,40 @@ print("gx815p-ci-p1a" if command == "hostname" else "completed")
         self.assertIn(b"completed", self.log.getvalue())
         self.assertNotIn(b"test-secret", self.log.getvalue())
 
+    def test_alias_hostname_ignores_ssh_diagnostics(self):
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/usr/bin/env python3
+import sys
+sys.stdout.write("Warning: Permanently added '[10.116.37.202]:1000' (ED25519) to the list of known hosts.\\n")
+sys.stdout.write("root@192.168.1.10's password: \\n")
+sys.stdout.write("gx815p-ci-p1a\\n")
+""")
+        ssh.chmod(0o700)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        board = dict(self.board, host_ssh="asic-upper-p1a", board_ssh="asic-acore-p1a")
+        remote = asic_remote.SSHTransport(board, self.log)
+        self.assertEqual(remote.run_board(["hostname"], capture=True), "gx815p-ci-p1a")
+
+    def test_alias_transfer_uses_path_ssh(self):
+        ssh = self.root / "ssh"
+        ssh.write_text("#!/bin/sh\nexit 0\n")
+        ssh.chmod(0o700)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        board = dict(self.board, host_ssh="asic-upper-p1a", board_ssh="asic-acore-p1a")
+        remote = asic_remote.SSHTransport(board, self.log)
+        seen = {}
+
+        def record(argv, endpoints, timeout, capture=False, refresh=None):
+            seen["argv"] = argv
+            return 0
+
+        remote._run = record
+        source = self.root / "prepared.json"
+        source.write_text("{}\n")
+        remote.upload(source, "/tmp/prepared.json")
+        self.assertEqual(seen["argv"][:4], ["scp", "-q", "-S", str(ssh.resolve())])
+        self.assertTrue(seen["argv"][-1].endswith("asic-upper-p1a:/tmp/prepared.json"))
+
     def test_missing_credentials_fail_before_connection(self):
         for key in ("GX815P_HOST_PASSWORD_FILE", "GX815P_BOARD_PASSWORD_FILE"):
             with patch.dict(os.environ, {key: ""}), self.assertRaisesRegex(runner.RunError, key):
@@ -81,6 +118,9 @@ getpass.getpass(prompt)
             remote.run_board(["hostname"], timeout=1)
         self.assertNotIn(b"test-secret", self.log.getvalue())
 
+    def failure(self, message):
+        return message
+
     def run_host(self, command, timeout=60):
         return subprocess.run(command, timeout=timeout, capture_output=True).returncode
 
@@ -99,6 +139,10 @@ getpass.getpass(prompt)
         second.update("release")
 
     def upload(self, source, target):
+        self.assertTrue(self.probed)
+        self.assertFalse((target.parent / "probe").exists())
+        self.assertFalse((target.parent / "results/probe.reply").exists())
+        self.uploaded = True
         shutil.copyfile(source, target)
         if self.mode == "corrupt":
             target.write_bytes(b"bad data")
@@ -107,10 +151,19 @@ getpass.getpass(prompt)
         shutil.copyfile(source, target)
 
     def run_board(self, command, **options):
-        if command[0] == "hostname":
-            return "gx815p-test-p1a"
+        if command[0] == "sh" and "device-tree/model" in " ".join(map(str, command)):
+            return "gx815p-svb-p1a board"
+        if options.get("capture"):
+            process = subprocess.run(command, text=True, capture_output=True)
+            if process.returncode:
+                raise runner.RunError(process.stderr.strip())
+            self.probed = True
+            if self.mode == "bad-reply":
+                reply = next((self.root / "runs").glob("*/results/probe.reply"))
+                reply.write_text("wrong")
+            return process.stdout
         if command[0] == "sh":
-            return int(self.mode == "mount")
+            return subprocess.run(command, capture_output=True).returncode
         self.assertEqual(command[0], "python3")
         self.started = True
         if self.mode == "disconnect":
@@ -130,9 +183,21 @@ getpass.getpass(prompt)
     def control(self, mode):
         (self.root / "gx815p-ci").mkdir(exist_ok=True)
         self.mode = mode
-        self.started = False
+        self.started = self.probed = self.uploaded = False
         self.board.update(host_nfs_root=str(self.root), host_runs_root=str(self.root / "runs"),
-                          board_runs_root=str(self.root / "runs"))
+                          board_runs_root="/unmounted/runs")
+        findmnt = self.root / "findmnt"
+        findmnt.write_text("""#!/bin/sh
+case "$1" in
+    -J) echo "$MOUNTS" ;;
+    *) case "$*" in *FSTYPE) echo nfs4 ;; *) echo "$MOUNT" ;; esac ;;
+esac
+""")
+        findmnt.chmod(0o755)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        os.environ["MOUNT"] = str(self.root)
+        mounts = [{"target": str(self.root), "source": "test:/share", "fstype": "nfs4"}]
+        os.environ["MOUNTS"] = json.dumps({"filesystems": [] if mode == "mount" else mounts})
         args = SimpleNamespace(run_dir=self.root, console=self.root / "console", run_id="job", commit="a" * 40)
         payload = self.root / "payload.tgz"
         payload.write_bytes(b"test payload")
@@ -154,13 +219,22 @@ getpass.getpass(prompt)
     def test_controller_collects_terminal_report_even_after_late_disconnect(self):
         for mode in ("pass", "late-disconnect"):
             with self.subTest(mode=mode):
-                self.assertEqual(self.control(mode)["classification"], "PASS")
+                result = self.control(mode)
+                self.assertEqual(result["classification"], "PASS", result.get("error"))
+                self.assertEqual(result["board_run"], result["remote_run"])
 
     def test_failed_deploy_releases_lock_without_launch(self):
-        for mode in ("corrupt", "mount"):
+        for mode in ("corrupt", "mount", "bad-reply"):
             with self.subTest(mode=mode):
-                self.assertEqual(self.control(mode)["classification"], "INFRA_FAIL")
+                result = self.control(mode)
+                self.assertEqual(result["classification"], "INFRA_FAIL")
                 self.assertFalse(self.started)
+                self.assertEqual(self.uploaded, mode == "corrupt")
+                self.assertFalse(list(self.root.rglob("probe*")))
+                if mode == "mount":
+                    self.assertIn("no NFS", result["error"])
+                if mode == "bad-reply":
+                    self.assertIn("writeback", result["error"])
 
     def test_wrong_board_result_rejected(self):
         self.assertEqual(self.control("wrong-board")["classification"], "INFRA_FAIL")
@@ -169,3 +243,89 @@ getpass.getpass(prompt)
         result = self.control("disconnect")
         self.assertEqual(result["remote_state"], "DETACHED")
         self.assertTrue((Path(result["remote_run"]) / "results/cancel-requested").is_file())
+
+
+class DeploymentCheckTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        findmnt = self.bin / "findmnt"
+        findmnt.write_text('#!/bin/sh\ncase "$*" in *FSTYPE) echo "$FIND_FSTYPE" ;; *) echo /mnt ;; esac\n')
+        findmnt.chmod(0o755)
+        self.env = os.environ.copy()
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.env["FIND_FSTYPE"] = "nfs4"
+
+    def run_check(self, hashes):
+        run = self.root / "run"
+        (run / "results").mkdir(parents=True)
+        (run / "results").chmod(0o1777)
+        (run / "prepared.json").touch()
+        (run / "payload.tgz").touch()
+        return subprocess.run(
+            ["bash", "-c", asic.VERIFY_DEPLOYMENT, "sh", str(run), "/mnt", hashes],
+            env=self.env, capture_output=True, text=True,
+        )
+
+    def test_nfs_deployment_accepts_matching_files(self):
+        payload = self.root / "payload.tgz"
+        payload.write_bytes(b"payload")
+        digest = subprocess.check_output(["sha256sum", str(payload)], text=True).split()[0]
+        prepared = self.root / "prepared.json"
+        prepared.write_bytes(b"{}")
+        prepared_digest = subprocess.check_output(["sha256sum", str(prepared)], text=True).split()[0]
+        run = self.root / "run"
+        (run / "results").mkdir(parents=True)
+        (run / "results").chmod(0o1777)
+        shutil.copy(payload, run / "payload.tgz")
+        shutil.copy(prepared, run / "prepared.json")
+        hashes = f"{prepared_digest}  prepared.json\n{digest}  payload.tgz\n"
+        result = subprocess.run(
+            ["bash", "-c", asic.VERIFY_DEPLOYMENT, "sh", str(run), "/mnt", hashes],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wrong_filesystem_is_named(self):
+        self.env["FIND_FSTYPE"] = "ext4"
+        result = self.run_check("")
+        self.assertIn("expected NFS", result.stderr)
+        self.assertEqual(result.returncode, 72)
+
+    def test_visibility_retry_after_publish(self):
+        sleep = self.bin / "sleep"
+        sleep.write_text('#!/bin/sh\ntest "$1" = 2 && echo wait >> "$RETRIES"\n')
+        sleep.chmod(0o755)
+        log = self.root / "retries"
+        self.env["RETRIES"] = str(log)
+        result = subprocess.run(["sh", "-c", asic.VERIFY_DEPLOYMENT, "sh", self.root / "missing", "/mnt", ""],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 72)
+        self.assertIn("published files not visible", result.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["wait"] * 5)
+
+    def test_bootstrap_stays_on_python_3_8(self):
+        self.assertNotIn("file_digest", asic.BOARD_BOOTSTRAP)
+        self.assertNotIn('filter="data"', asic.BOARD_BOOTSTRAP)
+        self.assertIn("(3, 8)", asic.VERIFY_DEPLOYMENT)
+        self.assertNotIn("(3, 12)", asic.VERIFY_DEPLOYMENT)
+        module = ast.parse(asic.BOARD_BOOTSTRAP)
+        functions = "\n".join(
+            ast.get_source_segment(asic.BOARD_BOOTSTRAP, node)
+            for node in module.body if isinstance(node, ast.FunctionDef)
+        )
+        namespace = {"hashlib": hashlib, "os": os, "tarfile": tarfile}
+        exec(functions, namespace)
+        payload = self.root / "payload.tgz"
+        with payload.open("wb") as stream:
+            stream.write(b"not a digest yet")
+        self.assertEqual(len(namespace["sha256_file"](str(payload))), 64)
+        unsafe = self.root / "unsafe.tgz"
+        with tarfile.open(unsafe, "w:gz") as archive:
+            info = tarfile.TarInfo("../escape")
+            archive.addfile(info, io.BytesIO(b"x"))
+        with self.assertRaises(SystemExit):
+            namespace["extract_data"](str(unsafe), str(self.root / "out"))

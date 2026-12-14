@@ -60,13 +60,24 @@ def board_settings(config, board_id):
     return settings
 
 
-def bind_board(settings, board_id, hostname):
-    # The board image and the shared CI lock namespace use the same platform prefix.
-    match = re.fullmatch(r"([a-zA-Z0-9]+)-[a-zA-Z0-9.-]+-" + re.escape(board_id), hostname, re.I)
+# Same probe as the PyTorch SVB launch check: hostname, then the device-tree model.
+BOARD_IDENTITY_SHELL = (
+    "printf '%s\\n' \"$(hostname) $(tr -d '\\0' </proc/device-tree/model 2>/dev/null || true)\""
+)
+
+
+def match_board_identity(board_id, identity):
+    match = re.search(r"^([a-z0-9]+)-.*-" + re.escape(board_id) + r"(?:\s|$)", identity, re.I)
     if not match:
         raise runner.RunError(f"ASIC board identity does not match {board_id}")
-    prefix = match[1].lower()
+    return match
+
+
+def bind_board(settings, board_id, identity):
+    match = match_board_identity(board_id, identity)
+    hostname = identity.split()[0]
     settings["hostname"] = hostname
+    prefix = match[1].lower()
     if "host_ssh" in settings:
         return Path(settings["host_runs_root"]) / ".locks"
     return Path(settings["host_nfs_root"]) / f"{prefix}-ci" / ".locks"

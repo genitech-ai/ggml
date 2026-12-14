@@ -34,15 +34,19 @@ class BoardConfigTest(unittest.TestCase):
                 self.assertEqual((board["host"], board["host_port"]), (host, 1000))
                 self.assertEqual((board["board"], board["board_port"]), (device, 22))
                 self.assertEqual(board["board_runs_root"], "/mnt_nfs/ggml-asic/runs")
-                locks = bind_board(board, board_id, "gx815p-test-" + board_id)
+                locks = bind_board(board, board_id, "gx815p-svb-" + board_id + " board")
                 self.assertEqual(locks, Path("/home/jenkins/nfs/gx815p-ci/.locks"))
+                self.assertEqual(board["hostname"], "gx815p-svb-" + board_id)
                 self.assertEqual(board["kernelbuffer_policy"], "check")
+        model_board = board_settings(None, "p1a")
+        bind_board(model_board, "p1a", "gx815p-svb custom-p1a")
+        self.assertEqual(model_board["hostname"], "gx815p-svb")
 
     def test_only_locked_known_boards_are_accepted(self):
         for selection in ("", "auto", "../p1a", "p1c"):
             with self.subTest(selection=selection), self.assertRaises(runner.RunError):
                 board_settings(None, selection)
-        for host in ("gx815p-ci-p1b", "gx815p-ci-p1a.example", "unknown", "../ci-p1a"):
+        for host in ("wrong board-p1a", "gx815p-svb-p1b", "gx815p-svb-p1a.example", "unknown", "../ci-p1a"):
             with self.subTest(host=host), self.assertRaises(runner.RunError):
                 bind_board(board_settings(None, "p1a"), "p1a", host)
 
