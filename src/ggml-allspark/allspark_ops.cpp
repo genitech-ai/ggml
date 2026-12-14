@@ -363,3 +363,175 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
+
+/**
+ * @brief Checks whether a unary node has representable ACLIB metadata.
+ * @param dst The unary node and its source.
+ * @return True for a supported subtype, dtype and layout.
+ */
+bool ggml_allspark_supports_unary(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
+        !ggml_are_same_shape(dst, dst->src[0]) || ggml_is_empty(dst) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    switch (ggml_get_unary_op(dst)) {
+        case GGML_UNARY_OP_SIGMOID:
+        case GGML_UNARY_OP_SILU:
+        case GGML_UNARY_OP_SOFTPLUS:
+        case GGML_UNARY_OP_GELU:
+        case GGML_UNARY_OP_EXP:
+            break;
+        default:
+            return false;
+    }
+    const size_t size = ggml_type_size(dst->type);
+    for (const ggml_tensor * tensor : std::array<const ggml_tensor *, 2>{ dst->src[0], dst }) {
+        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+            if (tensor->ne[axis] <= 0 || tensor->nb[axis] % size || tensor->nb[axis] / size > INT64_MAX) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Binds a unary tensor's dimensions and element strides without copying.
+ * @param tensor The validated ggml tensor.
+ * @return A descriptor borrowing the tensor storage through stream completion.
+ * @pre The tensor metadata is representable and storage is available.
+ */
+static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_unary_tensor(const ggml_tensor * tensor) {
+    using allspark::aclib::DataType;
+    const DataType dtype = tensor->type == GGML_TYPE_F32 ? DataType::kFloat32 :
+        tensor->type == GGML_TYPE_F16 ? DataType::kFloat16 : DataType::kBfloat16;
+    ggml_allspark_tensor_layout layout;
+    const size_t size = ggml_type_size(tensor->type);
+    for (int axis = ggml_n_dims(tensor) - 1; axis >= 0; --axis) {
+        layout.append(tensor->ne[axis], tensor->nb[axis] / size);
+    }
+    return ggml_allspark_bind_aclib_tensor(dtype, tensor->data, layout);
+}
+
+/**
+ * @brief Binds and submits an element-wise unary ACLIB operator.
+ * @tparam Op ACLIB operator class.
+ * @tparam Attrs ACLIB attributes class.
+ * @param ctx Backend context owning the stream and pending descriptors.
+ * @param dst The unary node and its source.
+ * @param attrs Attributes for the selected ACLIB operator.
+ * @return True when queued, false on submission failure.
+ * @pre The unary metadata passed ggml_allspark_supports_unary.
+ */
+template <typename Op, typename Attrs>
+static bool ggml_allspark_submit_unary(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_unary_tensor(dst->src[0]) };
+    pending->outputs = { ggml_allspark_bind_unary_tensor(dst) };
+    pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a sigmoid unary node.
+ * @param ctx Backend context owning the stream.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ */
+static bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_unary<allspark::aclib::SigmoidOp>(ctx, dst, allspark::aclib::SigmoidAttrs{});
+}
+
+/**
+ * @brief Submits a SiLU unary node.
+ * @param ctx Backend context owning the stream.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ */
+static bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_unary<allspark::aclib::SiluOp>(ctx, dst, allspark::aclib::SiluAttrs{});
+}
+
+/**
+ * @brief Submits a softplus unary node with beta one and threshold twenty.
+ * @param ctx Backend context owning the stream.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ */
+static bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_unary<allspark::aclib::SoftplusOp>(ctx, dst, allspark::aclib::SoftplusAttrs{1.0, 20.0});
+}
+
+/**
+ * @brief Submits the tanh approximation of a GELU unary node.
+ * @param ctx Backend context owning the stream.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ */
+static bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_unary<allspark::aclib::GeluOp>(ctx, dst, allspark::aclib::GeluAttrs{"tanh"});
+}
+
+/**
+ * @brief Submits an exponential unary node.
+ * @param ctx Backend context owning the stream.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ */
+static bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_unary<allspark::aclib::ExpOp>(ctx, dst, allspark::aclib::ExpAttrs{});
+}
+
+/**
+ * @brief Submits a supported unary node to the backend stream.
+ * @param ctx Backend context owning the stream and pending descriptors.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ * @pre The unary metadata passed ggml_allspark_supports_unary.
+ */
+static bool ggml_allspark_dispatch_unary(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    switch (ggml_get_unary_op(dst)) {
+        case GGML_UNARY_OP_SIGMOID:  return ggml_allspark_sigmoid(ctx, dst);
+        case GGML_UNARY_OP_SILU:     return ggml_allspark_silu(ctx, dst);
+        case GGML_UNARY_OP_SOFTPLUS: return ggml_allspark_softplus(ctx, dst);
+        case GGML_UNARY_OP_GELU:     return ggml_allspark_gelu(ctx, dst);
+        case GGML_UNARY_OP_EXP:      return ggml_allspark_exp(ctx, dst);
+        default: return false;
+    }
+}
+
+/**
+ * @brief Submits a supported unary node to the backend stream.
+ * @param ctx Backend context owning the stream and pending descriptors.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ * @pre The unary metadata passed ggml_allspark_supports_unary.
+ * @note Overlapping outputs are staged in stream-ordered temporary storage.
+ */
+bool ggml_allspark_unary(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    size_t input_bytes = 0;
+    size_t output_bytes = 0;
+    if (!ggml_allspark_nbytes(dst->src[0], input_bytes) || !ggml_allspark_nbytes(dst, output_bytes)) {
+        return false;
+    }
+    if (!ggml_allspark_ranges_overlap(dst->data, output_bytes, dst->src[0]->data, input_bytes)) {
+        return ggml_allspark_dispatch_unary(ctx, dst);
+    }
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (!temporary.alloc(output_bytes, GGML_ALLSPARK_ALIGNMENT)) {
+        return false;
+    }
+    temporary.defer_release();
+    ggml_tensor staged = *dst;
+    staged.data = temporary.data();
+    if (!ggml_allspark_dispatch_unary(ctx, &staged) ||
+        !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), output_bytes,
+                                             rtMemcpyDeviceToDevice, ctx.stream), "unary output copyback", ctx.device)) {
+        return false;
+    }
+    temporary.allow_release();
+    return true;
+}

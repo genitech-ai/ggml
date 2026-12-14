@@ -130,6 +130,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
             return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
+        case GGML_OP_UNARY:
+            return ggml_allspark_unary(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -954,6 +956,9 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_ADD:
             return true;
+
+        case GGML_OP_UNARY:
+            return ggml_allspark_supports_unary(op);
 
         case GGML_OP_MUL:
         case GGML_OP_SUB: {

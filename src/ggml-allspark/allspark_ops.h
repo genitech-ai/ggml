@@ -44,6 +44,22 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Checks whether a unary node has representable ACLIB metadata.
+ * @param dst The unary node and its source.
+ * @return True for a supported subtype, dtype and layout.
+ */
+bool ggml_allspark_supports_unary(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a supported unary node to the backend stream.
+ * @param ctx Backend context owning the stream and pending descriptors.
+ * @param dst The unary node and its source.
+ * @return True when queued, false on submission failure.
+ * @pre The unary metadata passed ggml_allspark_supports_unary.
+ */
+bool ggml_allspark_unary(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
  * ADD retains its existing storage checks. Other binary operations use a
