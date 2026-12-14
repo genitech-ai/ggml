@@ -12,7 +12,6 @@ Environment overrides:
   ALLSPARK_ASIC_SDK_DIR        Dependency cache (default: ~/.cache/ggml/allspark-asic)
   ALLSPARK_ASIC_CONFIG         Optional override for config/asic_boards.json
   ALLSPARK_ASIC_BOARD          Locked board ID, e.g. p1a or p1b (Test)
-  ALLSPARK_ASIC_BOARD_TMPDIR   Local scratch directory on the A-core (default: /tmp)
   GX815P_HOST_PASSWORD_FILE    Upper-host Jenkins Secret File
   GX815P_BOARD_PASSWORD_FILE   A-core Jenkins Secret File
   GX815P_KERNELBUFFER_POLICY   check (default) or apply on managed boards

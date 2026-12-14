@@ -95,62 +95,8 @@ sys.stdout.write("gx815p-ci-p1a\\n")
         source = self.root / "prepared.json"
         source.write_text("{}\n")
         remote.upload(source, "/tmp/prepared.json")
-        self.assertEqual(seen["argv"][:5], ["scp", "-O", "-q", "-S", str(ssh.resolve())])
-        self.assertTrue(seen["argv"][-1].endswith("asic-acore-p1a:/tmp/prepared.json"))
-
-        remote.download("/tmp/reports.tar", self.root / "reports.tar")
-        self.assertEqual(seen["argv"][-2], "asic-acore-p1a:/tmp/reports.tar")
-
-    def test_native_scp_tunnels_to_board_without_password_in_argv(self):
-        remote = asic_remote.SSHTransport(self.board, self.log)
-        with patch.object(remote, "_run", return_value=0) as run:
-            remote.upload(self.root / "payload.tgz", "/tmp/payload.tgz")
-        argv, endpoints, _ = run.call_args.args
-        self.assertEqual(endpoints, ["host", "board"])
-        proxy = next(arg for arg in argv if arg.startswith("ProxyCommand="))
-        self.assertIn("Port=1000", proxy)
-        self.assertIn("-W %h:%p jenkins@10.116.37.202", proxy)
-        self.assertIn("root@192.168.1.10:/tmp/payload.tgz", argv)
-        self.assertNotIn("test-secret", " ".join(argv))
-
-    def test_scp_round_trip_with_alias_wrapper(self):
-        ssh = self.root / "ssh"
-        ssh.write_text("""#!/usr/bin/env python3
-import os, shlex, sys
-assert sys.argv[-2] == "asic-acore-p1a"
-command = shlex.split(sys.argv[-1])
-assert command[0] == "scp"
-os.execvp("scp", command)
-""")
-        ssh.chmod(0o700)
-        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
-        source = self.root / "payload.tgz"
-        source.write_bytes(bytes(range(256)) * 4096)
-        board = dict(self.board, host_ssh="asic-upper-p1a", board_ssh="asic-acore-p1a")
-        remote = asic_remote.SSHTransport(board, self.log)
-        remote.upload(source, self.root / "remote.tgz")
-        remote.download(self.root / "remote.tgz", self.root / "download.tgz")
-        self.assertEqual((self.root / "download.tgz").read_bytes(), source.read_bytes())
-
-    def test_ssh_stream_round_trip_is_binary_clean(self):
-        ssh = self.root / "ssh"
-        ssh.write_text("""#!/usr/bin/env python3
-import os, sys
-assert "-T" in sys.argv and sys.argv[-2] == "asic-acore-p1a"
-print("diagnostic", file=sys.stderr)
-os.execl("/bin/sh", "sh", "-c", sys.argv[-1])
-""")
-        ssh.chmod(0o700)
-        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
-        source = self.root / "source"
-        source.write_bytes(bytes(range(256)) * 8192)
-        board = dict(self.board, host_ssh="asic-upper-p1a", board_ssh="asic-acore-p1a")
-        with tempfile.TemporaryFile() as console:
-            remote = asic_remote.SSHTransport(board, console)
-            remote.transfer_mode = "ssh"
-            remote.upload(source, self.root / "on-board")
-            remote.download(self.root / "on-board", self.root / "received")
-        self.assertEqual((self.root / "received").read_bytes(), source.read_bytes())
+        self.assertEqual(seen["argv"][:4], ["scp", "-q", "-S", str(ssh.resolve())])
+        self.assertTrue(seen["argv"][-1].endswith("asic-upper-p1a:/tmp/prepared.json"))
 
     def test_missing_credentials_fail_before_connection(self):
         for key in ("GX815P_HOST_PASSWORD_FILE", "GX815P_BOARD_PASSWORD_FILE"):
@@ -176,8 +122,7 @@ getpass.getpass(prompt)
         return message
 
     def run_host(self, command, timeout=60):
-        self.assertIn(asic_remote.LOCK_SCRIPT, command)
-        return subprocess.run(command, cwd=self.root, timeout=timeout, capture_output=True).returncode
+        return subprocess.run(command, timeout=timeout, capture_output=True).returncode
 
     def test_active_lock_cannot_be_replaced_or_released_by_another_job(self):
         locks = self.root / ".locks"
@@ -194,15 +139,15 @@ getpass.getpass(prompt)
         second.update("release")
 
     def upload(self, source, target):
-        self.assertEqual(target.parent.parent, self.root / "scratch")
-        self.assertEqual(target.parent.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(self.probed)
+        self.assertFalse((target.parent / "probe").exists())
+        self.assertFalse((target.parent / "results/probe.reply").exists())
         self.uploaded = True
         shutil.copyfile(source, target)
         if self.mode == "corrupt":
             target.write_bytes(b"bad data")
 
     def download(self, source, target):
-        self.assertEqual(source.parent.parent, self.root / "scratch")
         if self.mode == "fetch-failed":
             raise runner.RunError("download failed")
         shutil.copyfile(source, target)
@@ -211,11 +156,15 @@ getpass.getpass(prompt)
         if command[0] == "sh" and "device-tree/model" in " ".join(map(str, command)):
             return "gx815p-svb-p1a board"
         if options.get("capture"):
-            process = subprocess.run(list(map(str, command)), text=True, capture_output=True)
+            process = subprocess.run(command, text=True, capture_output=True)
             if process.returncode:
                 raise runner.RunError(process.stderr.strip())
-            return process.stdout.strip()
-        if asic.BOARD_BOOTSTRAP not in command:
+            self.probed = True
+            if self.mode == "bad-reply":
+                reply = next((self.root / "runs").glob("*/results/probe.reply"))
+                reply.write_text("wrong")
+            return process.stdout
+        if command[0] == "sh":
             return subprocess.run(command, capture_output=True).returncode
         self.assertEqual(command[0], "python3")
         self.started = True
@@ -236,17 +185,33 @@ getpass.getpass(prompt)
         return 255 if self.mode == "late-disconnect" else 0
 
     def control(self, mode):
+        (self.root / "gx815p-ci").mkdir(exist_ok=True)
         self.mode = mode
-        self.started = self.uploaded = False
-        (self.root / "scratch").mkdir(exist_ok=True)
-        self.board.update(board_tmpdir=str(self.root / "scratch"), host_runs_root="/unused", board_runs_root="/unused")
+        self.started = self.probed = self.uploaded = False
+        self.board.update(host_nfs_root=str(self.root), host_runs_root=str(self.root / "runs"),
+                          board_runs_root="/unmounted/runs", mount_point=str(self.root), nfs_source="test:/share")
+        findmnt = self.root / "findmnt"
+        findmnt.write_text("""#!/bin/sh
+case "$1" in
+    -J) echo "$MOUNTS" ;;
+    *) case "$*" in *FSTYPE) echo nfs4 ;; *SOURCE) echo test:/share ;; *) echo "$MOUNT" ;; esac ;;
+esac
+""")
+        findmnt.chmod(0o755)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        os.environ["MOUNT"] = str(self.root)
+        mounts = [{"target": str(self.root), "source": "test:/share", "fstype": "nfs4"}]
+        if mode == "mount":
+            mounts[0]["source"] = "other:/share"
+        os.environ["MOUNTS"] = json.dumps({"filesystems": mounts})
         args = SimpleNamespace(run_dir=self.root, console=self.root / "console", run_id="job", commit="a" * 40)
         payload = self.root / "payload.tgz"
         payload.write_bytes(b"test payload")
         self.manifest = dict(schema_version=1, state="PREPARED", target="asic", arch="aarch64", source_mode="checkout",
                              run_id=args.run_id, commit=args.commit, cases=runner.plan(600),
-                             payload_sha256=runner.digest(payload))
-        self.manifest["unpacked_bytes"] = 2 ** 60 if mode == "no-space" else 2048
+                             payload_sha256=runner.digest(payload), unpacked_bytes=10)
+        if mode == "no-space":
+            self.manifest["unpacked_bytes"] = 1 << 60
         runner.write_json(self.root / "prepared.json", self.manifest)
         os.environ["ALLSPARK_PREPARED_SHA256"] = runner.digest(self.root / "prepared.json")
         with patch.object(asic_remote, "SSHTransport", return_value=self), \
@@ -255,7 +220,7 @@ getpass.getpass(prompt)
         self.assertTrue((self.root / "results/junit.xml").is_file())
         result = json.loads((self.root / "results/final-result.json").read_text())
         self.assertEqual(result["exit_code"], status)
-        lock = self.root / ".ggml-asic/locks/p1a.lock"
+        lock = self.root / "gx815p-ci/.locks/p1a.lock"
         self.assertEqual(lock.is_dir(), mode in ("disconnect", "cancel"))
         return result
 
@@ -264,18 +229,27 @@ getpass.getpass(prompt)
             with self.subTest(mode=mode):
                 result = self.control(mode)
                 self.assertEqual(result["classification"], "PASS", result.get("error"))
-                self.assertFalse(Path(result["board_run"]).exists())
+                self.assertEqual(result["board_run"], result["remote_run"])
+                run = Path(result["board_run"])
+                self.assertTrue((run / "results/board-terminal.json").is_file())
+                for name in ("payload.tgz", "reports.tar", "work"):
+                    self.assertFalse((run / name).exists())
 
     def test_failed_deploy_releases_lock_without_launch(self):
-        for mode in ("corrupt", "no-space"):
+        for mode in ("corrupt", "mount", "bad-reply", "no-space"):
             with self.subTest(mode=mode):
                 result = self.control(mode)
                 self.assertEqual(result["classification"], "INFRA_FAIL")
                 self.assertFalse(self.started)
                 self.assertEqual(self.uploaded, mode == "corrupt")
-                self.assertFalse(Path(result["board_run"]).exists())
+                self.assertFalse(list(self.root.rglob("probe*")))
+                self.assertFalse(list((self.root / "runs").glob("*.incoming")))
                 if mode == "no-space":
                     self.assertIn("insufficient space", result["error"])
+                if mode == "mount":
+                    self.assertIn("expected NFS", result["error"])
+                if mode == "bad-reply":
+                    self.assertIn("writeback", result["error"])
 
     def test_uncollected_reports_are_retained(self):
         for mode in ("wrong-board", "fetch-failed"):
@@ -283,11 +257,6 @@ getpass.getpass(prompt)
                 result = self.control(mode)
                 self.assertEqual(result["classification"], "INFRA_FAIL")
                 self.assertTrue((Path(result["board_run"]) / "results/board-terminal.json").is_file())
-
-    def test_unconfirmed_run_retains_ownership_and_requests_cancel(self):
-        result = self.control("disconnect")
-        self.assertEqual(result["remote_state"], "DETACHED")
-        self.assertTrue((Path(result["board_run"]) / "results/cancel-requested").is_file())
 
     def test_cancel_notifies_board_and_retains_ownership(self):
         result = self.control("cancel")
@@ -297,14 +266,101 @@ getpass.getpass(prompt)
 
     def test_never_remove_a_directory_not_created_by_this_job(self):
         with self.assertRaisesRegex(runner.RunError, "invalid ASIC cleanup"):
-            asic.cleanup_board(self, self.root)
+            asic.cleanup_deployment(self, self.root)
         self.assertTrue(self.root.is_dir())
+
+    def test_disconnect_retains_ownership_and_requests_cancel(self):
+        result = self.control("disconnect")
+        self.assertEqual(result["remote_state"], "DETACHED")
+        self.assertTrue((Path(result["remote_run"]) / "results/cancel-requested").is_file())
+        self.assertTrue((Path(result["remote_run"]) / "payload.tgz").is_file())
+
+
+class DeploymentCheckTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        findmnt = self.bin / "findmnt"
+        findmnt.write_text('#!/bin/sh\ncase "$*" in *FSTYPE) echo "$FIND_FSTYPE" ;; *SOURCE) echo test:/share ;; *) echo /mnt ;; esac\n')
+        findmnt.chmod(0o755)
+        self.env = os.environ.copy()
+        self.env["PATH"] = str(self.bin) + os.pathsep + self.env["PATH"]
+        self.env["FIND_FSTYPE"] = "nfs4"
+
+    def run_check(self, hashes):
+        run = self.root / "run"
+        (run / "results").mkdir(parents=True)
+        (run / "results").chmod(0o1777)
+        (run / "work").mkdir()
+        (run / "prepared.json").touch()
+        (run / "payload.tgz").touch()
+        return subprocess.run(
+            ["bash", "-c", asic.VERIFY_DEPLOYMENT, "sh", str(run), "/mnt", hashes, "test:/share"],
+            env=self.env, capture_output=True, text=True,
+        )
+
+    def test_nfs_deployment_accepts_matching_files(self):
+        payload = self.root / "payload.tgz"
+        payload.write_bytes(b"payload")
+        digest = subprocess.check_output(["sha256sum", str(payload)], text=True).split()[0]
+        prepared = self.root / "prepared.json"
+        prepared.write_bytes(b"{}")
+        prepared_digest = subprocess.check_output(["sha256sum", str(prepared)], text=True).split()[0]
+        run = self.root / "run"
+        (run / "results").mkdir(parents=True)
+        (run / "results").chmod(0o1777)
+        (run / "work").mkdir()
+        shutil.copy(payload, run / "payload.tgz")
+        shutil.copy(prepared, run / "prepared.json")
+        hashes = f"{prepared_digest}  prepared.json\n{digest}  payload.tgz\n"
+        result = subprocess.run(
+            ["bash", "-c", asic.VERIFY_DEPLOYMENT, "sh", str(run), "/mnt", hashes, "test:/share"],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wrong_filesystem_is_named(self):
+        self.env["FIND_FSTYPE"] = "ext4"
+        result = self.run_check("")
+        self.assertIn("expected NFS", result.stderr)
+        self.assertEqual(result.returncode, 72)
+
+    def test_visibility_retry_after_publish(self):
+        sleep = self.bin / "sleep"
+        sleep.write_text('#!/bin/sh\ntest "$1" = 2 && echo wait >> "$RETRIES"\n')
+        sleep.chmod(0o755)
+        log = self.root / "retries"
+        self.env["RETRIES"] = str(log)
+        result = subprocess.run(["sh", "-c", asic.VERIFY_DEPLOYMENT, "sh", self.root / "missing", "/mnt", ""],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 72)
+        self.assertIn("published files not visible", result.stderr)
+        self.assertEqual(log.read_text().splitlines(), ["wait"] * 5)
+
+    def test_bootstrap_unpacks_inside_shared_work_directory(self):
+        work = self.root / "work"
+        work.mkdir()
+        archive = self.root / "payload.tgz"
+        entry = b"from pathlib import Path\nPath('location').write_text(str(Path(__file__).parent.parent))\n"
+        with tarfile.open(archive, "w:gz") as payload:
+            info = tarfile.TarInfo("control/asic.py")
+            info.size = len(entry)
+            payload.addfile(info, io.BytesIO(entry))
+        prepared = self.root / "prepared.json"
+        runner.write_json(prepared, {"payload_sha256": runner.digest(archive)})
+        subprocess.run([sys.executable, "-B", "-c", asic.BOARD_BOOTSTRAP, self.root, runner.digest(prepared),
+                        "{}", "p1a"], cwd=self.root, check=True)
+        self.assertEqual(Path((self.root / "location").read_text()).parent, work)
+        self.assertFalse(list(work.iterdir()))
 
     def test_bootstrap_stays_on_python_3_8(self):
         self.assertNotIn("file_digest", asic.BOARD_BOOTSTRAP)
         self.assertNotIn('filter="data"', asic.BOARD_BOOTSTRAP)
-        self.assertIn("(3, 8)", asic.PREPARE_BOARD)
-        self.assertNotIn("(3, 12)", asic.PREPARE_BOARD)
+        self.assertIn("(3, 8)", asic.VERIFY_DEPLOYMENT)
+        self.assertNotIn("(3, 12)", asic.VERIFY_DEPLOYMENT)
         module = ast.parse(asic.BOARD_BOOTSTRAP)
         functions = "\n".join(
             ast.get_source_segment(asic.BOARD_BOOTSTRAP, node)

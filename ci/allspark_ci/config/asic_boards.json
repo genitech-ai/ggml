@@ -5,7 +5,10 @@
         "host_user": "jenkins",
         "board": "192.168.1.10",
         "board_port": 22,
-        "board_user": "root"
+        "board_user": "root",
+        "host_nfs_root": "/home/jenkins/nfs",
+        "nfs_source": "192.168.1.100:/home/jenkins/nfs",
+        "mount_point": "/mnt_nfs"
     },
     "p1b": {
         "host": "10.116.89.160",
@@ -13,6 +16,9 @@
         "host_user": "jenkins",
         "board": "192.168.1.20",
         "board_port": 22,
-        "board_user": "root"
+        "board_user": "root",
+        "host_nfs_root": "/home/jenkins/nfs",
+        "nfs_source": "192.168.1.100:/home/jenkins/nfs",
+        "mount_point": "/mnt_nfs"
     }
 }

@@ -111,7 +111,7 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 
 ## ASIC 板端 CI
 
-使用 `ci/allspark_ci/Jenkinsfile.asic` 创建 Pipeline from SCM 作业。Build 先在 x86-64 agent 上用 ADK 交叉编译 AArch64 测试程序。Test 再申请一块共享板，以上位机为 SSH 跳板，将制品直接传到 GX815P A-core 本地执行。测试包携带 ACLib，Runtime、inference API 和 NXMAP 由板端 `/usr/local/lib` 提供。
+使用 `ci/allspark_ci/Jenkinsfile.asic` 创建 Pipeline from SCM 作业。Build 先在 x86-64 agent 上用 ADK 交叉编译 AArch64 测试程序。Test 再申请一块共享板，通过上位机部署到 NFS，在 GX815P A-core 原生执行。测试包携带 ACLib，Runtime、inference API 和 NXMAP 由板端 `/usr/local/lib` 提供。
 
 ### Jenkins 配置
 
@@ -126,17 +126,21 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 
 作业参数 `GX815P_BOARD_SELECTION` 默认 `auto`，也可指定 `p1a` 或 `p1b`。资源名为 `<池标签>_<板卡 ID>`。Pipeline 取得锁后从资源名提取 `ALLSPARK_ASIC_BOARD`，仅在 Test 阶段绑定 `GX815P_HOST_PASSWORD_FILE` 和 `GX815P_BOARD_PASSWORD_FILE`。两份文件各含一行密码。只在受信任的 checkout 上使用板卡凭据。
 
-默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、支持 `-O` 的 SCP 和 Python `pexpect`。使用密码文件且板端缺少 SCP 时，执行节点还需要 `sshpass`。上位机需要 `flock`，SSH 服务需允许转发到 A-core 的 SSH 端口。使用站点 SSH 别名时，板端别名应已配置跳板。A-core 需要 Python 3.8 或更高版本、`sha256sum`、`tar`、`ldd` 和 `fuser`，并允许访问 NPU 和读取 `dmesg`。
+默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、SCP 和 Python `pexpect`。上位机需支持 SSH、SCP、`flock`、`cmp`、`tar`、`sha256sum`，并能访问对应 A-core。两跳 SSH 接受首次连接的主机密钥，拒绝密钥变更。A-core 需具备 Python 3.8 或更高版本、支持 JSON 输出的 `findmnt`、`sha256sum`、`ldd`、`fuser`，允许访问 NPU 和读取 `dmesg`。这与 PyTorch 使用的板端系统 Python 相同。
 
-### 板端本地部署
+CI 根据主机名和设备树型号核对板卡 ID，并与 PyTorch 共用板端设备锁。上位机只续租和释放本轮持有的锁。
 
-CI 根据主机名和设备树型号核对板卡 ID，在上位机登录用户的 `~/.ggml-asic/locks` 中维护租约。Jenkins 资源锁和 A-core 设备锁继续与 PyTorch 共用。上位机只负责 SSH 转发和租约，制品、测试结果和取消请求都直接传输到板端。GGML 脚本不需要共享挂载，旧站点配置中的共享路径会被忽略。
+### NFS 部署预检
 
-板端默认在 `/tmp` 下创建权限为 `0700` 的独立运行目录。可用板卡配置 `board_tmpdir` 指定本地临时目录，环境变量 `ALLSPARK_ASIC_BOARD_TMPDIR` 优先。目录需已存在、可写并允许执行。上传前校验可用空间，至少需要压缩包大小、Build 记录的解压文件总大小及 128 MiB 日志余量。旧版交接包没有解压大小，需重新 Build。
+默认配置将上位机的 `/home/jenkins/nfs` 映射到 A-core 的 `/mnt_nfs`。Jenkins 只提供 SSH 别名和两端运行目录时，若两个目录相对默认根目录的路径相同，则沿用该板卡的 `nfs_source` 和 `mount_point`。其他站点可在板卡配置中显式指定这两项，设置 `"nfs_source": null` 则只探测现有 NFS 挂载。
 
-板端有 `scp` 时通过 SCP 传输，缺少时使用无终端的 SSH 二进制流。上传后校验 `prepared.json` 和 `payload.tgz` 的 SHA-256。交接包在本轮目录内解压，避免重复复制压缩包。结束后直接从 A-core 回收报告，校验终态、用例及 JUnit 后清理本轮目录。上传或校验失败时清理未启动的目录。结果无法回收时保留板端现场，路径见 `final-result.json` 的 `board_run`。
+获取板卡锁后，CI 优先复用同一来源的 NFS 或 NFS4 挂载。缺少挂载时，A-core 执行 `mount -t nfs -o nolock 192.168.1.100:/home/jenkins/nfs /mnt_nfs`（默认配置），超时为 30 秒。板端需安装 NFS 客户端并允许执行挂载。若目标已挂载其他来源或文件系统、指向符号链接或包含文件，CI 将停止部署。任务结束后保留挂载。
 
-所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
+上位机写入随机标记，A-core 必须找到唯一匹配的共享目录并回写标记。上传前检查 NFS 执行权限和可用空间，至少需要压缩包大小、Build 记录的解压文件总大小及 128 MiB 日志余量。发布后再次校验挂载点、来源及 SHA-256。标记和制品首次不可见时，每 2 秒重试一次，最多重试 5 次。
+
+A-core 在本轮共享目录的 `work/` 下解压、执行并清理临时文件，板端 `/tmp` 无需容纳测试包。上位机回收并校验报告后清理压缩包，保留 `results/`。回收失败时保留现场，远端执行状态不确定时保留租约并请求取消。排查时查看 `test-console.log` 和 `results/final-result.json` 中的 `remote_run`、`board_run`，可在板端运行 `findmnt -rn -t nfs,nfs4 -o TARGET,SOURCE,FSTYPE` 核实实际挂载。
+
+所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
 
 ### 手动运行与分阶段执行
 
@@ -156,6 +160,6 @@ export ALLSPARK_PREPARED_SHA256="$BUILD_MANIFEST_SHA256"
 bash ci/allspark_ci/run_asic.sh test --run-dir "$RUN_DIR"
 ```
 
-一键运行输出位于 `out/allspark-asic/manual.*/`。Jenkins 归档 `build.log`、`test-console.log`、`prepared.json` 及 `results/`，发布 `results/junit.xml`。SSH 中断时仍会尝试回收终态。无法确认结束时，控制端通过 SSH 尝试在 A-core 的运行目录写入取消请求，在 `results/final-result.json` 记录 `remote_state=DETACHED` 和 `board_run`，保留上位机锁与运行目录。核对该目录的终态报告、板端进程和锁持有者后再处理，禁止直接抢锁。
+一键运行输出位于 `out/allspark-asic/manual.*/`。Jenkins 归档 `build.log`、`test-console.log`、`prepared.json` 及 `results/`，发布 `results/junit.xml`。SSH 中断时仍会尝试回收终态。无法确认结束时，控制端写入取消请求，在 `results/final-result.json` 记录 `remote_state=DETACHED` 和 `remote_run`，保留上位机锁。核对该目录的终态报告、板端进程和锁持有者后再处理，禁止直接抢锁。
 
 离线回归使用 `python3 -B -m unittest discover -s ci/allspark_ci/tests`。

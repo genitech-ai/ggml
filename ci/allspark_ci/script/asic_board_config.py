@@ -33,19 +33,39 @@ def board_settings(config, board_id):
             port = board.get(endpoint + "_port")
             if type(port) is not int or not 1 <= port <= 65535:
                 raise runner.RunError(f"invalid SSH port for {endpoint}")
-    # Older Jenkins jobs also pass shared deployment paths. Only the SSH routes
-    # and the board's local scratch directory are needed for direct transfers.
-    scratch = os.environ.get("ALLSPARK_ASIC_BOARD_TMPDIR", settings.get("board_tmpdir", "/tmp"))
-    if not isinstance(scratch, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", scratch) or ".." in Path(scratch).parts:
-        raise runner.RunError("invalid ASIC board_tmpdir")
-    settings["board_tmpdir"] = str(Path(scratch))
-    for key in ("runtime_lib_dir", "npu_device", "runtime_log"):
+        for key in ("host_nfs_root", "mount_point"):
+            if not isinstance(board.get(key), str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", board[key]):
+                raise runner.RunError(f"invalid ASIC NFS path: {key}")
+        settings["host_runs_root"] = board["host_nfs_root"] + "/ggml-asic/runs"
+        settings["board_runs_root"] = board["mount_point"] + "/ggml-asic/runs"
+    for key in ("host_runs_root", "board_runs_root", "runtime_lib_dir", "npu_device", "runtime_log"):
         if key == "runtime_log" and key not in settings:
             continue
         value = settings.get(key)
         if not isinstance(value, str) or not value.startswith("/") or ".." in Path(value).parts or any(
                 character in value for character in "\r\n\0"):
             raise runner.RunError(f"invalid absolute path: {key}")
+    # Jenkins supplies SSH aliases and paired run roots, without a mount specification.
+    # Only inherit the managed export when both roots describe the same subdirectory.
+    if "host_ssh" in board and "nfs_source" not in board:
+        default = json.loads(DEFAULT_CONFIG.read_text()).get(board_id)
+        if default:
+            host = Path(default["host_nfs_root"])
+            runs = Path(board["host_runs_root"])
+            mount = default["mount_point"]
+            if host in runs.parents and Path(mount) / runs.relative_to(host) == Path(board["board_runs_root"]):
+                settings.setdefault("mount_point", mount)
+                settings["nfs_source"] = default["nfs_source"]
+    source = settings.get("nfs_source")
+    if source is not None:
+        if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:/[A-Za-z0-9_./-]+", source)
+                or ".." in Path(source.split(":", 1)[1]).parts):
+            raise runner.RunError("invalid ASIC nfs_source")
+        mount = settings.get("mount_point")
+        if (not isinstance(mount, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", mount)
+                or ".." in Path(mount).parts or Path(mount) == Path("/")
+                or Path(mount) not in Path(settings["board_runs_root"]).parents):
+            raise runner.RunError("invalid ASIC mount_point")
     policy = os.environ.get("GX815P_KERNELBUFFER_POLICY", settings["kernelbuffer_policy"])
     if policy not in ("check", "apply") or (policy == "apply" and config and settings.get("dedicated") is not True):
         raise runner.RunError("kernelbuffer apply requires a managed CI board or dedicated site board")
@@ -75,5 +95,10 @@ def match_board_identity(board_id, identity):
 
 
 def bind_board(settings, board_id, identity):
-    match_board_identity(board_id, identity)
-    settings["hostname"] = identity.split()[0]
+    match = match_board_identity(board_id, identity)
+    hostname = identity.split()[0]
+    settings["hostname"] = hostname
+    prefix = match[1].lower()
+    if "host_ssh" in settings:
+        return Path(settings["host_runs_root"]) / ".locks"
+    return Path(settings["host_nfs_root"]) / f"{prefix}-ci" / ".locks"
