@@ -34,6 +34,7 @@ class BoardConfigTest(unittest.TestCase):
                 self.assertEqual((board["host"], board["host_port"]), (host, 1000))
                 self.assertEqual((board["board"], board["board_port"]), (device, 22))
                 self.assertEqual(board["board_runs_root"], "/mnt_nfs/ggml-asic/runs")
+                self.assertEqual(board["fallback_mount_point"], "/mnt/ggml-asic-nfs")
                 locks = bind_board(board, board_id, "gx815p-svb-" + board_id + " board")
                 self.assertEqual(locks, Path("/home/jenkins/nfs/gx815p-ci/.locks"))
                 self.assertEqual(board["hostname"], "gx815p-svb-" + board_id)
@@ -69,10 +70,18 @@ class BoardConfigTest(unittest.TestCase):
         self.config.write_text(json.dumps({"p1a": settings}))
         board = board_settings(self.config, "p1a")
         self.assertEqual(board["mount_point"], "/mnt_nfs")
+        self.assertEqual(board["fallback_mount_point"], "/mnt/ggml-asic-nfs")
         self.assertEqual(board["nfs_source"], "192.168.1.100:/home/jenkins/nfs")
         for override in ({"nfs_source": None}, {"host_runs_root": "/different/export"}):
             self.config.write_text(json.dumps({"p1a": settings | override}))
             self.assertIsNone(board_settings(self.config, "p1a").get("nfs_source"))
+
+    def test_fallback_must_be_an_independent_absolute_path(self):
+        board = board_settings(None, "p1a")
+        for fallback in ("/", "mnt/ggml", "/mnt/../etc", "/mnt_nfs", "/mnt_nfs/ggml"):
+            self.config.write_text(json.dumps({"p1a": board | {"fallback_mount_point": fallback}}))
+            with self.subTest(fallback=fallback), self.assertRaises(runner.RunError):
+                board_settings(self.config, "p1a")
 
     def test_invalid_route(self):
         for key, value in (("host_port", True), ("board_port", 70000), ("host", "-x"),

@@ -8,7 +8,8 @@
         "board_user": "root",
         "host_nfs_root": "/home/jenkins/nfs",
         "nfs_source": "192.168.1.100:/home/jenkins/nfs",
-        "mount_point": "/mnt_nfs"
+        "mount_point": "/mnt_nfs",
+        "fallback_mount_point": "/mnt/ggml-asic-nfs"
     },
     "p1b": {
         "host": "10.116.89.160",
@@ -19,6 +20,7 @@
         "board_user": "root",
         "host_nfs_root": "/home/jenkins/nfs",
         "nfs_source": "192.168.1.100:/home/jenkins/nfs",
-        "mount_point": "/mnt_nfs"
+        "mount_point": "/mnt_nfs",
+        "fallback_mount_point": "/mnt/ggml-asic-nfs"
     }
 }

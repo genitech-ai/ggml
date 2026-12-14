@@ -17,7 +17,18 @@ def mount_table():
             for item in json.loads(result.stdout)["filesystems"]}
 
 
-def nfs_mounts(point, source):
+def empty_mount_point(point, table):
+    # Do not cover other jobs' files or create directories on a different export.
+    if point in table or point.resolve() != point or any(point in target.parents for target in table):
+        raise RuntimeError(f"unsafe NFS mount point: {point}")
+    for parent in point.parents:
+        if parent in table and table[parent][0] in ("nfs", "nfs4"):
+            raise RuntimeError(f"refusing to mount {point} inside NFS mount {parent}")
+    point.mkdir(parents=True, exist_ok=True)
+    return not any(point.iterdir())
+
+
+def nfs_mounts(point, source, fallback=None):
     table = mount_table()
     mounts = {target: name for target, (kind, name) in table.items() if kind in ("nfs", "nfs4")}
     if not source:
@@ -32,12 +43,12 @@ def nfs_mounts(point, source):
     if matching:
         return matching
 
-    # Never cover an existing mount, a symlink or files left by another job.
-    if point.resolve() != point or any(point in target.parents for target in table):
-        raise RuntimeError(f"unsafe NFS mount point: {point}")
-    point.mkdir(parents=True, exist_ok=True)
-    if any(point.iterdir()):
-        raise RuntimeError(f"refusing to mount over non-empty directory: {point}")
+    if not empty_mount_point(point, table):
+        if fallback is None:
+            raise RuntimeError(f"refusing to mount over non-empty directory: {point}")
+        if not empty_mount_point(fallback, table):
+            raise RuntimeError(f"both NFS mount directories are non-empty: {point}, {fallback}")
+        point = fallback
     command = ["mount", "-t", "nfs", "-o", "nolock", source, str(point)]
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=30)
@@ -65,8 +76,8 @@ def candidates(mounts, configured, host):
             yield root
 
 
-def probe(configured, host, pending, token, point, source, required):
-    mounts = nfs_mounts(point, source)
+def probe(configured, host, pending, token, point, source, required, fallback=None):
+    mounts = nfs_mounts(point, source, fallback)
     if not mounts:
         raise RuntimeError("no NFS or NFS4 mounts on the board")
     summary = ", ".join(f"{target} ({source})" for target, source in mounts.items())
@@ -126,7 +137,9 @@ def probe(configured, host, pending, token, point, source, required):
 
 if __name__ == "__main__":
     try:
-        root, host, pending, token, point, source, required = sys.argv[1:]
-        print(json.dumps(probe(Path(root), Path(host), pending, token, Path(point), source, int(required))))
+        root, host, pending, token, point, source, required, fallback = sys.argv[1:]
+        info = probe(Path(root), Path(host), pending, token, Path(point), source, int(required),
+                     Path(fallback) if fallback else None)
+        print(json.dumps(info))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         raise SystemExit(f"ASIC NFS probe failed: {error}")

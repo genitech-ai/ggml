@@ -132,9 +132,11 @@ CI 根据主机名和设备树型号核对板卡 ID，并与 PyTorch 共用板�
 
 ### NFS 部署预检
 
-默认配置将上位机的 `/home/jenkins/nfs` 映射到 A-core 的 `/mnt_nfs`。Jenkins 只提供 SSH 别名和两端运行目录时，若两个目录相对默认根目录的路径相同，则沿用该板卡的 `nfs_source` 和 `mount_point`。其他站点可在板卡配置中显式指定这两项，设置 `"nfs_source": null` 则只探测现有 NFS 挂载。
+默认配置将上位机的 `/home/jenkins/nfs` 映射到 A-core 的 `/mnt_nfs`。Jenkins 只提供 SSH 别名和两端运行目录时，若两个目录相对默认根目录的路径相同，则沿用该板卡的 `nfs_source`、`mount_point` 和 `fallback_mount_point`。其他站点可在板卡配置中指定这些字段，设置 `"nfs_source": null` 则只探测现有 NFS 挂载。
 
-获取板卡锁后，CI 优先复用同一来源的 NFS 或 NFS4 挂载。缺少挂载时，A-core 执行 `mount -t nfs -o nolock 192.168.1.100:/home/jenkins/nfs /mnt_nfs`（默认配置），超时为 30 秒。板端需安装 NFS 客户端并允许执行挂载。若目标已挂载其他来源或文件系统、指向符号链接或包含文件，CI 将停止部署。任务结束后保留挂载。
+获取板卡锁后，CI 优先复用同一来源的 NFS 或 NFS4 挂载。缺少挂载时，A-core 默认将 `192.168.1.100:/home/jenkins/nfs` 挂到 `/mnt_nfs`。如果该目录未挂载且非空，CI 保留原有文件，改用独立目录 `/mnt/ggml-asic-nfs`。两个目录均非空时停止部署。将 `fallback_mount_point` 设为 `null` 可禁用备用目录。
+
+板端需安装 NFS 客户端并允许执行 `mount -t nfs -o nolock`，超时为 30 秒。CI 拒绝覆盖其他挂载、沿符号链接挂载或在其他 NFS 共享中创建挂载点。日志中的 `[ASIC] NFS verified` 显示实际挂载点、来源和运行根目录。任务结束后保留挂载供下次复用。
 
 上位机写入随机标记，A-core 必须找到唯一匹配的共享目录并回写标记。上传前检查 NFS 执行权限和可用空间，至少需要压缩包大小、Build 记录的解压文件总大小及 128 MiB 日志余量。发布后再次校验挂载点、来源及 SHA-256。标记和制品首次不可见时，每 2 秒重试一次，最多重试 5 次。
 

@@ -106,6 +106,7 @@ class NfsMountTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.point = Path(directory.name) / "mnt_nfs"
+        self.fallback = self.point.parent / "mnt/ggml-asic-nfs"
         self.source = "server:/export"
         self.mounted = {self.point: ("nfs4", self.source)}
         table = patch.object(asic_nfs, "mount_table")
@@ -121,6 +122,51 @@ class NfsMountTest(unittest.TestCase):
             self.assertEqual(asic_nfs.nfs_mounts(self.point, self.source), {self.point: self.source})
         self.mount.assert_called_once_with(["mount", "-t", "nfs", "-o", "nolock", self.source, str(self.point)],
                                            capture_output=True, text=True, timeout=30)
+
+    def test_nonempty_primary_uses_fallback_and_reuses_it_on_the_next_run(self):
+        self.point.mkdir()
+        keep = self.point / "keep"
+        keep.write_text("existing data")
+        mounted = {self.fallback: ("nfs4", self.source)}
+        self.table.side_effect = [{}, mounted, mounted]
+        for _ in range(2):
+            mounts = asic_nfs.nfs_mounts(self.point, self.source, self.fallback)
+            self.assertEqual(mounts, {self.fallback: self.source})
+        self.assertEqual(keep.read_text(), "existing data")
+        self.assertTrue(self.fallback.is_dir())
+        self.mount.assert_called_once_with(["mount", "-t", "nfs", "-o", "nolock", self.source, str(self.fallback)],
+                                           capture_output=True, text=True, timeout=30)
+
+    def test_empty_primary_does_not_create_fallback(self):
+        self.table.side_effect = [{}, self.mounted]
+        self.assertEqual(asic_nfs.nfs_mounts(self.point, self.source, self.fallback), {self.point: self.source})
+        self.assertFalse(self.fallback.exists())
+
+    def test_fallback_never_covers_existing_data_or_links(self):
+        self.table.return_value = {}
+        self.point.mkdir()
+        (self.point / "keep").touch()
+        self.fallback.parent.mkdir()
+        self.fallback.symlink_to(self.point)
+        with self.assertRaisesRegex(RuntimeError, "unsafe"):
+            asic_nfs.nfs_mounts(self.point, self.source, self.fallback)
+        self.fallback.unlink()
+        self.fallback.mkdir()
+        (self.fallback / "keep").touch()
+        with self.assertRaisesRegex(RuntimeError, "both NFS mount directories are non-empty"):
+            asic_nfs.nfs_mounts(self.point, self.source, self.fallback)
+        self.assertTrue((self.fallback / "keep").is_file())
+        self.mount.assert_not_called()
+
+    def test_fallback_rejects_foreign_mounts(self):
+        self.point.mkdir()
+        (self.point / "keep").touch()
+        for target in (self.fallback, self.fallback.parent, self.fallback / "child"):
+            self.table.return_value = {target: ("nfs4", "server:/other")}
+            with self.subTest(target=target), self.assertRaisesRegex(RuntimeError, "unsafe|inside NFS"):
+                asic_nfs.nfs_mounts(self.point, self.source, self.fallback)
+        self.assertFalse(self.fallback.exists())
+        self.mount.assert_not_called()
 
     def test_reuse_same_export_at_another_mount_point(self):
         other = self.point.parent / "mnt"

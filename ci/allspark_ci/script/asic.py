@@ -487,9 +487,10 @@ printf %s "$3" > "$2/probe"
     if remote.run_host(["sh", "-c", prepare, "sh", pending.parent, pending, token]):
         raise runner.RunError(remote.failure("cannot prepare ASIC NFS probe"))
     try:
-        output = remote.run_board(["python3", "-B", "-c", probe, board["board_runs_root"],
-                                   pending.parent, pending.name, token, board.get("mount_point", ""),
-                                   board.get("nfs_source") or "", str(required)], capture=True, timeout=90)
+        command = ["python3", "-B", "-c", probe, board["board_runs_root"], pending.parent, pending.name,
+                   token, board.get("mount_point", ""), board.get("nfs_source") or "", str(required),
+                   board.get("fallback_mount_point") or ""]
+        output = remote.run_board(command, capture=True, timeout=90)
         info = json.loads(output)
         if not isinstance(info, dict) or not all(isinstance(info.get(key), str) for key in ("root", "mount", "source")):
             raise runner.RunError("invalid ASIC NFS probe response")

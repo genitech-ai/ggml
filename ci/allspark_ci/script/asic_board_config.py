@@ -12,6 +12,13 @@ BOARD_LIBRARY = re.compile(r"lib(?:runtime|inference_api|nxmap|nx_buffer|nx_log)
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/asic_boards.json"
 
 
+def mount_path(value, key):
+    if (not isinstance(value, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", value)
+            or ".." in Path(value).parts or len(Path(value).parts) < 2):
+        raise runner.RunError(f"invalid ASIC {key}")
+    return Path(value)
+
+
 def board_settings(config, board_id):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", board_id or "") or board_id == "auto":
         raise runner.RunError("set ALLSPARK_ASIC_BOARD to the locked board ID")
@@ -55,17 +62,20 @@ def board_settings(config, board_id):
             mount = default["mount_point"]
             if host in runs.parents and Path(mount) / runs.relative_to(host) == Path(board["board_runs_root"]):
                 settings.setdefault("mount_point", mount)
+                settings.setdefault("fallback_mount_point", default.get("fallback_mount_point"))
                 settings["nfs_source"] = default["nfs_source"]
     source = settings.get("nfs_source")
     if source is not None:
         if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:/[A-Za-z0-9_./-]+", source)
                 or ".." in Path(source.split(":", 1)[1]).parts):
             raise runner.RunError("invalid ASIC nfs_source")
-        mount = settings.get("mount_point")
-        if (not isinstance(mount, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", mount)
-                or ".." in Path(mount).parts or Path(mount) == Path("/")
-                or Path(mount) not in Path(settings["board_runs_root"]).parents):
+        mount = mount_path(settings.get("mount_point"), "mount_point")
+        if mount not in Path(settings["board_runs_root"]).parents:
             raise runner.RunError("invalid ASIC mount_point")
+        if settings.get("fallback_mount_point") is not None:
+            fallback = mount_path(settings["fallback_mount_point"], "fallback_mount_point")
+            if fallback == mount or fallback in mount.parents or mount in fallback.parents:
+                raise runner.RunError("ASIC mount points must be independent")
     policy = os.environ.get("GX815P_KERNELBUFFER_POLICY", settings["kernelbuffer_policy"])
     if policy not in ("check", "apply") or (policy == "apply" and config and settings.get("dedicated") is not True):
         raise runner.RunError("kernelbuffer apply requires a managed CI board or dedicated site board")
