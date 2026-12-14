@@ -136,6 +136,16 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_unary_op(dst)) {
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
+                case GGML_UNARY_OP_SIGMOID:
+                    return ggml_allspark_sigmoid(ctx, dst);
+                case GGML_UNARY_OP_SILU:
+                    return ggml_allspark_silu(ctx, dst);
+                case GGML_UNARY_OP_SOFTPLUS:
+                    return ggml_allspark_softplus(ctx, dst);
+                case GGML_UNARY_OP_GELU:
+                    return ggml_allspark_gelu(ctx, dst);
+                case GGML_UNARY_OP_EXP:
+                    return ggml_allspark_exp(ctx, dst);
                 default:
                     GGML_LOG_ERROR("AllSpark: unsupported unary operation %s\n", ggml_op_desc(dst));
                     return false;

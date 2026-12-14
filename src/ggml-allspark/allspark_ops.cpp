@@ -453,6 +453,76 @@ static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_ten
 }
 
 /**
+ * @brief Submits sigmoid with the shared unary descriptor and staging path.
+ * Requires nonempty, same-shape F32, F16 or BF16 input and output.
+ * Noncontiguous or overlapping output is staged and copied back.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Sigmoid destination and input.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SigmoidOp>(ctx, dst, plan, allspark::aclib::SigmoidAttrs{});
+}
+
+/**
+ * @brief Submits SiLU with the shared unary descriptor and staging path.
+ * Requires nonempty, same-shape F32, F16 or BF16 input and output.
+ * Noncontiguous or overlapping output is staged and copied back.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst SiLU destination and input.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SiluOp>(ctx, dst, plan, allspark::aclib::SiluAttrs{});
+}
+
+/**
+ * @brief Submits Softplus with beta 1 and threshold 20.
+ * Requires nonempty, same-shape F32, F16 or BF16 input and output.
+ * Noncontiguous or overlapping output is staged and copied back.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Softplus destination and input.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SoftplusOp>(ctx, dst, plan, allspark::aclib::SoftplusAttrs{1.0, 20.0});
+}
+
+/**
+ * @brief Submits GELU using the tanh approximation.
+ * Requires nonempty, same-shape F32, F16 or BF16 input and output.
+ * Noncontiguous or overlapping output is staged and copied back.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst GELU destination and input.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::GeluOp>(ctx, dst, plan, allspark::aclib::GeluAttrs{"tanh"});
+}
+
+/**
+ * @brief Submits natural exponentiation with the shared unary path.
+ * Requires nonempty, same-shape F32, F16 or BF16 input and output.
+ * Noncontiguous or overlapping output is staged and copied back.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Exponential destination and input.
+ * @return True if the operation and any copyback were queued.
+ */
+bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::ExpOp>(ctx, dst, plan, allspark::aclib::ExpAttrs{});
+}
+
+/**
  * @brief Prepares and submits an ABS node with no scalar attributes.
  *
  * @param ctx Backend context owning the stream.
