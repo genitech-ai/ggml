@@ -1,6 +1,7 @@
 #include "op_tensor.h"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -94,7 +95,7 @@ static allspark::aclib::DataType ggml_allspark_dtype(ggml_type type) {
  * @param tensor The tensor metadata to inspect.
  * @param element_size The size of one scalar element in bytes.
  * @param span_bytes The output storage span in bytes.
- * @param check_overlap Whether to apply ADD's existing overlap check.
+ * @param check_overlap Whether to reject internally overlapping elements.
  * @return True for a valid, nonempty layout, false otherwise.
  */
 static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t element_size, size_t & span_bytes, bool check_overlap) {
@@ -126,6 +127,16 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
 }
 
 /**
+ * @brief Checks the scalar types shared by the floating-point kernels.
+ *
+ * @param type The ggml operand type.
+ * @return True for F32, F16 or BF16.
+ */
+static bool ggml_allspark_is_float(ggml_type type) {
+    return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+}
+
+/**
  * @brief Validates binary element-wise metadata and computes the operand byte spans.
  *
  * Checks scalar type mappings and ggml repetition rules, including whether a
@@ -141,22 +152,32 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
+    const bool div = tensor->op == GGML_OP_DIV;
+    if (div && (tensor->src[2] || !ggml_allspark_is_float(a->type) || tensor->type != a->type ||
+                (b->type != a->type && b->type != GGML_TYPE_F32))) {
+        return false;
+    }
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     for (size_t i = 0; i < tensors.size(); ++i) {
         plan.dtypes[i] = ggml_allspark_dtype(tensors[i]->type);
         if (plan.dtypes[i] == allspark::aclib::DataType::kDefault) {
             return false;
         }
-        if (tensor->op == GGML_OP_ADD && tensors[i]->type != GGML_TYPE_F32 &&
-            tensors[i]->type != GGML_TYPE_F16 && tensors[i]->type != GGML_TYPE_BF16) {
+        if (tensor->op == GGML_OP_ADD && !ggml_allspark_is_float(tensors[i]->type)) {
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], tensor->op == GGML_OP_ADD)) {
+        const bool check_overlap = tensor->op == GGML_OP_ADD || (div && i == 2);
+        if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], check_overlap)) {
             return false;
         }
     }
     if (!ggml_are_same_shape(a, tensor) || !ggml_can_repeat(b, a)) {
+        return false;
+    }
+    // The non-overlapping DIV output bounds both input element counts, but a
+    // repeated F32 divisor may have a larger logical size than its byte span.
+    if (div && ggml_nelements(b) > INT64_MAX / (int64_t) plan.element_sizes[1]) {
         return false;
     }
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
@@ -191,9 +212,14 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     // All three descriptors use the same axes; the repeated input broadcasts the new axis.
     plan.layouts = {};
+    plan.use_div_true = tensor->op == GGML_OP_DIV && a->type == b->type &&
+        ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(tensor);
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         const int64_t repeats = a->ne[i] / b->ne[i];
         const bool split = repeats > 1 && b->ne[i] > 1;
+        if (split) {
+            plan.use_div_true = false;
+        }
         for (size_t j = 0; j < tensors.size(); ++j) {
             const int64_t stride = tensors[j]->nb[i] / plan.element_sizes[j];
             if (split) {
@@ -201,6 +227,52 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
             }
             plan.layouts[j].append(split ? b->ne[i] : tensors[j]->ne[i], stride);
         }
+    }
+    return true;
+}
+
+/**
+ * @brief Prepares an ABS or CLAMP input and a contiguous result descriptor.
+ *
+ * Row gaps in the original destination are handled during copyback. A valid
+ * non-overlapping output span bounds the dense stride products below.
+ *
+ * @param tensor The unary destination and its source.
+ * @param plan Layouts, byte spans and optional clamp bounds for submission.
+ * @return False on unsupported metadata or unordered bounds, including NaN.
+ */
+bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary_plan & plan) {
+    if (!tensor || !tensor->src[0] || tensor->src[1] || !ggml_allspark_is_float(tensor->type)) {
+        return false;
+    }
+    const ggml_tensor * src = tensor->src[0];
+    if (tensor->type != src->type || !ggml_are_same_shape(tensor, src)) {
+        return false;
+    }
+    if (tensor->op == GGML_OP_CLAMP) {
+        memcpy(plan.bounds, tensor->op_params, sizeof(plan.bounds));
+        if (!(plan.bounds[0] <= plan.bounds[1])) {
+            return false;
+        }
+    } else if (tensor->op != GGML_OP_UNARY || ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {
+        return false;
+    }
+
+    plan.element_size = ggml_type_size(tensor->type);
+    plan.dtype = ggml_allspark_dtype(tensor->type);
+    if (src->nb[0] != plan.element_size || tensor->nb[0] != plan.element_size ||
+        !ggml_allspark_valid_tensor(src, plan.element_size, plan.span_bytes[0], true) ||
+        !ggml_allspark_valid_tensor(tensor, plan.element_size, plan.span_bytes[1], true)) {
+        return false;
+    }
+
+    plan.layouts = {};
+    const int rank = ggml_n_dims(tensor);
+    int64_t stride = ggml_nelements(tensor);
+    for (int i = rank - 1; i >= 0; --i) {
+        stride /= tensor->ne[i];
+        plan.layouts[0].append(src->ne[i], src->nb[i] / plan.element_size);
+        plan.layouts[1].append(tensor->ne[i], stride);
     }
     return true;
 }

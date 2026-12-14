@@ -130,6 +130,18 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_binary_op<ggml_allspark_mul>(ctx, dst);
         case GGML_OP_SUB:
             return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
+        case GGML_OP_DIV:
+            return ggml_allspark_binary_op<ggml_allspark_div>(ctx, dst);
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_ABS:
+                    return ggml_allspark_abs(ctx, dst);
+                default:
+                    GGML_LOG_ERROR("AllSpark: unsupported unary operation %s\n", ggml_op_desc(dst));
+                    return false;
+            }
+        case GGML_OP_CLAMP:
+            return ggml_allspark_clamp(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -930,7 +942,7 @@ static ggml_backend_buffer_type_t ggml_backend_allspark_device_get_buffer_type(g
 /**
  * @brief Checks whether an AllSpark device supports a ggml operation.
  *
- * Checks binary operand descriptors and operation-specific layout restrictions.
+ * Checks operand descriptors and operation-specific layout restrictions.
  * The ADD execution path retains its existing storage checks.
  *
  * @param dev The registered device.
@@ -955,6 +967,15 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_ADD:
             return true;
 
+        case GGML_OP_UNARY:
+        case GGML_OP_CLAMP: {
+            ggml_allspark_unary_plan plan;
+            return ggml_allspark_prepare_unary(op, plan);
+        }
+        case GGML_OP_DIV: {
+            ggml_allspark_binary_plan plan;
+            return ggml_allspark_prepare_binary(op, plan);
+        }
         case GGML_OP_MUL:
         case GGML_OP_SUB: {
             ggml_allspark_binary_plan plan;

@@ -164,13 +164,16 @@ private:
 };
 
 /**
- * @brief Owns a binary ACLIB operator and descriptors until stream completion.
+ * @brief Owns an ACLIB operator and descriptors until stream completion.
  */
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
+    allspark::aclib::MixedInputs mixed_inputs;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
-                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>> op;
+                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
+                 std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
+                 std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>> op;
 };
 
 /**

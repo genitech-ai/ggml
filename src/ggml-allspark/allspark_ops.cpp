@@ -220,13 +220,13 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Enqueues an ACLIB binary operator and retains its descriptors and workspace.
+ * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
  *
  * Workspace can be reused by later operations on this stream after submission.
  * The in-flight record owns the operator and its descriptors until completion.
  *
  * @param ctx The backend context owning the stream and temporary pool.
- * @param dst The binary node used for diagnostics.
+ * @param dst The graph node used for diagnostics.
  * @param pending The operator and its bound descriptors, passed by ownership.
  * @return True on successful submission.
  *
@@ -362,4 +362,121 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     auto pending = ggml_allspark_bind_binary(dst, plan);
     pending->op = std::make_unique<allspark::aclib::SubOp>(pending->inputs, pending->outputs, allspark::aclib::SubAttrs(1.0), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Selects the ACLIB division interface for the prepared operands.
+ *
+ * DivTrue accepts dense same-type operands with ordinary broadcasting.
+ * Div also handles strides, split repeat axes and narrowing the quotient.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst The destination with src0 divided by src1.
+ * @param plan Prepared descriptors and dispatch decision.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_div(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
+    auto pending = ggml_allspark_bind_binary(dst, plan);
+    if (plan.use_div_true) {
+        pending->op = std::make_unique<allspark::aclib::DivTrueOp>(pending->inputs, pending->outputs,
+            allspark::aclib::DivTrueAttrs{}, ctx.aclib);
+    } else {
+        pending->mixed_inputs.tensors = std::move(pending->inputs);
+        pending->op = std::make_unique<allspark::aclib::DivOp>(pending->mixed_inputs, pending->outputs,
+            allspark::aclib::DivAttrs(std::nullopt), ctx.aclib);
+    }
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Binds a strided input and a dense output to a unary ACLIB operator.
+ *
+ * An overlapping or strided destination needs a temporary result. Copy only
+ * the logical rows back to a strided view, leaving padding untouched.
+ *
+ * @tparam Op The ACLIB unary operator.
+ * @tparam Attrs The corresponding attribute type.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Original destination with the input in src0.
+ * @param plan Validated layouts and original byte spans.
+ * @param attrs Attributes for the operator constructor.
+ * @return True when the operator and any copies have been submitted.
+ *
+ * @note A failed submission may have queued work. In that case the borrow
+ * remains outstanding until stream completion.
+ */
+template <class Op, class Attrs>
+static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_unary_plan & plan, const Attrs & attrs) {
+    const ggml_tensor * src = dst->src[0];
+    if (!ggml_allspark_tensor_storage(src, ctx.device, plan.span_bytes[0]) ||
+        !ggml_allspark_tensor_storage(dst, ctx.device, plan.span_bytes[1]) ||
+        (uintptr_t) src->data % plan.element_size || (uintptr_t) dst->data % plan.element_size) {
+        GGML_LOG_ERROR("AllSpark: invalid unary storage for %s on device %d\n", dst->name, ctx.device);
+        return false;
+    }
+
+    const bool contiguous = ggml_is_contiguous(dst);
+    const bool stage = !contiguous ||
+        ggml_allspark_ranges_overlap(src->data, plan.span_bytes[0], dst->data, plan.span_bytes[1]);
+    const size_t bytes = ggml_nelements(dst) * plan.element_size;
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (stage && !temporary.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) {
+        return false;
+    }
+
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs  = { ggml_allspark_bind_aclib_tensor(plan.dtype, src->data, plan.layouts[0]) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(plan.dtype, stage ? temporary.data() : dst->data, plan.layouts[1]) };
+    pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    temporary.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) {
+        return false;
+    }
+    if (stage) {
+        const size_t row_bytes = contiguous ? bytes : dst->ne[0] * plan.element_size;
+        const size_t rows = bytes / row_bytes;
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t i1 = row % dst->ne[1];
+            const size_t i2 = row / dst->ne[1] % dst->ne[2];
+            const size_t i3 = row / dst->ne[1] / dst->ne[2];
+            char * out = (char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            const char * in = (const char *) temporary.data() + row * row_bytes;
+            if (!ggml_allspark_check(ctx.memcpy_async(out, in, row_bytes, rtMemcpyDeviceToDevice, ctx.stream),
+                                     "unary output copyback", ctx.device)) {
+                return false;
+            }
+        }
+    }
+    temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Prepares and submits an ABS node with no scalar attributes.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst The absolute value destination and source.
+ * @return True if the computation was queued.
+ */
+bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::AbsOp>(ctx, dst, plan, allspark::aclib::AbsAttrs{});
+}
+
+/**
+ * @brief Submits CLAMP using the original float bounds in lower, upper order.
+ *
+ * ACLIB converts the bounds to the input type and propagates NaNs.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst The CLAMP destination and source.
+ * @return True if the computation was queued.
+ */
+bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::ClampOp>(ctx, dst, plan,
+            allspark::aclib::ClampAttrs(plan.bounds[0], plan.bounds[1]));
 }

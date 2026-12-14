@@ -43,6 +43,20 @@ struct ggml_allspark_binary_plan {
     std::array<size_t, 3> span_bytes{};
     std::array<allspark::aclib::DataType, 3> dtypes{};
     std::array<size_t, 3> element_sizes{};
+    bool use_div_true = false; // Cleared before staging an overlapping output.
+};
+
+/**
+ * @brief Describes a unary input and a dense ACLIB output.
+ *
+ * Byte spans refer to the original tensors, including any gaps between rows.
+ */
+struct ggml_allspark_unary_plan {
+    std::array<ggml_allspark_tensor_layout, 2> layouts;
+    std::array<size_t, 2> span_bytes{};
+    allspark::aclib::DataType dtype;
+    size_t element_size;
+    float bounds[2]{}; // CLAMP only
 };
 
 /**
@@ -69,6 +83,15 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
  * @return True if the layouts are valid. Storage is checked at submission.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan);
+
+/**
+ * @brief Validates ABS or CLAMP metadata without requiring device storage.
+ *
+ * @param tensor The output node with a single input.
+ * @param plan Input and dense output descriptors, usable only on success.
+ * @return True for supported floating-point layouts and attributes.
+ */
+bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary_plan & plan);
 
 /**
  * @brief Checks whether a tensor is a metadata-only graph node.
