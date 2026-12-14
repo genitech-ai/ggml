@@ -33,12 +33,13 @@ def board_settings(config, board_id):
             port = board.get(endpoint + "_port")
             if type(port) is not int or not 1 <= port <= 65535:
                 raise runner.RunError(f"invalid SSH port for {endpoint}")
-        for key in ("host_nfs_root", "mount_point"):
-            if not isinstance(board.get(key), str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", board[key]):
-                raise runner.RunError(f"invalid ASIC NFS path: {key}")
-        settings["host_runs_root"] = board["host_nfs_root"] + "/ggml-asic/runs"
-        settings["board_runs_root"] = board["mount_point"] + "/ggml-asic/runs"
-    for key in ("host_runs_root", "board_runs_root", "runtime_lib_dir", "npu_device", "runtime_log"):
+    # Older Jenkins jobs also pass shared deployment paths. Only the SSH routes
+    # and the board's local scratch directory are needed for direct transfers.
+    scratch = os.environ.get("ALLSPARK_ASIC_BOARD_TMPDIR", settings.get("board_tmpdir", "/tmp"))
+    if not isinstance(scratch, str) or not re.fullmatch(r"/[A-Za-z0-9_./-]+", scratch) or ".." in Path(scratch).parts:
+        raise runner.RunError("invalid ASIC board_tmpdir")
+    settings["board_tmpdir"] = str(Path(scratch))
+    for key in ("runtime_lib_dir", "npu_device", "runtime_log"):
         if key == "runtime_log" and key not in settings:
             continue
         value = settings.get(key)
@@ -74,10 +75,5 @@ def match_board_identity(board_id, identity):
 
 
 def bind_board(settings, board_id, identity):
-    match = match_board_identity(board_id, identity)
-    hostname = identity.split()[0]
-    settings["hostname"] = hostname
-    prefix = match[1].lower()
-    if "host_ssh" in settings:
-        return Path(settings["host_runs_root"]) / ".locks"
-    return Path(settings["host_nfs_root"]) / f"{prefix}-ci" / ".locks"
+    match_board_identity(board_id, identity)
+    settings["hostname"] = identity.split()[0]

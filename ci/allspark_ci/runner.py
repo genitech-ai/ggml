@@ -117,6 +117,7 @@ def prepare(args):
     }
     if args.target == "asic":
         manifest["arch"] = arch
+        manifest["unpacked_bytes"] = sum(member.size for member in payload.members if member.isfile())
     write_json(args.run_dir / "prepared.json", manifest)
     print(f"PREPARED {args.target} {args.commit} {args.run_id}", flush=True)
 

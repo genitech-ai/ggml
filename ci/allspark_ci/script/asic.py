@@ -39,7 +39,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import sys
 import tarfile
 import tempfile
@@ -69,10 +68,9 @@ run_dir = Path(sys.argv[1])
 descriptor = (run_dir / "prepared.json").read_bytes()
 if hashlib.sha256(descriptor).hexdigest() != sys.argv[2]:
     raise SystemExit("ASIC prepared.json checksum mismatch")
-with tempfile.TemporaryDirectory(prefix="ggml-asic-") as temporary:
+with tempfile.TemporaryDirectory(dir=str(run_dir), prefix="unpack-") as temporary:
     root = Path(temporary)
-    archive = root / "payload.tgz"
-    shutil.copyfile(str(run_dir / "payload.tgz"), str(archive))
+    archive = run_dir / "payload.tgz"
     recorded = json.loads(descriptor.decode("utf-8"))["payload_sha256"]
     if sha256_file(str(archive)) != recorded:
         raise SystemExit("ASIC payload checksum mismatch")
@@ -85,26 +83,32 @@ with tempfile.TemporaryDirectory(prefix="ggml-asic-") as temporary:
     runpy.run_path(str(entry), run_name="__main__")
 """
 
-# Same deployment proof as the PyTorch SVB board: the run directory is NFS, the
-# published files match, and the reason for a failure is printed.
+# Check the actual filesystem used for both the compressed and extracted files.
+PREPARE_BOARD = r"""
+import os
+from pathlib import Path
+import shutil
+import sys
+
+if sys.version_info < (3, 8):
+    raise SystemExit("ASIC board needs Python 3.8 or newer")
+run = Path(sys.argv[1])
+needed = int(sys.argv[2])
+free = shutil.disk_usage(str(run.parent)).free
+if free < needed:
+    raise SystemExit(f"insufficient space on {run.parent}: need {needed} bytes, available {free}")
+if os.statvfs(str(run.parent)).f_flag & os.ST_NOEXEC:
+    raise SystemExit(f"cannot execute tests on {run.parent}: noexec")
+run.mkdir(mode=0o700)
+(run / "results").mkdir(mode=0o700)
+print("scp" if shutil.which("scp") else "ssh")
+"""
+
 VERIFY_DEPLOYMENT = r"""
 set -eu
-fail() { printf 'board deployment check failed: %s\n' "$*" >&2; exit 72; }
-tries=0
-while ! { test -f "$1/prepared.json" && test -f "$1/payload.tgz" && test -d "$1/results"; }; do
-    test "$tries" -lt 5 || fail "published files not visible after 10s: $1"
-    sleep 2
-    tries=$((tries + 1))
-done
-cd "$1" || fail "missing board run: $1"
-fstype=$(findmnt -T . -n -o FSTYPE) || fail "cannot inspect mount: $1"
-case "$fstype" in nfs|nfs4) ;; *) fail "$1 is ${fstype:-unknown}, expected NFS" ;; esac
-test "$(findmnt -T . -n -o TARGET)" = "$2" || fail "NFS mount changed since preflight"
-test -d results || fail "missing results directory"
-test -w results || fail "results directory is not writable"
-command -v python3 >/dev/null 2>&1 || fail "python3 is missing"
-python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || fail "python3 is older than 3.8"
-printf '%s' "$3" | sha256sum -c - || fail "artifact checksum mismatch"
+cd "$1"
+test -w results
+printf '%s' "$2" | sha256sum -c -
 """
 
 
@@ -354,8 +358,6 @@ def board_test(run_dir, payload, board, board_id):
     try:
         if platform.machine() not in {"aarch64", "arm64"}:
             raise runner.RunError("ASIC Test requires an AArch64 A-core")
-        if command_output(["findmnt", "-T", str(results), "-n", "-o", "FSTYPE"]).strip() not in {"nfs", "nfs4"}:
-            raise runner.RunError(f"ASIC results path is not on the configured NFS: {results}")
         model = ""
         try:
             model = Path("/proc/device-tree/model").read_bytes().replace(b"\0", b"").decode("utf-8", "replace")
@@ -435,10 +437,10 @@ def board_test(run_dir, payload, board, board_id):
     return result["exit_code"]
 
 
-def collect(remote, host_run, attempt, manifest, board_id):
-    archive = host_run / "reports.tar"
-    if remote.run_host(["tar", "-C", host_run, "-cf", archive, "results"], timeout=600):
-        raise runner.RunError("could not archive ASIC results on the upper host")
+def collect(remote, board_run, attempt, manifest, board_id):
+    archive = board_run / "reports.tar"
+    if remote.run_board(["tar", "-C", board_run, "-cf", archive, "results"], timeout=600):
+        raise runner.RunError(remote.failure("could not archive ASIC results on the A-core"))
     with tempfile.TemporaryDirectory(dir=attempt) as temp:
         local = Path(temp) / "reports.tar"
         remote.download(archive, local)
@@ -473,69 +475,35 @@ def collect(remote, host_run, attempt, manifest, board_id):
     return result
 
 
-def probe_nfs(remote, board, pending):
-    token = uuid.uuid4().hex
-    probe = Path(__file__).with_name("asic_nfs.py").read_text()
-    prepare = """
-set -eu
-umask 022
-mkdir -p -- "$1"
-mkdir -- "$2"
-mkdir -m 1777 -- "$2/results"
-printf %s "$3" > "$2/probe"
-"""
-    if remote.run_host(["sh", "-c", prepare, "sh", pending.parent, pending, token]):
-        raise runner.RunError(remote.failure("cannot prepare ASIC NFS probe"))
-    verified = False
-    try:
-        output = remote.run_board(["python3", "-B", "-c", probe, board["board_runs_root"],
-                                   pending.parent, pending.name, token], capture=True, timeout=40)
-        info = json.loads(output)
-        if not isinstance(info, dict) or not all(isinstance(info.get(key), str) for key in ("root", "mount", "source")):
-            raise runner.RunError("invalid ASIC NFS probe response")
-        root = Path(info["root"])
-        mount = Path(info["mount"])
-        if not mount.is_absolute() or ".." in root.parts or not (root == mount or mount in root.parents):
-            raise runner.RunError("invalid ASIC NFS probe path")
-        verify = """
-set -eu
-tries=0
-while ! test -f "$1/results/probe.reply"; do
-    test "$tries" -lt 5 || exit 72
-    sleep 2
-    tries=$((tries + 1))
-done
-cmp -s "$1/probe" "$1/results/probe.reply"
-"""
-        if remote.run_host(["sh", "-c", verify, "sh", pending]):
-            raise runner.RunError(remote.failure("ASIC NFS writeback missing or mismatched"))
-        print(f"[ASIC] NFS verified: mount={mount} source={info['source']} root={root} attempt={info.get('attempt', 1)}",
-              flush=True)
-        verified = True
-        return root, mount
-    finally:
-        if remote.run_host(["rm", "-f", "--", pending / "probe", pending / "results/probe.reply"]):
-            raise runner.RunError(remote.failure("cannot clean up ASIC NFS probe"))
-        if not verified:
-            remote.run_host(["rmdir", "--", pending / "results", pending])
+def prepare_board(remote, run_dir, board_run, manifest):
+    unpacked = manifest.get("unpacked_bytes")
+    if type(unpacked) is not int or unpacked < 1:
+        raise runner.RunError("ASIC handoff lacks unpacked size; rebuild with the current checkout")
+    # Leave room for test logs and the report archive on the same filesystem.
+    required = (run_dir / "payload.tgz").stat().st_size + unpacked + 128 * 1024 * 1024
+    print(f"[ASIC] Checking {board_run.parent} on A-core, need {required} bytes", flush=True)
+    mode = remote.run_board(["python3", "-B", "-c", PREPARE_BOARD, board_run, required], capture=True)
+    if mode not in ("scp", "ssh"):
+        raise runner.RunError("invalid ASIC board preflight response")
+    remote.transfer_mode = mode
+    print(f"[ASIC] Using {mode.upper()} to transfer files directly to {board_run}", flush=True)
 
 
-def deploy(remote, run_dir, host_run, board, manifest, digest):
-    pending = host_run.with_name(f".{host_run.name}.incoming")
-    print("[ASIC] Checking shared NFS directory before upload", flush=True)
-    root, mount = probe_nfs(remote, board, pending)
-    board_run = root / host_run.name
-    print("[ASIC] Uploading prepared.json and payload.tgz", flush=True)
+def deploy(remote, run_dir, board_run, manifest, digest):
     for name in ("prepared.json", "payload.tgz"):
-        remote.upload(run_dir / name, pending / name)
+        remote.upload(run_dir / name, board_run / name)
     hashes = f"{digest}  prepared.json\n{manifest['payload_sha256']}  payload.tgz\n"
-    publish = 'cd "$1" && printf "%s" "$2" | sha256sum -c - && chmod 1777 results && mv -T -- "$1" "$3"'
-    if remote.run_host(["sh", "-c", publish, "sh", pending, hashes, host_run], timeout=600):
-        raise runner.RunError(remote.failure("ASIC upload checksum or publication failed"))
-    # Confirm the board sees this exact deployment before starting any payload code.
-    if remote.run_board(["sh", "-c", VERIFY_DEPLOYMENT, "sh", board_run, mount, hashes], timeout=600):
-        raise runner.RunError(remote.failure("ASIC board cannot verify NFS deployment"))
-    return board_run
+    if remote.run_board(["sh", "-c", VERIFY_DEPLOYMENT, "sh", board_run, hashes], timeout=600):
+        raise runner.RunError(remote.failure("ASIC board cannot verify uploaded files"))
+
+
+def cleanup_board(remote, board_run):
+    # Only remove the private directory successfully created by this run.
+    if not re.fullmatch(r"ggml-[0-9a-f]{32}", board_run.name):
+        raise runner.RunError("invalid ASIC cleanup directory")
+    command = ["python3", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1])", board_run]
+    if remote.run_board(command, timeout=120):
+        raise runner.RunError(remote.failure(f"cannot clean up ASIC board directory {board_run}"))
 
 
 def control_test(args):
@@ -562,27 +530,28 @@ def control_test(args):
                 board = board_settings(os.environ.get("ALLSPARK_ASIC_CONFIG"), board_id)
                 remote = SSHTransport(board, console)
                 identity = remote.run_board(["sh", "-c", BOARD_IDENTITY_SHELL], capture=True)
-                locks = bind_board(board, board_id, identity)
+                bind_board(board, board_id, identity)
                 remote_name = f"ggml-{uuid.uuid4().hex}"
-                host_run = Path(board["host_runs_root"]) / remote_name
-                lease = BoardLease(remote, locks, board_id, remote_name)
-                fallback["remote_run"] = str(host_run)
-                unconfirmed = False
+                board_run = Path(board["board_tmpdir"]) / remote_name
+                lease = BoardLease(remote, ".ggml-asic/locks", board_id, remote_name)
+                fallback["board_run"] = str(board_run)
+                created = launched = collected = unconfirmed = False
                 lease.update("acquire")
                 try:
-                    board_run = deploy(remote, args.run_dir, host_run, board, manifest, args.manifest_sha256)
-                    fallback["board_run"] = str(board_run)
-                    print("[ASIC] Deployment verified, starting board tests", flush=True)
+                    prepare_board(remote, args.run_dir, board_run, manifest)
+                    created = True
+                    deploy(remote, args.run_dir, board_run, manifest, args.manifest_sha256)
                     lease.update("refresh")
+                    print("[ASIC] Deployment verified, starting board tests", flush=True)
                     timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
                     command = ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run, args.manifest_sha256,
                                json.dumps(board), board_id]
-                    unconfirmed = True
+                    launched = unconfirmed = True
                     rc = remote.run_board(command, timeout=timeout, refresh=lambda: lease.update("refresh"))
                     unconfirmed = rc == 255
-                    result = collect(remote, host_run, attempt, manifest, board_id)
+                    result = collect(remote, board_run, attempt, manifest, board_id)
                     unconfirmed = False
-                    result["remote_run"] = str(host_run)
+                    collected = True
                     result["board_run"] = str(board_run)
                     if rc != result["exit_code"] and rc != 255:
                         raise runner.RunError(f"ASIC SSH status {rc} disagrees with board report")
@@ -590,12 +559,18 @@ def control_test(args):
                     if unconfirmed:
                         fallback["remote_state"] = "DETACHED"
                         try:
-                            remote.run_host(["touch", "--", host_run / "results/cancel-requested"], timeout=20)
+                            remote.run_board(["touch", "--", board_run / "results/cancel-requested"], timeout=20)
                         except (OSError, runner.RunError, runner.Cancelled, subprocess.TimeoutExpired):
                             pass
-                        print(f"ASIC board {board_id} state unconfirmed, retained lock for {remote_name}", flush=True)
+                        print(f"ASIC board {board_id} state unconfirmed, retained lock for {board_run}", flush=True)
                     else:
-                        lease.update("release")
+                        try:
+                            if created and (not launched or collected):
+                                cleanup_board(remote, board_run)
+                            elif launched:
+                                print(f"[ASIC] Retained uncollected results in {board_run}", flush=True)
+                        finally:
+                            lease.update("release")
             except (runner.Cancelled, subprocess.TimeoutExpired) as error:
                 cancelled = isinstance(error, runner.Cancelled)
                 result = fallback | {"classification": "CANCELLED" if cancelled else "INFRA_FAIL",

@@ -44,6 +44,7 @@ class SSHTransport:
         self.options = {}
         self.passwords = {}
         self.last_output = ""
+        self.transfer_mode = "scp"
         for endpoint in ("host", "board"):
             options = ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
             if self.alias:
@@ -130,25 +131,50 @@ class SSHTransport:
         argv = ["ssh", "-tt", *self.options["host"], self.destination["host"], "exec " + shlex.join(argv)]
         return self._run(argv, ["host", "board"], timeout, capture, refresh)
 
-    def _transfer(self, argv, timeout, failure):
-        # OpenSSH scp executes /usr/bin/ssh directly. -S keeps the PATH ssh, including
-        # the Jenkins password wrapper that /usr/bin/ssh does not see.
-        argv = ["scp", "-q", "-S", shutil.which("ssh") or "ssh", *argv]
-        if self._run(argv, ["host"], timeout):
-            raise runner.RunError(self.failure(failure))
+    def _transfer(self, local, board_path, upload):
+        # Use the Jenkins SSH wrapper for aliases. For explicit routes the
+        # controller connects to the A-core through the upper host's SSH port.
+        ssh = shutil.which("ssh") or "ssh"
+        options = list(self.options["board"])
+        stream = self.transfer_mode == "ssh"
+        if not self.alias:
+            proxy = shlex.join([ssh, *self.options["host"], "-W", "%h:%p", self.destination["host"]])
+            if stream:
+                proxy = 'sshpass -f "$GX815P_HOST_PASSWORD_FILE" ' + proxy
+            options += ["-o", "ProxyCommand=" + proxy]
+        timeout = 3600 if upload else 600
+        destination = self.destination["board"]
+        if stream:
+            # Embedded images may lack both scp and SFTP. Keep binary data
+            # off the interactive terminal and separate from SSH diagnostics.
+            command = ("cat > " if upload else "cat ") + shlex.quote(str(board_path))
+            argv = [ssh, "-T", *options, "--", destination, command]
+            if not self.alias:
+                argv = ["sshpass", "-f", os.environ["GX815P_BOARD_PASSWORD_FILE"], *argv]
+            with local.open("rb" if upload else "wb") as data:
+                rc = runner.run_command(argv, None, None, self.console if upload else data, self.console, timeout,
+                                        stdin=data if upload else subprocess.DEVNULL)
+            if rc:
+                raise runner.RunError(f"ASIC SSH transfer failed for {local.name} (status {rc})")
+        else:
+            remote = f"{destination}:{board_path}"
+            paths = [str(local), remote] if upload else [remote, str(local)]
+            argv = ["scp", "-O", "-q", "-S", ssh, *options, "--", *paths]
+            if self._run(argv, ["host", "board"], timeout):
+                raise runner.RunError(self.failure(f"ASIC SCP transfer failed for {local.name}"))
 
     def upload(self, source, target):
-        self._transfer([*self.options["host"], "--", str(source), f"{self.destination['host']}:{target}"],
-                       3600, f"ASIC upload failed for {source.name}")
+        self._transfer(source, target, True)
 
     def download(self, source, target):
-        self._transfer([*self.options["host"], "--", f"{self.destination['host']}:{source}", str(target)],
-                       600, "could not fetch ASIC results from the upper host")
+        self._transfer(target, source, False)
 
 
 # The shared controller serializes holder updates across jobs with this guard.
 LOCK_SCRIPT = """
 set -eu
+umask 077
+mkdir -p -- "$1"
 cd "$1"
 exec 9> .controller.lock
 flock -w 30 9
@@ -177,11 +203,6 @@ class BoardLease:
         self.owner = owner
 
     def update(self, action):
-        if action == "acquire":
-            # A new namespace would bypass the other projects' board lock.
-            prepare = 'test -d "$1" && mkdir -p -- "$2"'
-            if self.remote.run_host(["sh", "-c", prepare, "sh", self.root.parent, self.root]):
-                raise runner.RunError("cannot access the shared upper-host CI directory")
         rc = self.remote.run_host(["sh", "-c", LOCK_SCRIPT, "sh", self.root, self.board_id, self.owner, action])
         if rc == 73:
             raise runner.RunError(f"ASIC board {self.board_id} is busy")

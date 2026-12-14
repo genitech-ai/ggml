@@ -25,6 +25,7 @@ class BoardConfigTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("GX815P_KERNELBUFFER_POLICY", None)
+        os.environ.pop("ALLSPARK_ASIC_BOARD_TMPDIR", None)
 
     def test_assignment_selects_both_hops_and_shared_locks(self):
         for board_id, host, device in (("p1a", "10.116.37.202", "192.168.1.10"),
@@ -33,9 +34,8 @@ class BoardConfigTest(unittest.TestCase):
                 board = board_settings(None, board_id)
                 self.assertEqual((board["host"], board["host_port"]), (host, 1000))
                 self.assertEqual((board["board"], board["board_port"]), (device, 22))
-                self.assertEqual(board["board_runs_root"], "/mnt_nfs/ggml-asic/runs")
-                locks = bind_board(board, board_id, "gx815p-svb-" + board_id + " board")
-                self.assertEqual(locks, Path("/home/jenkins/nfs/gx815p-ci/.locks"))
+                self.assertEqual(board["board_tmpdir"], "/tmp")
+                bind_board(board, board_id, "gx815p-svb-" + board_id + " board")
                 self.assertEqual(board["hostname"], "gx815p-svb-" + board_id)
                 self.assertEqual(board["kernelbuffer_policy"], "check")
         model_board = board_settings(None, "p1a")
@@ -54,7 +54,11 @@ class BoardConfigTest(unittest.TestCase):
         settings = dict(host_ssh="site-host", board_ssh="site-board", host_runs_root="/runs",
                         board_runs_root="/mnt/runs", runtime_sha256={"libnxmap.so": "e" * 64})
         self.config.write_text(json.dumps({"p1a": settings}))
-        self.assertEqual(board_settings(self.config, "p1a")["host_ssh"], "site-host")
+        board = board_settings(self.config, "p1a")
+        self.assertEqual(board["host_ssh"], "site-host")
+        self.assertEqual(board["board_tmpdir"], "/tmp")
+        with patch.dict(os.environ, ALLSPARK_ASIC_BOARD_TMPDIR="/var/tmp"):
+            self.assertEqual(board_settings(self.config, "p1a")["board_tmpdir"], "/var/tmp")
         os.environ["GX815P_KERNELBUFFER_POLICY"] = "apply"
         self.assertEqual(board_settings(None, "p1a")["kernelbuffer_policy"], "apply")
         with self.assertRaises(runner.RunError):
@@ -65,7 +69,8 @@ class BoardConfigTest(unittest.TestCase):
 
     def test_invalid_route(self):
         for key, value in (("host_port", True), ("board_port", 70000), ("host", "-x"),
-                           ("board_user", "invalid user"), ("mount_point", "/mnt/../tmp")):
+                           ("board_user", "invalid user"), ("board_tmpdir", "/mnt/../tmp"),
+                           ("board_tmpdir", "/tmp/unsafe;path")):
             self.config.write_text(json.dumps({"p1a": board_settings(None, "p1a") | {key: value}}))
             with self.subTest(key=key), self.assertRaises(runner.RunError):
                 board_settings(self.config, "p1a")
