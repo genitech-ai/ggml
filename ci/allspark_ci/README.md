@@ -67,7 +67,7 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ### 板端 SSH
 
-沿用 PyTorch Infer 的 `root@192.168.21.100` 和 `/home/nio/.ssh/infer-device-password`。Jenkins 执行用户需要能读取这个非空密码文件，文件权限设为 `600`。可通过 `N93P_INFER_DEVICE_PASSWORD_FILE` 指定其他路径，通过 `ALLSPARK_INFER_DEVICE_HOST` 覆盖板端主机名或地址。密码文件保存在 Host 的工作区和 SDK 缓存之外，脚本通过 `sshpass -f` 使用该文件。SSH 首次连接接受新主机密钥，已有密钥发生变化时停止连接。换卡后应先核对新主机指纹并更新 Jenkins 执行用户的 known_hosts。
+沿用 PyTorch Infer 的 `root@192.168.21.100` 和 `/home/nio/.ssh/infer-device-password`。Jenkins 执行用户需要能读取这个非空密码文件，文件权限设为 `600`。可通过 `GX815P_INFER_DEVICE_PASSWORD_FILE` 指定其他路径，通过 `ALLSPARK_INFER_DEVICE_HOST` 覆盖板端主机名或地址。密码文件保存在 Host 的工作区和 SDK 缓存之外，脚本通过 `sshpass -f` 使用该文件。SSH 首次连接接受新主机密钥，已有密钥发生变化时停止连接。换卡后应先核对新主机指纹并更新 Jenkins 执行用户的 known_hosts。
 
 ```bash
 # 只检查 Host 工具、设备、IDK、镜像和密码文件，不登录板端
@@ -111,7 +111,7 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 
 ## ASIC 板端 CI
 
-`run_asic.sh` 在构建机生成 AArch64 交接包，经上位机 NFS 部署，由 N93P A-core 原生运行。Build 使用 ADK Runtime SDK 和 AArch64 ACLib。Test 使用板载 `/usr/local/lib` 的 Runtime、inference API、NXMAP 以及交接包里的 ACLib。
+`run_asic.sh` 在构建机生成 AArch64 交接包，经上位机 NFS 部署，由 GX815P A-core 原生运行。Build 使用 ADK Runtime SDK 和 AArch64 ACLib。Test 使用板载 `/usr/local/lib` 的 Runtime、inference API、NXMAP 以及交接包里的 ACLib。
 
 ```bash
 export ALLSPARK_ASIC_TOOLCHAIN_FILE=/path/to/adk-aarch64.cmake
@@ -127,7 +127,7 @@ bash ci/allspark_ci/run_asic.sh
 ```json
 {
   "p1a": {
-    "jenkins_resource": "site-n93p-p1a",
+    "jenkins_resource": "site-gx815p-p1a",
     "host_ssh": "asic-upper-p1a",
     "board_ssh": "asic-acore-p1a",
     "host_runs_root": "/srv/nfs/ggml-asic/runs",

@@ -16,7 +16,7 @@ from infer_device_runtime import KERNEL_BUFFER_MIB
 
 def device_ssh():
     # Share the password file provisioned for the PyTorch Infer Host runner.
-    password_file = Path(os.environ.get("N93P_INFER_DEVICE_PASSWORD_FILE", "/home/nio/.ssh/infer-device-password"))
+    password_file = Path(os.environ.get("GX815P_INFER_DEVICE_PASSWORD_FILE", "/home/nio/.ssh/infer-device-password"))
     if not password_file.is_file() or not os.access(password_file, os.R_OK):
         raise ValueError(f"cannot read device SSH password file: {password_file}")
     attrs = password_file.stat()

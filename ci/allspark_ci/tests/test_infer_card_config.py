@@ -29,7 +29,7 @@ class InferCardTest(unittest.TestCase):
         self.password = self.root / "infer-device-password"
         self.password.write_text("test-only-secret")
         self.password.chmod(0o600)
-        env = patch.dict(os.environ, N93P_INFER_DEVICE_PASSWORD_FILE=str(self.password),
+        env = patch.dict(os.environ, GX815P_INFER_DEVICE_PASSWORD_FILE=str(self.password),
                          ALLSPARK_INFER_DEVICE_HOST="192.168.21.100")
         env.start()
         self.addCleanup(env.stop)
@@ -97,7 +97,7 @@ exec "$@"
         for tool in ("npu-smi", "ssh", "sshpass"):
             (self.root / tool).symlink_to("/bin/false")
         missing = self.root / "missing"
-        env = {"PATH": str(self.root) + os.pathsep + os.environ["PATH"], "N93P_INFER_DEVICE_PASSWORD_FILE": str(missing)}
+        env = {"PATH": str(self.root) + os.pathsep + os.environ["PATH"], "GX815P_INFER_DEVICE_PASSWORD_FILE": str(missing)}
         result = subprocess.run(["bash", str(CI / "run_infer.sh"), "check-host", "--run-dir", str(self.root)],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)

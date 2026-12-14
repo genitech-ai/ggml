@@ -18,7 +18,7 @@ Environment overrides:
   ALLSPARK_INFER_SDK_DIR     SDK cache (default: ~/.cache/ggml/allspark-infer)
   ALLSPARK_PCIE_DEVICE      Optional assigned PCIe device
   ALLSPARK_INFER_DEVICE_HOST  Board SSH host (default: 192.168.21.100)
-  N93P_INFER_DEVICE_PASSWORD_FILE  PyTorch password file (default: /home/nio/.ssh/infer-device-password)
+  GX815P_INFER_DEVICE_PASSWORD_FILE  PyTorch password file (default: /home/nio/.ssh/infer-device-password)
   ALLSPARK_INFER_KERNEL_BUFFER_MODE  apply (default) or check
   ALLSPARK_INFER_WORKER      Board worker name for check mode (default: npu_worker)
   ALLSPARK_INFER_PROFILE     Board Runtime profile for check mode
