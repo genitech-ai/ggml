@@ -1,0 +1,63 @@
+// Build once and reserve a shared board only while deploying and testing.
+pipeline {
+    agent { label "${env.GX815P_ASIC_AGENT ?: 'linux'}" }
+    parameters {
+        choice(name: 'GX815P_BOARD_SELECTION', choices: ['auto', 'p1a', 'p1b'], description: 'GX815P ASIC board')
+    }
+    environment {
+        ALLSPARK_SOURCE_MODE = 'checkout'
+        RUN_DIR = "out/allspark-asic/jenkins-${BUILD_NUMBER}"
+    }
+    stages {
+        stage('Build') {
+            steps {
+                script {
+                    env.ALLSPARK_EXPECTED_COMMIT = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.ALLSPARK_RUN_ID = "asic-${env.BUILD_NUMBER}-${env.ALLSPARK_EXPECTED_COMMIT.take(12)}"
+                    sh 'bash ci/allspark_ci/run.sh build --target asic --run-dir "$RUN_DIR"'
+                    env.ALLSPARK_PREPARED_SHA256 = sh(
+                        script: 'sha256sum "$RUN_DIR/prepared.json" | cut -d " " -f1', returnStdout: true
+                    ).trim()
+                }
+            }
+        }
+        stage('Test') {
+            steps {
+                script {
+                    def pool = env.GX815P_BOARD_POOL ?: 'asic-37.202'
+                    def selection = params.GX815P_BOARD_SELECTION ?: 'auto'
+                    if (!(selection in ['auto', 'p1a', 'p1b'])) {
+                        error('Invalid GX815P board selection')
+                    }
+                    if (!env.GX815P_HOST_CREDENTIAL_ID || !env.GX815P_BOARD_CREDENTIAL_ID) {
+                        error('Configure the upper-host and A-core Secret File credential IDs')
+                    }
+                    def request = selection == 'auto' ? [label: pool, quantity: 1] : [resource: "${pool}_${selection}"]
+                    request.variable = 'GX815P_RESOURCE'
+                    lock(request) {
+                        def board = env.GX815P_RESOURCE.tokenize('_').last().toLowerCase()
+                        if (!(board in ['p1a', 'p1b']) || (selection != 'auto' && selection != board)) {
+                            error('Locked resource does not match GX815P board selection')
+                        }
+                        echo "Testing GX815P board ${board}"
+                        withEnv(["ALLSPARK_ASIC_BOARD=${board}"]) {
+                            withCredentials([
+                                file(credentialsId: env.GX815P_HOST_CREDENTIAL_ID, variable: 'GX815P_HOST_PASSWORD_FILE'),
+                                file(credentialsId: env.GX815P_BOARD_CREDENTIAL_ID, variable: 'GX815P_BOARD_PASSWORD_FILE')
+                            ]) {
+                                sh 'bash ci/allspark_ci/run_asic.sh test --run-dir "$RUN_DIR"'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            archiveArtifacts artifacts: "${RUN_DIR}/*.log,${RUN_DIR}/prepared.json,${RUN_DIR}/results/**",
+                             allowEmptyArchive: true
+            junit testResults: "${RUN_DIR}/results/junit.xml", allowEmptyResults: true
+        }
+    }
+}

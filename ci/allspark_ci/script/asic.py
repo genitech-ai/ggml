@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import platform
 import re
-import shlex
 import signal
 import stat
 import subprocess
@@ -21,11 +20,10 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runner
+from asic_board_config import BOARD_LIBRARY, bind_board, board_settings
 
 
-BOARD_LOCK = Path("/tmp/n93p-board-ci.lock")
 KERNELBUFFER_CONFIG = Path("/etc/config/art/async_copy_buffer_config.json")
-BOARD_LIBRARY = re.compile(r"lib(?:runtime|inference_api|nxmap|nx_buffer|nx_log)\.so(?:\.[A-Za-z0-9_.-]+)?")
 NXMAP_MISMATCH = re.compile(r"NXMAP.*library version .*not matched with driver", re.I)
 DEVICE_FAILURE = re.compile(
     r"NPU CORE CRASH|core crash due to aom|SMMU.*fault|CMD_SYNC timeout|FW_RPT_TD_TASK_EXEC_TIMEOUT"
@@ -77,9 +75,15 @@ def check_sdk(root, aclib):
                      command_output(["readelf", "-d", root / "lib/libruntime.so"])):
         raise runner.RunError("ASIC ADK Runtime must link against NXMAP")
     # These are device-side objects, so their machine type differs from the A-core libraries.
-    for name in ("runtime_identity.o", "task_profiling_timestamp.o", "sw_profiling_empty_kernel.o"):
-        if (root / "lib/n93p" / name).stat().st_size == 0:
-            raise runner.RunError(f"empty N93P Runtime object: {name}")
+    objects = ("runtime_identity.o", "task_profiling_timestamp.o", "sw_profiling_empty_kernel.o")
+    # The ADK ships several variants. Select the P variant without assuming its internal directory name.
+    candidates = [path.parent for path in (root / "lib").glob("*[pP]/runtime_identity.o")]
+    if len(candidates) != 1:
+        raise runner.RunError("expected one GX815P Runtime object directory")
+    for name in objects:
+        path = candidates[0] / name
+        if not path.is_file() or not path.stat().st_size:
+            raise runner.RunError(f"missing or empty GX815P Runtime object: {name}")
 
 
 def check_payload(stage):
@@ -133,40 +137,6 @@ def exclusive_lock(path, label):
         yield
 
 
-def board_settings(config, board_id):
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", board_id or ""):
-        raise runner.RunError("set ALLSPARK_ASIC_BOARD to an assigned board")
-    if not config:
-        raise runner.RunError("set ALLSPARK_ASIC_CONFIG to the site board mapping")
-    boards = json.loads(Path(config).read_text())
-    board = boards.get(board_id) if isinstance(boards, dict) else None
-    if not isinstance(board, dict):
-        raise runner.RunError(f"unknown ASIC board: {board_id}")
-    for key in ("host_ssh", "board_ssh"):
-        if not isinstance(board.get(key), str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*", board[key]):
-            raise runner.RunError(f"invalid SSH destination: {key}")
-    settings = dict(runtime_lib_dir="/usr/local/lib", npu_device="/dev/nnp0", kernelbuffer_policy="check") | board
-    for key in ("host_runs_root", "board_runs_root", "runtime_lib_dir", "npu_device", "runtime_log"):
-        if key == "runtime_log" and key not in settings:
-            continue
-        value = settings.get(key)
-        if not isinstance(value, str) or not value.startswith("/") or ".." in Path(value).parts or any(
-                character in value for character in "\r\n\0"):
-            raise runner.RunError(f"invalid absolute path: {key}")
-    policy = settings["kernelbuffer_policy"]
-    if policy != "check" and (policy != "apply" or settings.get("dedicated") is not True):
-        raise runner.RunError("kernelbuffer apply requires a dedicated board")
-    profile = settings.get("profile_env", "")
-    if not isinstance(profile, str) or "\0" in profile:
-        raise runner.RunError("invalid kernelbuffer profile_env")
-    baseline = settings.get("runtime_sha256", {})
-    if not isinstance(baseline, dict) or any(
-            not BOARD_LIBRARY.fullmatch(name) or not isinstance(value, str) or not re.fullmatch(r"[A-Fa-f0-9]{64}", value)
-            for name, value in baseline.items()):
-        raise runner.RunError("invalid board runtime_sha256 baseline")
-    return settings
-
-
 def configure_kernelbuffer(path, names, profile_env, apply, attempt):
     path = path.resolve(strict=True)
     original = path.read_bytes()
@@ -184,8 +154,8 @@ def configure_kernelbuffer(path, names, profile_env, apply, attempt):
     if None in selected.values() and "default" not in profiles:
         raise runner.RunError("no matching kernelbuffer profile or default")
     changed = [name for name, value in before.items() if not valid(value)]
-    if not apply and any(not valid(before[profile]) for profile in selected.values()):
-        raise runner.RunError(f"active kernelbuffer profiles must be 256 MiB: {selected}")
+    if not apply and changed:
+        raise runner.RunError(f"kernelbuffer profiles must be 256 MiB: {changed}")
 
     def replace(data):
         info = path.stat()
@@ -343,7 +313,14 @@ def board_test(run_dir, payload, board, board_id):
             raise runner.RunError("ASIC Test requires an AArch64 A-core")
         if command_output(["findmnt", "-T", str(results), "-n", "-o", "FSTYPE"]).strip() not in {"nfs", "nfs4"}:
             raise runner.RunError(f"ASIC results path is not on the configured NFS: {results}")
-        with exclusive_lock(BOARD_LOCK, "ASIC board"):
+        if platform.node() != board["hostname"]:
+            raise runner.RunError(f"ASIC board identity changed after selecting {board_id}")
+        if board.get("expected_model"):
+            model = Path("/proc/device-tree/model").read_text().rstrip("\0\n")
+            if model != board["expected_model"]:
+                raise runner.RunError(f"ASIC device model does not match {board_id}")
+        prefix = platform.node().split("-", 1)[0].lower()
+        with exclusive_lock(Path(f"/tmp/{prefix}-board-ci.lock"), "ASIC board"):
             if (results / "cancel-requested").is_file():
                 raise runner.Cancelled("ASIC run cancelled before preflight")
             device = Path(board["npu_device"])
@@ -409,38 +386,31 @@ def board_test(run_dir, payload, board, board_id):
     return result["exit_code"]
 
 
-def ssh(destination, command, console, timeout=60, stdin=None, stdout=None):
-    argv = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-            "--", destination, shlex.join(map(str, command))]
-    if stdin is None:
-        stdin = subprocess.DEVNULL
-    return runner.run_command(argv, None, None, console if stdout is None else stdout, console, timeout, stdin=stdin)
-
-
-def request_cancel(host, host_run, console):
-    try:
-        ssh(host, ["touch", "--", host_run / "results/cancel-requested"], console, timeout=20)
-    except (OSError, subprocess.TimeoutExpired, runner.Cancelled):
-        pass
-    print(f"ASIC terminal state unconfirmed for {host_run}", file=sys.stderr, flush=True)
-
-
-def collect(board, host_run, attempt, console, manifest):
-    with tempfile.TemporaryFile() as output:
-        if ssh(board["host_ssh"], ["tar", "-C", host_run, "-cf", "-", "results"], console, stdout=output):
-            raise runner.RunError("could not fetch ASIC results from the upper host")
-        output.seek(0)
-        with tarfile.open(fileobj=output, mode="r:") as archive:
-            archive.extractall(attempt, filter="data")
+def collect(remote, host_run, attempt, manifest, board_id):
+    archive = host_run / "reports.tar"
+    if remote.run_host(["tar", "-C", host_run, "-cf", archive, "results"], timeout=600):
+        raise runner.RunError("could not archive ASIC results on the upper host")
+    with tempfile.TemporaryDirectory(dir=attempt) as temp:
+        local = Path(temp) / "reports.tar"
+        remote.download(archive, local)
+        with tarfile.open(local, mode="r:") as reports_tar:
+            reports_tar.extractall(attempt, filter="data")
     reports = attempt / "results"
     terminal = json.loads((reports / "board-terminal.json").read_text())
     result = json.loads((reports / "final-result.json").read_text())
+    if not isinstance(result, dict) or not isinstance(terminal, dict) or result.get("attempt") != "board":
+        raise runner.RunError("invalid ASIC terminal report")
+    if result.get("board") != board_id:
+        raise runner.RunError("ASIC result belongs to another board")
     for field in ("target", "commit", "run_id", "arch", "payload_sha256"):
         if result.get(field) != manifest[field]:
             raise runner.RunError(f"ASIC result has mismatched {field}")
-    if terminal.get("exit_code") != result.get("exit_code") or result.get("exit_code") not in {0, 1, 2, 130}:
+    classifications = {0: "PASS", 1: "TEST_FAIL", 2: "INFRA_FAIL", 130: "CANCELLED"}
+    code = result.get("exit_code")
+    if type(code) is not int or terminal.get("exit_code") != code or code not in classifications:
         raise runner.RunError("invalid ASIC board terminal status")
+    if result.get("classification") != classifications[code]:
+        raise runner.RunError("ASIC report classification disagrees with exit code")
     cases = result.get("cases", [])
     if (not isinstance(cases, list) or len(cases) != len(manifest["cases"])
             or any(not isinstance(case, dict) or any(case.get(key) != expected[key] for key in ("id", "argv", "timeout_sec"))
@@ -454,14 +424,43 @@ def collect(board, host_run, attempt, console, manifest):
     return result
 
 
+def deploy(remote, run_dir, host_run, board_run, board, manifest, digest):
+    pending = host_run.with_name(f".{host_run.name}.incoming")
+    if remote.run_host(["mkdir", "-p", "--", host_run.parent]) or remote.run_host(["mkdir", "--", pending]):
+        raise runner.RunError("cannot create ASIC staging directory")
+    if remote.run_host(["mkdir", "-m", "2775", "--", pending / "results"]):
+        raise runner.RunError("cannot create ASIC results directory")
+    for name in ("prepared.json", "payload.tgz"):
+        remote.upload(run_dir / name, pending / name)
+    hashes = f"{digest}  prepared.json\n{manifest['payload_sha256']}  payload.tgz\n"
+    publish = 'cd "$1" && printf "%s" "$2" | sha256sum -c - && mv -T -- "$1" "$3"'
+    if remote.run_host(["sh", "-c", publish, "sh", pending, hashes, host_run], timeout=600):
+        raise runner.RunError("ASIC upload checksum or publication failed")
+    # Confirm the board sees this exact deployment before starting any payload code.
+    verify = """
+set -eu
+cd "$1"
+case "$(findmnt -T . -n -o FSTYPE)" in nfs|nfs4) ;; *) exit 72 ;; esac
+if [ -n "$2" ]; then
+    test "$(findmnt -T . -n -o TARGET)" = "$2"
+fi
+test -w results
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "ASIC requires Python 3.12+" >&2; exit 72; }
+printf "%s" "$3" | sha256sum -c -
+"""
+    if remote.run_board(["sh", "-c", verify, "sh", board_run, board.get("mount_point", ""), hashes], timeout=600):
+        raise runner.RunError("ASIC board cannot verify NFS deployment")
+
+
 def control_test(args):
+    from asic_remote import BoardLease, SSHTransport
+
     results = args.run_dir / "results"
     results.mkdir(parents=True, exist_ok=True)
     with exclusive_lock(args.run_dir / ".lock", "ASIC run directory"):
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=results))
         fallback = dict(target="asic", arch="aarch64", commit=args.commit, run_id=args.run_id,
                         attempt=attempt.name, cases=[])
-        published = False
         with args.console.open("wb") as console:
             try:
                 fallback = make_result(fallback | {"cases": runner.plan(600)}, attempt)
@@ -470,52 +469,52 @@ def control_test(args):
                 args.target = "asic"
                 args.manifest_sha256 = os.environ.get("ALLSPARK_PREPARED_SHA256")
                 manifest = runner.verify(args)
-                fallback = make_result(manifest, attempt)
-                fallback.update(source_mode=manifest["source_mode"], payload_sha256=manifest["payload_sha256"])
                 board_id = os.environ.get("ALLSPARK_ASIC_BOARD", "")
+                fallback = make_result(manifest, attempt)
+                fallback.update(board=board_id, source_mode=manifest["source_mode"],
+                                payload_sha256=manifest["payload_sha256"])
                 board = board_settings(os.environ.get("ALLSPARK_ASIC_CONFIG"), board_id)
-                remote_name = f"{args.run_id}.{uuid.uuid4().hex}"
+                remote = SSHTransport(board, console)
+                hostname = remote.run_board(["hostname"], capture=True)
+                locks = bind_board(board, board_id, hostname)
+                remote_name = f"ggml-{uuid.uuid4().hex}"
                 host_run = Path(board["host_runs_root"]) / remote_name
-                pending = host_run.with_name(f".{host_run.name}.incoming")
                 board_run = Path(board["board_runs_root"]) / remote_name
-                host = board["host_ssh"]
-
-                def upload_command(command, stdin=None):
-                    if ssh(host, command, console, stdin=stdin, timeout=600):
-                        raise runner.RunError(f"ASIC upload failed on {host}: {command[0]}")
-
-                upload_command(["mkdir", "--", pending])
-                upload_command(["mkdir", "-m", "2775", "--", pending / "results"])
-                for name in ("prepared.json", "payload.tgz"):
-                    with (args.run_dir / name).open("rb") as source:
-                        upload_command(["sh", "-c", 'cat > "$1"', "sh", pending / name], stdin=source)
-                # Validate the staged bytes before publishing the directory to the A-core.
-                hashes = f"{args.manifest_sha256}  prepared.json\n{manifest['payload_sha256']}  payload.tgz\n"
-                upload_command(["sh", "-c", 'cd "$1" && printf "%s" "$2" | sha256sum -c - && mv -T -- "$1" "$3"',
-                                "sh", pending, hashes, host_run])
-                published = True
-                timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
-                rc = ssh(board["board_ssh"], ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run,
-                                             args.manifest_sha256, json.dumps(board), board_id], console, timeout)
+                lease = BoardLease(remote, locks, board_id, remote_name)
+                fallback["remote_run"] = str(host_run)
+                unconfirmed = False
+                lease.update("acquire")
                 try:
-                    result = collect(board, host_run, attempt, console, manifest)
-                except (OSError, ValueError, tarfile.TarError, runner.RunError) as error:
-                    if rc == 255:
-                        request_cancel(host, host_run, console)
-                    raise runner.RunError(f"ASIC board returned {rc} without a valid terminal report: {error}") from error
-                if rc != result["exit_code"] and rc != 255:
-                    raise runner.RunError(f"ASIC SSH status {rc} disagrees with board report")
+                    deploy(remote, args.run_dir, host_run, board_run, board, manifest, args.manifest_sha256)
+                    lease.update("refresh")
+                    timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
+                    command = ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run, args.manifest_sha256,
+                               json.dumps(board), board_id]
+                    unconfirmed = True
+                    rc = remote.run_board(command, timeout=timeout, refresh=lambda: lease.update("refresh"))
+                    unconfirmed = rc == 255
+                    result = collect(remote, host_run, attempt, manifest, board_id)
+                    unconfirmed = False
+                    result["remote_run"] = str(host_run)
+                    if rc != result["exit_code"] and rc != 255:
+                        raise runner.RunError(f"ASIC SSH status {rc} disagrees with board report")
+                finally:
+                    if unconfirmed:
+                        fallback["remote_state"] = "DETACHED"
+                        try:
+                            remote.run_host(["touch", "--", host_run / "results/cancel-requested"], timeout=20)
+                        except (OSError, runner.RunError, runner.Cancelled, subprocess.TimeoutExpired):
+                            pass
+                        print(f"ASIC board {board_id} state unconfirmed, retained lock for {remote_name}", flush=True)
+                    else:
+                        lease.update("release")
             except (runner.Cancelled, subprocess.TimeoutExpired) as error:
-                if published:
-                    request_cancel(host, host_run, console)
                 cancelled = isinstance(error, runner.Cancelled)
                 result = fallback | {"classification": "CANCELLED" if cancelled else "INFRA_FAIL",
                                      "exit_code": 130 if cancelled else 2, "error": str(error), "run_complete": False}
             except (runner.RunError, OSError, ValueError, tarfile.TarError) as error:
                 result = fallback | {"classification": "INFRA_FAIL", "exit_code": 2,
                                      "error": str(error), "run_complete": False}
-            if published:
-                result["remote_run"] = str(host_run)
             runner.publish(results, result)
         print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
         print(f"ASIC console: {args.console}", flush=True)

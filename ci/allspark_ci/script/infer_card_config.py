@@ -1,158 +1,63 @@
-"""Check the assigned inference card's Device Runtime configuration."""
+"""Check the assigned inference card and manage its Device Runtime over SSH."""
 
 import argparse
-import base64
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
 import sys
-import tempfile
-import zlib
 from pathlib import Path
 
-
-CONFIG = Path("/etc/config/art/async_copy_buffer_config.json")
-KERNEL_BUFFER_MIB = 256
-
-
-def stage_config(path, contents, attrs, suffix):
-    fd, name = tempfile.mkstemp(prefix=path.name + suffix, dir=str(path.parent))
-    pending = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            current = os.fstat(stream.fileno())
-            if (current.st_uid, current.st_gid) != (attrs.st_uid, attrs.st_gid):
-                os.fchown(stream.fileno(), attrs.st_uid, attrs.st_gid)
-            stream.write(contents)
-            stream.flush()
-            os.fchmod(stream.fileno(), stat.S_IMODE(attrs.st_mode))
-            os.fsync(stream.fileno())
-    except OSError:
-        pending.unlink()
-        raise
-    return pending
+from infer_card_discovery import single_pcie_device
+from infer_device_runtime import KERNEL_BUFFER_MIB
 
 
-def configure_device(args, report):
-    attrs = CONFIG.lstat()
-    if not stat.S_ISREG(attrs.st_mode):
-        raise ValueError("expected a regular Device Runtime config file: {}".format(CONFIG))
-    original = CONFIG.read_bytes()
-    config = json.loads(original)
-    profiles = config.get("profiles") if isinstance(config, dict) else None
-    if not isinstance(profiles, dict) or not profiles:
-        raise ValueError("expected a non-empty Device Runtime profiles object")
+def device_ssh():
+    # Share the password file provisioned for the PyTorch Infer Host runner.
+    password_file = Path(os.environ.get("GX815P_INFER_DEVICE_PASSWORD_FILE", "/home/nio/.ssh/infer-device-password"))
+    if not password_file.is_file() or not os.access(password_file, os.R_OK):
+        raise ValueError(f"cannot read device SSH password file: {password_file}")
+    attrs = password_file.stat()
+    if stat.S_IMODE(attrs.st_mode) & 0o077 or not attrs.st_size:
+        raise ValueError(f"device SSH password file must be non-empty and private (chmod 600): {password_file}")
 
-    if not args.apply:
-        # Match AsyncCopyBufferConfig::ParseBufferSize on the Device.
-        profile = next((name for name in (args.worker, args.profile_env, "default") if name in profiles), None)
-        values = profiles.get(profile)
-        size = values.get("kernelbuffer_size") if isinstance(values, dict) else None
-        report.update(profile=profile, before_mib=size, after_mib=size)
-        if type(size) is not int or size <= 0:
-            raise ValueError("missing or invalid kernelbuffer_size in profile {!r}".format(profile))
-        if size != KERNEL_BUFFER_MIB:
-            raise ValueError("profile {!r} has kernelbuffer_size={} MiB, expected {} MiB".format(
-                profile, size, KERNEL_BUFFER_MIB))
-        return
-
-    before = {}
-    changed = []
-    report.update(profiles_before_mib=before, changed_profiles=[], after_mib=None)
-    for name, values in profiles.items():
-        if not isinstance(values, dict):
-            raise ValueError("Device Runtime profile {!r} must be an object".format(name))
-        size = values.get("kernelbuffer_size")
-        before[name] = size
-        if type(size) is not int or size != KERNEL_BUFFER_MIB:
-            values["kernelbuffer_size"] = KERNEL_BUFFER_MIB
-            changed.append(name)
-    if not changed:
-        report["after_mib"] = KERNEL_BUFFER_MIB
-        return
-
-    updated = (json.dumps(config, indent=4) + "\n").encode()
-    backup = stage_config(CONFIG, original, attrs, ".bak-ggml-ci-")
-    report["backup"] = str(backup)
-    pending = stage_config(CONFIG, updated, attrs, ".ggml-ci-")
-    try:
-        current = CONFIG.lstat()
-        if (current.st_dev, current.st_ino) != (attrs.st_dev, attrs.st_ino) or CONFIG.read_bytes() != original:
-            raise ValueError("Device Runtime config changed during preflight")
-        replacement = pending.stat()
-        os.replace(str(pending), str(CONFIG))
-        try:
-            if CONFIG.read_bytes() != updated:
-                raise ValueError("Device Runtime config readback differs from the requested update")
-        except (OSError, ValueError) as error:
-            try:
-                current = CONFIG.lstat()
-                if (current.st_dev, current.st_ino) != (replacement.st_dev, replacement.st_ino):
-                    raise ValueError("Device Runtime config was replaced by another process")
-                pending = stage_config(CONFIG, backup.read_bytes(), attrs, ".restore-ggml-ci-")
-                os.replace(str(pending), str(CONFIG))
-                if CONFIG.read_bytes() != original:
-                    raise ValueError("original config readback failed")
-                report["restored"] = True
-            except (OSError, ValueError) as restore_error:
-                raise ValueError("{}; restore failed: {} (backup: {})".format(error, restore_error, backup)) from error
-            raise
-        report.update(after_mib=KERNEL_BUFFER_MIB, updated=True, changed_profiles=changed)
-    finally:
-        if pending.exists():
-            pending.unlink()
+    host = os.environ.get("ALLSPARK_INFER_DEVICE_HOST", "192.168.21.100")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", host):
+        raise ValueError("invalid ALLSPARK_INFER_DEVICE_HOST")
+    return [
+        "sshpass", "-f", str(password_file), "ssh", "-T",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1",
+        "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "LogLevel=ERROR", f"root@{host}",
+    ]
 
 
-def preflight(args, report):
-    if not args.mapping:
-        raise ValueError("set ALLSPARK_INFER_CARD_CONFIG to the Host PCIe-to-ADB mapping file")
-    mapping = json.loads(args.mapping.read_text())
-    if not isinstance(mapping, dict):
-        raise ValueError("expected a Device Runtime mapping keyed by PCIe device")
-    card = mapping.get(args.pcie)
-    if not isinstance(card, dict):
-        raise ValueError(f"no Device Runtime mapping for {args.pcie}")
-    serial = card.get("adb_serial")
-    apply = card.get("apply", True)
-    if not isinstance(serial, str) or not serial or type(apply) is not bool:
-        raise ValueError(f"invalid Device Runtime mapping for {args.pcie}")
-    if any(device != args.pcie and isinstance(entry, dict) and entry.get("adb_serial") == serial
-           for device, entry in mapping.items()):
-        raise ValueError(f"ADB serial {serial!r} maps to multiple PCIe devices")
-    report.update(adb_serial=serial, mode="apply" if apply else "check")
-    if apply:
-        device_args = ["--apply"]
-    else:
-        worker = card.get("worker", "npu_worker")
-        profile_env = card.get("profile_env", "")
-        if not isinstance(worker, str) or not worker or not isinstance(profile_env, str):
-            raise ValueError(f"invalid Device Runtime profile mapping for {args.pcie}")
-        report["worker"] = worker
-        device_args = ["--worker=" + worker, "--profile-env=" + profile_env]
-
-    status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", args.card, "-c", "0"],
+def preflight(args, report, ssh):
+    card = str(report["card"])
+    status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", card, "-c", "0"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
     args.report.with_name("card-before.log").write_text(status.stdout)
     if status.returncode or "No running npu_worker process" not in status.stdout:
-        raise ValueError(f"card {args.card}/chip 0 is busy or unavailable; see card-before.log")
+        raise ValueError(f"card {card}/chip 0 is busy or unavailable; see card-before.log")
 
-    # Older ADB devices require a PTY. Send a compact quoted command with
-    # stdin closed, and use the JSON response to detect Device errors.
-    script = base64.b64encode(zlib.compress(Path(__file__).read_bytes())).decode()
-    command = ["python3", "-c", f"import base64,zlib; exec(zlib.decompress(base64.b64decode({script!r})))", "--device",
-               *device_args]
-    adb = ["adb"]
-    if args.adb_port:
-        adb.extend(["-P", args.adb_port])
-    response = subprocess.run([*adb, "-s", serial, "shell", shlex.join(command)], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=60)
+    # sshpass reads its own file, leaving stdin available for the board script.
+    command = ["python3", "-"]
+    if report["mode"] == "apply":
+        command.append("--apply")
+    else:
+        report["worker"] = args.worker
+        command.extend(["--worker=" + args.worker, "--profile-env=" + args.profile_env])
+    source = Path(__file__).with_name("infer_device_runtime.py").read_text()
+    response = subprocess.run([*ssh, shlex.join(command)], input=source, capture_output=True, text=True, timeout=180)
     try:
         device = json.loads(response.stdout)
     except ValueError as error:
-        message = response.stderr.strip() or response.stdout.strip() or "empty response"
-        raise ValueError(f"no Device Runtime response from ADB serial {serial!r}: {message}") from error
+        message = response.stderr.strip().splitlines()
+        reason = message[-1][:240] if message else "missing or invalid Device Runtime response"
+        raise ValueError(f"device SSH to {ssh[-1]} failed (exit {response.returncode}): {reason}") from error
     if not isinstance(device, dict):
         raise ValueError("invalid Device Runtime response")
     report.update(device)
@@ -162,32 +67,31 @@ def preflight(args, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--validate-only", action="store_true", help="validate Host settings and print the PCIe path")
+    parser.add_argument("--mode", choices=("check", "apply"), default="check")
     parser.add_argument("--worker", default="npu_worker")
     parser.add_argument("--profile-env", default="")
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--mapping", type=Path)
-    parser.add_argument("--adb-port")
     parser.add_argument("--pcie")
-    parser.add_argument("--card")
-    parser.add_argument("--report", type=Path)
+    parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
-    report = {"verified": False, "updated": False, "expected_mib": KERNEL_BUFFER_MIB}
+    report = {"verified": False, "updated": False, "expected_mib": KERNEL_BUFFER_MIB,
+              "transport": "ssh", "mode": args.mode}
     try:
-        if args.device:
-            configure_device(args, report)
-        else:
-            report.update(pcie_device=args.pcie, card=int(args.card), chip=0)
-            preflight(args, report)
+        ssh = device_ssh()
+        pcie = single_pcie_device()
+        if args.pcie and args.pcie != pcie:
+            raise ValueError(f"assigned PCIe device {args.pcie} does not match the only card {pcie}")
+        report.update(pcie_device=pcie, card=int(pcie.rsplit("_c", 1)[1]), chip=0, ssh_target=ssh[-1])
+        if args.validate_only:
+            print(pcie)
+            return 0
+        preflight(args, report, ssh)
         report["verified"] = True
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         report.update(verified=False, error=str(error))
     output = json.dumps(report) + "\n"
-    if args.device:
-        sys.stdout.write(output)
-    else:
-        args.report.write_text(output)
-        print("Device Runtime: " + output, end="", flush=True)
+    args.report.write_text(output)
+    print("Device Runtime: " + output, end="", flush=True)
     return 0 if report["verified"] else 2
 
 
