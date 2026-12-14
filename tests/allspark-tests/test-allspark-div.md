@@ -1,12 +1,12 @@
 # AllSpark DIV 专项测试
 
-对应 [test-allspark-div.cpp](test-allspark-div.cpp)，目标为 `test-allspark-div`。本文件定义验收用例，执行路径见[适配设计](../../docs/ggml-allspark-div-abs-clamp.md)。
+对应 [test-allspark-div.cpp](test-allspark-div.cpp)，目标为 `test-allspark-div`。
 
 ## 组图与比较
 
 使用 `ggml_div` 和 `ggml_div_inplace` 分别构建 AllSpark、CPU 图，两侧使用相同的已按输入 dtype 舍入的数据。每个正例要求 `supports_op` 返回 true，实际执行 AllSpark 并回读数据。在提交后、同步前检查 inflight 中实际选中的 SDK 类。检查输出形状、dtype 与 a 相同。两条路径都要执行，不能只检查返回数值。
 
-对于匹配的 NaN、同号 Inf，按索引检查后排除。对剩余有限对调用 ggml 官方 `nmse(AllSpark, CPU, n)`，每组上限均为 `1e-7`。全零和全部为特殊值的处理遵循总设计。除零用例保留正负零并检查无穷的符号。
+对于匹配的 NaN、同号 Inf，按索引检查后排除。对剩余有限对调用 ggml 官方 `nmse(AllSpark, CPU, n)`，每组上限均为 `1e-7`。若两侧全为零且符号一致，或所有位置均为匹配的非有限值，则直接通过。除零用例保留正负零并检查无穷的符号。
 
 ## 用例矩阵
 
