@@ -16,9 +16,12 @@ Environment overrides:
   ALLSPARK_SOURCE_MODE      worktree (default) or checkout (require clean tracked files)
   ALLSPARK_INFER_IMAGE       Local Ubuntu 24.04 ADK image
   ALLSPARK_INFER_SDK_DIR     SDK cache (default: ~/.cache/ggml/allspark-infer)
-  ALLSPARK_PCIE_DEVICE      Assigned PCIe device (default: /dev/nxc2c_pcie_c0)
-  ALLSPARK_INFER_CARD_CONFIG  Host mapping (default: /etc/ggml/allspark/infer_cards.json)
-  ALLSPARK_INFER_ADB_PORT   ADB server port override
+  ALLSPARK_PCIE_DEVICE      Optional assigned PCIe device
+  ALLSPARK_INFER_DEVICE_HOST  Board SSH host (default: 192.168.21.100)
+  N93P_INFER_DEVICE_PASSWORD_FILE  PyTorch password file (default: /home/nio/.ssh/infer-device-password)
+  ALLSPARK_INFER_KERNEL_BUFFER_MODE  apply (default) or check
+  ALLSPARK_INFER_WORKER      Board worker name for check mode (default: npu_worker)
+  ALLSPARK_INFER_PROFILE     Board Runtime profile for check mode
   GX815P_HOST_IDK_ROOT       Host IDK root (default: /usr/local/idk)
 USAGE
 }
@@ -39,8 +42,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$here" rev-parse --show-toplevel)
 image=${ALLSPARK_INFER_IMAGE:-sha256:ec75c94ffd6ba259359c03b6b4ef4289204908510a986e4c88ccc6254036150a}
 idk=$(realpath -m "${GX815P_HOST_IDK_ROOT:-${IDK_ROOT:-/usr/local/idk}}")
-pcie=${ALLSPARK_PCIE_DEVICE:-/dev/nxc2c_pcie_c0}
-mapping=${ALLSPARK_INFER_CARD_CONFIG:-/etc/ggml/allspark/infer_cards.json}
+pcie=${ALLSPARK_PCIE_DEVICE:-}
 lock_root=/var/lock/ggml-allspark
 
 container=""
@@ -72,23 +74,24 @@ preflight_fail() {
     exit 2
 }
 
-# Only Test and doctor take the card lock. Build needs no ADB connection.
+# Query the Host inventory before Build. Only Test and doctor open a board shell under the card lock.
 check_host() {
-    local tool device library
-    [[ "$pcie" =~ ^/dev/nxc2c_pcie_c([0-9]+)$ ]] || preflight_fail "invalid PCIe device: $pcie"
-    card_index=${BASH_REMATCH[1]}
-    card_args=(--pcie "$pcie" --card "$card_index" --report "$preflight_dir/card-config.json" --mapping "$mapping")
-    [[ -z "${ALLSPARK_INFER_ADB_PORT:-}" ]] || card_args+=(--adb-port "$ALLSPARK_INFER_ADB_PORT")
-
-    [[ -f "$mapping" && -r "$mapping" ]] || preflight_fail \
-        "cannot read $mapping for $pcie; set ALLSPARK_INFER_CARD_CONFIG (see ci/allspark_ci/config/infer_cards.example.json)"
+    local tool device library selected
+    card_args=(--report "$preflight_dir/card-config.json" --worker="${ALLSPARK_INFER_WORKER:-npu_worker}"
+               --profile-env="${ALLSPARK_INFER_PROFILE:-}")
+    if [[ "$action" != doctor ]]; then
+        card_args+=(--mode "${ALLSPARK_INFER_KERNEL_BUFFER_MODE:-apply}")
+    fi
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' || preflight_fail "Host requires Python 3.8 or later"
-    python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" --validate-only \
-        || preflight_fail "invalid Host mapping $mapping for $pcie"
-    printf '[PASS] Host mapping %s for %s\n' "$mapping" "$pcie"
-    for tool in npu-smi adb sha256sum flock docker; do
+    for tool in npu-smi ssh sshpass sha256sum flock docker; do
         command -v "$tool" >/dev/null || preflight_fail "missing Host tool: $tool"
     done
+    selected=$(python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" --pcie "$pcie" --validate-only) \
+        || preflight_fail "${selected:-cannot select an inference card}"
+    pcie=$selected
+    card_index=${pcie##*_c}
+    card_args+=(--pcie "$pcie")
+    printf '[PASS] PCIe device %s and Host SSH configuration\n' "$pcie"
     [[ -c "$pcie" ]] || preflight_fail "missing device: $pcie"
     for device in /dev/nxc2c_pcie_ctrl /dev/dma_heap/system /dev/udmabuf; do
         [[ -c "$device" ]] || preflight_fail "missing device: $device"
@@ -116,9 +119,9 @@ if [[ "$action" == doctor ]]; then
     preflight_dir=$(mktemp -d)
     check_host
     lock_card
-    python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" --read-only \
+    python3 -B "$here/script/infer_card_config.py" "${card_args[@]}" --mode check \
         || preflight_fail "read-only Device Runtime check failed"
-    printf '[PASS] Card idle, ADB and board Python available, active Kernel Buffer 256 MiB\n'
+    printf '[PASS] Card idle, SSH and board Python available, active Kernel Buffer 256 MiB\n'
     exit 0
 fi
 
@@ -180,7 +183,7 @@ if [[ "$action" == all ]]; then
     mkdir -p "$sdk/downloads"
     build_args=(-v "$sdk:$sdk" -e "ALLSPARK_DEPENDENCY_CACHE_DIR=$sdk/downloads"
         -e ALLSPARK_ARTIFACTORY_PASSWORD -e ARTIFACTORY_PASSWORD -e ALLSPARK_ARTIFACTORY_USER
-        -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
+        -e ALLSPARK_ACLIB_TARBALL -e ALLSPARK_ACLIB_SHA256 -e GX815P_INFER_RUNTIME_SHA256 -e GX815P_INFER_RUNTIME_TARBALL_URL
         -e ALLSPARK_CASE_TIMEOUT -e CCACHE_DISABLE=1 -e CMAKE_GENERATOR=Ninja
         -e "CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-8}")
     container="ggml-infer-$ALLSPARK_RUN_ID-build"

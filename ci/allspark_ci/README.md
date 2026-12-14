@@ -17,7 +17,7 @@ ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_sim.sh
 ALLSPARK_SOURCE_MODE=checkout bash ci/allspark_ci/run_infer.sh
 ```
 
-两条命令用于各自的 Jenkins 作业。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。为推理卡 agent 配置下文的 PCIe 到 ADB 映射。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
+两条命令用于各自的 Jenkins 作业。将制品下载凭据通过 Jenkins 凭据绑定提供给 `ALLSPARK_ARTIFACTORY_PASSWORD`，或在 agent 上预置下文所述的 SDK 缓存。推理卡 agent 使用独占单卡，板端 SSH 复用 PyTorch Infer 的密码文件。Jenkins 工作区需能访问 `ci/allspark_ci/`。SIM 与推理卡的结果分别保存在 `out/allspark-sim/` 和 `out/allspark-infer/`。
 
 Build 从环境变量 `ALLSPARK_ARTIFACTORY_PASSWORD` 或 `ARTIFACTORY_PASSWORD` 读取下载密码。需要自定义账号时，设置 `ALLSPARK_ARTIFACTORY_USER`。
 
@@ -37,7 +37,7 @@ bash ci/allspark_ci/run_sim.sh
 bash ci/allspark_ci/run_infer.sh
 ```
 
-脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 由 Host 持卡锁准备本轮容器，容器校验交接清单，Host 使用 `sha256sum` 校验交接包并通过 ADB 完成板端配置检查。通过后在同一容器内复核摘要、解包并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包。推理卡 CI 每轮 Build 从与 PyTorch Infer 相同的地址下载 `debug/aclib-debug-gx815p-ubuntu24.04-x86_64.tar.gz`，下载凭据通过环境变量传入。
+脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 由 Host 持卡锁准备本轮容器，容器校验交接清单，Host 使用 `sha256sum` 校验交接包并通过 SSH 完成板端配置检查。通过后在同一容器内复核摘要、解包并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包。推理卡 CI 默认每轮 Build 从与 PyTorch Infer 相同的地址下载 `debug/aclib-debug-gx815p-ubuntu24.04-x86_64.tar.gz`，下载凭据通过环境变量传入。离线构建可将 `ALLSPARK_ACLIB_TARBALL` 设为已挂载的 SDK 缓存目录内的归档绝对路径，配合 `ALLSPARK_ACLIB_SHA256` 校验。
 
 需要在不同机器分别执行 Build 和 Test 时，从待测提交的干净 checkout 构建，并指定唯一的 run ID。
 
@@ -61,37 +61,30 @@ Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标
 
 ## 推理卡 Device Runtime 配置
 
-在每台 Test Host 上配置一次 PCIe 到 ADB 的映射。将 [映射模板](config/infer_cards.example.json) 中的空 `adb_serial` 换成已核对的设备序列号，保存为 `/etc/ggml/allspark/infer_cards.json`，并允许 Jenkins agent 用户读取。多卡 Host 为每个 PCIe 设备填写独立条目，不能按 `adb devices -l` 的输出顺序推断对应关系。模板默认只读。
+推理卡 Test Host 需要 Docker、本地 ADK 镜像、Host IDK、`flock`、`npu-smi`、`sha256sum`、`ssh`、`sshpass` 和 Python 3.8 或更高版本。板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。
 
-可在执行 `run_infer.sh` 的 Host 环境中设置 `ALLSPARK_INFER_CARD_CONFIG` 覆盖默认路径。显式指定的文件不可读或无效时直接报错。通过 `ALLSPARK_PCIE_DEVICE` 选择分配的卡，默认使用 `/dev/nxc2c_pcie_c0`。以下为共享卡示例。
+在独占单卡 Host 上，脚本自动选取唯一的 `/dev/nxc2c_pcie_c<N>` 字符设备，并在 Test 持卡锁后重新核对。Host 必须保证板端管理地址对应这张卡。没有设备、存在多张卡或指定的 `ALLSPARK_PCIE_DEVICE` 与实际设备不符时停止运行。单独执行 `run.sh build --target infer` 不需要推理卡或板端凭据。
 
-```json
-{
-    "/dev/nxc2c_pcie_c0": {
-        "adb_serial": "assigned-board-serial",
-        "apply": false
-    }
-}
-```
+### 板端 SSH
 
-Test Host 需要 Docker、本地 ADK 镜像、Host IDK、`flock`、`npu-smi`、`sha256sum`、ADB 和 Python 3.8 或更高版本。板端需要 Python 3。Build 和 Test 容器使用镜像内的 Python 3.12。可通过 `ALLSPARK_INFER_ADB_PORT` 指定 Host ADB 服务端口。
-
-节点初始化后，以 Jenkins agent 的执行用户运行只读诊断。
+沿用 PyTorch Infer 的 `root@192.168.21.100` 和 `/home/nio/.ssh/infer-device-password`。Jenkins 执行用户需要能读取这个非空密码文件，文件权限设为 `600`。可通过 `N93P_INFER_DEVICE_PASSWORD_FILE` 指定其他路径，通过 `ALLSPARK_INFER_DEVICE_HOST` 覆盖板端主机名或地址。密码文件保存在 Host 的工作区和 SDK 缓存之外，脚本通过 `sshpass -f` 使用该文件。SSH 首次连接接受新主机密钥，已有密钥发生变化时停止连接。换卡后应先核对新主机指纹并更新 Jenkins 执行用户的 known_hosts。
 
 ```bash
+# 只检查 Host 工具、设备、IDK、镜像和密码文件，不登录板端
+bash ci/allspark_ci/run_infer.sh check-host --run-dir "$PWD/out/infer-host-check"
+
+# 获取物理卡锁后通过 SSH 只读检查当前生效的 profile
 bash ci/allspark_ci/run_infer.sh doctor
 ```
 
-`doctor` 检查映射、Host 工具、设备节点、IDK 和 Docker 镜像，随后持物理卡锁检查 chip 0 空闲状态、ADB 连接和实际使用的 profile。即使配置了 `apply: true`，诊断也只读。当前值未达到要求时退出 2，不启动容器、不构建、不运行测试。专用卡需要自动更新时可直接运行正式流程。
+### Kernel Buffer 策略
 
-同机 Build/Test 在下载和编译前先做 Host 静态检查，可单独运行 `bash ci/allspark_ci/run_infer.sh check-host --run-dir "$RUN_DIR"`。此时不占用物理卡，不连接 ADB。独立的 `run.sh build --target infer` 不需要推理卡配置。若 Build 成功后 Test 失败，在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
+正式 Test 持卡锁校验交接包并检查 chip 0 没有运行中的 `npu_worker`，随后通过 SSH 在板端执行 `infer_device_runtime.py`，读取 `/etc/config/art/async_copy_buffer_config.json`。同机 Build/Test 在下载和编译前先做 Host 检查。若 Build 成功后 Test 失败，可在相同提交和 Host 环境下使用日志中的重试命令复用原交接包。
 
-正式 Test 持卡锁校验交接包，重新读取映射，确认 chip 0 上没有 `npu_worker` 后再通过 ADB 访问板端 `/etc/config/art/async_copy_buffer_config.json`，并持锁到测试容器退出。
+- `ALLSPARK_INFER_KERNEL_BUFFER_MODE=apply` 为正式 Test 的默认策略。按 PyTorch Infer 的要求将所有 profile 的 `kernelbuffer_size` 设为整数 256 MiB。需要修改时保留原配置备份、属主和权限，原子替换并回读。回读失败时尝试恢复原配置并终止测试。测试成功后保留更新后的配置。
+- `ALLSPARK_INFER_KERNEL_BUFFER_MODE=check` 只读检查生效的 profile，按进程名、板端环境指定的 profile、`default` 的顺序选择。可通过 `ALLSPARK_INFER_WORKER` 覆盖默认进程名 `npu_worker`，`ALLSPARK_INFER_PROFILE` 填写板端启动器设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`。选中的值不是 256 MiB 时退出 2。`doctor` 始终使用此策略。
 
-- **CI 专用卡**默认使用 `apply: true`，可省略 `apply`。将所有 profile 的 `kernelbuffer_size` 设为整数 `256` MiB，补齐缺失的字段。值全部符合时直接通过。需要更新时，脚本保留原配置备份、属主和权限，原子替换后回读所有 profile。读回失败时尝试恢复备份并终止测试。
-- **共享卡**需显式设置 `apply: false`。只读检查 CI 使用的 profile，按板端进程名、板端环境指定的 profile、`default` 的顺序匹配。`worker` 默认为 `npu_worker`，`profile_env` 填写板端启动器实际为该进程设置的 `RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE`，未设置时留空。选中的 profile 未配置为 `256` MiB 时报告 `INFRA_FAIL`。
-
-Test 报告的 `card_config` 包含卡、chip 和读回结果。专用卡还记录各 profile 的原值和已更新的 profile 列表，共享卡记录选中的 profile 及其检查值。真机验收时，从当轮板端 `allspark_runtime.log` 核对 `kernelbuffer_size[268435456]`，并检查该测试窗口内是否新增 `RegisterFatBin` 或 `kernelBufferSegAllocator_ AllocMulti failed`。
+Test 报告的 `card_config` 包含 PCIe 节点、SSH 目标、卡号、chip、配置策略和回读结果。真机验收时检查当轮板端 `allspark_runtime.log` 有无新增 `RegisterFatBin` 或 `kernelBufferSegAllocator_ AllocMulti failed`。
 
 ## 必跑用例与报告
 

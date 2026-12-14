@@ -1,4 +1,4 @@
-"""Offline tests for the inference card mapping and Device Runtime preflight."""
+"""Offline tests for PCIe selection, SSH and Device Runtime preflight."""
 
 import io
 import json
@@ -16,6 +16,7 @@ from unittest.mock import patch
 CI = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CI / "script"))
 import infer_card_config as host
+import infer_card_discovery as discovery
 import infer_device_runtime as device
 
 
@@ -25,27 +26,64 @@ class InferCardTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.pcie = "/dev/nxc2c_pcie_c1"
-        self.mapping = self.root / "cards.json"
+        self.password = self.root / "infer-device-password"
+        self.password.write_text("test-only-secret")
+        self.password.chmod(0o600)
+        env = patch.dict(os.environ, N93P_INFER_DEVICE_PASSWORD_FILE=str(self.password),
+                         ALLSPARK_INFER_DEVICE_HOST="192.168.21.100")
+        env.start()
+        self.addCleanup(env.stop)
         self.report = self.root / "card-config.json"
         self.config = self.root / "board.json"
-        self.card = {"adb_serial": "board-1", "apply": True}
-        self.mapping.write_text(json.dumps({self.pcie: self.card}))
         self.config.write_text(json.dumps({"profiles": {"default": {"kernelbuffer_size": 128},
                                                        "worker": {"kernelbuffer_size": 256}}}))
 
     def run_host(self, *options, status=0):
-        argv = ["infer_card_config.py", "--pcie", self.pcie, "--card", "1", "--mapping", str(self.mapping),
-                "--report", str(self.report), "--adb-port", "5041", *options]
+        argv = ["infer_card_config.py", "--report", str(self.report), *options]
         with patch.object(sys, "argv", argv), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(host.main(), status, output.getvalue())
+        return output.getvalue().strip()
+
+    def test_single_pcie_device_filters_control_node_and_regular_files(self):
+        paths = [Path("/dev/nxc2c_pcie_ctrl"), Path(self.pcie), Path("/dev/nxc2c_pcie_c2")]
+        with patch.object(Path, "glob", return_value=paths), \
+                patch.object(Path, "is_char_device", side_effect=[True, False]):
+            self.assertEqual(discovery.single_pcie_device(), self.pcie)
+
+    def test_no_card_or_multiple_cards_never_selects_first(self):
+        for paths in ([], [Path(self.pcie), Path("/dev/nxc2c_pcie_c0")]):
+            with self.subTest(paths=paths), patch.object(Path, "glob", return_value=paths), \
+                    patch.object(Path, "is_char_device", return_value=True), patch.object(subprocess, "run") as run:
+                self.run_host("--validate-only", status=2)
+                run.assert_not_called()
+                self.assertIn("expected one PCIe card", json.loads(self.report.read_text())["error"])
+
+    def test_assignment_must_match_only_card(self):
+        with patch.object(host, "single_pcie_device", return_value=self.pcie), patch.object(subprocess, "run") as run:
+            self.run_host("--pcie", "/dev/nxc2c_pcie_c0", status=2)
+            run.assert_not_called()
 
     def test_validate_only_does_not_access_card_or_issue_verified_report(self):
-        with patch.object(subprocess, "run") as run:
-            self.run_host("--validate-only")
+        with patch.object(host, "single_pcie_device", return_value=self.pcie), patch.object(subprocess, "run") as run:
+            self.assertEqual(self.run_host("--validate-only"), self.pcie)
             run.assert_not_called()
         self.assertFalse(self.report.exists())
 
-    def test_missing_override_reports_all_cases_not_run(self):
+    def test_unsafe_password_file_rejected_before_ssh(self):
+        with patch.object(subprocess, "run") as run:
+            self.password.chmod(0o644)
+            self.run_host("--validate-only", status=2)
+            self.assertIn("chmod 600", json.loads(self.report.read_text())["error"])
+            run.assert_not_called()
+
+    def test_device_target_override(self):
+        with patch.dict(os.environ, ALLSPARK_INFER_DEVICE_HOST="board.local"):
+            self.assertEqual(host.device_ssh()[-1], "root@board.local")
+        with patch.dict(os.environ, ALLSPARK_INFER_DEVICE_HOST="board -o bad"):
+            with self.assertRaises(ValueError):
+                host.device_ssh()
+
+    def test_missing_password_file_reports_all_cases_not_run(self):
         # Emulate only the reporting container. No Build, SDK download or device access is allowed.
         docker = self.root / "docker"
         docker.write_text("""#!/usr/bin/env bash
@@ -56,8 +94,10 @@ while [[ "$1" != python3 ]]; do shift; done
 exec "$@"
 """)
         docker.chmod(0o755)
-        missing = self.root / "missing.json"
-        env = {"PATH": str(self.root) + os.pathsep + os.environ["PATH"], "ALLSPARK_INFER_CARD_CONFIG": str(missing)}
+        for tool in ("npu-smi", "ssh", "sshpass"):
+            (self.root / tool).symlink_to("/bin/false")
+        missing = self.root / "missing"
+        env = {"PATH": str(self.root) + os.pathsep + os.environ["PATH"], "N93P_INFER_DEVICE_PASSWORD_FILE": str(missing)}
         result = subprocess.run(["bash", str(CI / "run_infer.sh"), "check-host", "--run-dir", str(self.root)],
                                 env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -71,81 +111,64 @@ exec "$@"
         self.assertEqual(suite.get("errors"), "1")
         self.assertEqual(int(suite.get("skipped")), len(report["cases"]))
 
-    def test_invalid_mapping_fails_before_device_access(self):
-        for value in ("{", "[]", "{}", '{"a": 1, "a": 2}', json.dumps({self.pcie: {"adb_serial": ""}}),
-                      json.dumps({self.pcie: dict(self.card, apply="false")}),
-                      json.dumps({self.pcie: self.card, "/dev/nxc2c_pcie_c0": self.card})):
-            with self.subTest(value=value), patch.object(subprocess, "run") as run:
-                self.mapping.write_text(value)
-                self.run_host("--validate-only", status=2)
-                run.assert_not_called()
-                report = json.loads(self.report.read_text())
-                self.assertFalse(report["verified"])
-                self.assertIn(str(self.mapping), report["error"])
-
-    def test_busy_card_stops_before_adb(self):
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "busy")) as run:
-            self.run_host(status=2)
+    def test_busy_card_stops_before_ssh(self):
+        with patch.object(host, "single_pcie_device", return_value=self.pcie), \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "busy")) as run:
+            self.run_host("--mode", "apply", status=2)
             self.assertEqual(run.call_count, 1)
             self.assertEqual(run.call_args.args[0], ["npu-smi", "info", "-t", "process", "-i", "1", "-c", "0"])
         self.assertIn("busy", json.loads(self.report.read_text())["error"])
 
-    def test_adb_failure_prevents_verification(self):
+    def test_ssh_failure_prevents_verification(self):
         responses = [subprocess.CompletedProcess([], 0, "No running npu_worker process"),
-                     subprocess.CompletedProcess([], 1, "", "device offline")]
-        with patch.object(subprocess, "run", side_effect=responses):
-            self.run_host("--read-only", status=2)
+                     subprocess.CompletedProcess([], 255, "", "Permission denied")]
+        with patch.object(host, "single_pcie_device", return_value=self.pcie), \
+                patch.object(subprocess, "run", side_effect=responses):
+            self.run_host("--mode", "check", status=2)
         report = json.loads(self.report.read_text())
         self.assertFalse(report["verified"])
-        self.assertIn("device offline", report["error"])
+        self.assertIn("Permission denied", report["error"])
 
     def run_on_board(self, *options, status=0):
         # Run the Device CLI against a temporary file, never the system configuration.
         def invoke(command, **kwargs):
             if command[0] == "npu-smi":
+                self.assertEqual(command[-4:], ["-i", "1", "-c", "0"])
                 return subprocess.CompletedProcess(command, 0, "No running npu_worker process")
-            self.assertEqual(command[:-1], ["adb", "-P", "5041", "-s", "board-1", "shell"])
-            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-            self.assertLess(len(command[-1]), 4096)
+            self.assertEqual(command[:4], ["sshpass", "-f", str(self.password), "ssh"])
+            self.assertEqual(command[-2], "root@192.168.21.100")
+            self.assertNotIn(self.password.read_text(), str(command))
+            self.assertEqual(kwargs["input"], Path(device.__file__).read_text())
             argv = shlex.split(command[-1])
-            self.assertEqual(argv[:2], ["python3", "-c"])
-            with patch.object(sys, "argv", argv[2:]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(argv[:2], ["python3", "-"])
+            with patch.object(sys, "argv", argv[1:]), redirect_stdout(io.StringIO()) as output:
                 code = device.main()
             return subprocess.CompletedProcess(command, code, output.getvalue(), "")
 
-        with patch.object(device, "CONFIG", self.config), patch.object(subprocess, "run", side_effect=invoke):
+        with patch.object(device, "CONFIG", self.config), patch.object(subprocess, "run", side_effect=invoke), \
+                patch.object(host, "single_pcie_device", return_value=self.pcie):
             self.run_host(*options, status=status)
+        self.assertNotIn(self.password.read_text(), self.report.read_text())
         return json.loads(self.report.read_text())
 
-    def test_doctor_never_updates_dedicated_card(self):
+    def test_check_never_updates_and_respects_profile_selection(self):
         original = self.config.read_bytes()
-        report = self.run_on_board("--read-only", status=2)
-        self.assertEqual(report["mode"], "check")
+        report = self.run_on_board("--mode", "check", status=2)
         self.assertEqual(report["before_mib"], 128)
         self.assertFalse(report["verified"])
-        self.card["worker"] = "worker"
-        self.mapping.write_text(json.dumps({self.pcie: self.card}))
-        self.assertTrue(self.run_on_board("--read-only")["verified"])
+        self.assertTrue(self.run_on_board("--worker", "worker")["verified"])
+        self.assertTrue(self.run_on_board("--profile-env", "worker")["verified"])
         self.assertEqual(self.config.read_bytes(), original)
         self.assertFalse(list(self.root.glob("*.bak-*")))
 
-    def test_shared_card_uses_selected_profile(self):
-        self.card.update(apply=False, profile_env="worker")
-        self.mapping.write_text(json.dumps({self.pcie: self.card}))
-        report = self.run_on_board()
-        self.assertEqual(report["profile"], "worker")
-        self.assertEqual(report["after_mib"], 256)
-        self.assertFalse(report["updated"])
-
     def test_dedicated_card_backs_up_and_updates_once(self):
         original = self.config.read_bytes()
-        del self.card["apply"]
-        self.mapping.write_text(json.dumps({self.pcie: self.card}))
-        report = self.run_on_board()
+        report = self.run_on_board("--mode", "apply")
+        self.assertEqual(report["transport"], "ssh")
         self.assertEqual(report["changed_profiles"], ["default"])
         self.assertEqual(Path(report["backup"]).read_bytes(), original)
         self.assertTrue(report["updated"])
-        self.assertFalse(self.run_on_board()["updated"])
+        self.assertFalse(self.run_on_board("--mode", "apply")["updated"])
 
 
 if __name__ == "__main__":

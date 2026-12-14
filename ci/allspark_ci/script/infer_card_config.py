@@ -1,81 +1,63 @@
-"""Validate the Host mapping and check the assigned inference card via ADB."""
+"""Check the assigned inference card and manage its Device Runtime over SSH."""
 
 import argparse
-import base64
 import json
+import os
+import re
 import shlex
+import stat
 import subprocess
 import sys
-import zlib
 from pathlib import Path
 
+from infer_card_discovery import single_pcie_device
 from infer_device_runtime import KERNEL_BUFFER_MIB
 
 
-def unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate mapping key: {key}")
-        result[key] = value
-    return result
+def device_ssh():
+    # Share the password file provisioned for the PyTorch Infer Host runner.
+    password_file = Path(os.environ.get("N93P_INFER_DEVICE_PASSWORD_FILE", "/home/nio/.ssh/infer-device-password"))
+    if not password_file.is_file() or not os.access(password_file, os.R_OK):
+        raise ValueError(f"cannot read device SSH password file: {password_file}")
+    attrs = password_file.stat()
+    if stat.S_IMODE(attrs.st_mode) & 0o077 or not attrs.st_size:
+        raise ValueError(f"device SSH password file must be non-empty and private (chmod 600): {password_file}")
+
+    host = os.environ.get("ALLSPARK_INFER_DEVICE_HOST", "192.168.21.100")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", host):
+        raise ValueError("invalid ALLSPARK_INFER_DEVICE_HOST")
+    return [
+        "sshpass", "-f", str(password_file), "ssh", "-T",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "PubkeyAuthentication=no", "-o", "NumberOfPasswordPrompts=1",
+        "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "LogLevel=ERROR", f"root@{host}",
+    ]
 
 
-def card_settings(pcie, path):
-    mapping = json.loads(path.read_text(), object_pairs_hook=unique_keys)
-    if not isinstance(mapping, dict):
-        raise ValueError("expected a Device Runtime mapping keyed by PCIe device")
-    card = mapping.get(pcie)
-    if not isinstance(card, dict):
-        raise ValueError(f"no Device Runtime mapping for {pcie}")
-    serial = card.get("adb_serial")
-    apply = card.get("apply", True)
-    if not isinstance(serial, str) or not serial or serial != serial.strip():
-        raise ValueError(f"set adb_serial for {pcie} to its verified ADB serial")
-    if type(apply) is not bool:
-        raise ValueError(f"apply for {pcie} must be true or false")
-    if any(device != pcie and isinstance(entry, dict) and entry.get("adb_serial") == serial
-           for device, entry in mapping.items()):
-        raise ValueError(f"ADB serial {serial!r} maps to multiple PCIe devices")
-    worker = card.get("worker", "npu_worker")
-    profile_env = card.get("profile_env", "")
-    if not isinstance(worker, str) or not worker or not isinstance(profile_env, str):
-        raise ValueError(f"invalid Device Runtime profile mapping for {pcie}")
-    return serial, apply, worker, profile_env
-
-
-def preflight(args, report, settings):
-    serial, apply, worker, profile_env = settings
-    apply = apply and not args.read_only
-    report.update(adb_serial=serial, mode="apply" if apply else "check")
-    if apply:
-        device_args = ["--apply"]
-    else:
-        report["worker"] = worker
-        device_args = ["--worker=" + worker, "--profile-env=" + profile_env]
-
-    status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", args.card, "-c", "0"],
+def preflight(args, report, ssh):
+    card = str(report["card"])
+    status = subprocess.run(["npu-smi", "info", "-t", "process", "-i", card, "-c", "0"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
     args.report.with_name("card-before.log").write_text(status.stdout)
     if status.returncode or "No running npu_worker process" not in status.stdout:
-        raise ValueError(f"card {args.card}/chip 0 is busy or unavailable; see card-before.log")
+        raise ValueError(f"card {card}/chip 0 is busy or unavailable; see card-before.log")
 
-    # Older ADB devices require a PTY. Send a compact quoted command with
-    # stdin closed, and use the JSON response to detect Device errors.
-    source = Path(__file__).with_name("infer_device_runtime.py").read_bytes()
-    script = base64.b64encode(zlib.compress(source)).decode()
-    command = ["python3", "-c", f"import base64,zlib; exec(zlib.decompress(base64.b64decode({script!r})))",
-               *device_args]
-    adb = ["adb"]
-    if args.adb_port:
-        adb.extend(["-P", args.adb_port])
-    response = subprocess.run([*adb, "-s", serial, "shell", shlex.join(command)], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=60)
+    # sshpass reads its own file, leaving stdin available for the board script.
+    command = ["python3", "-"]
+    if report["mode"] == "apply":
+        command.append("--apply")
+    else:
+        report["worker"] = args.worker
+        command.extend(["--worker=" + args.worker, "--profile-env=" + args.profile_env])
+    source = Path(__file__).with_name("infer_device_runtime.py").read_text()
+    response = subprocess.run([*ssh, shlex.join(command)], input=source, capture_output=True, text=True, timeout=180)
     try:
         device = json.loads(response.stdout)
     except ValueError as error:
-        message = response.stderr.strip() or response.stdout.strip() or "empty response"
-        raise ValueError(f"no Device Runtime response from ADB serial {serial!r}: {message}") from error
+        message = response.stderr.strip().splitlines()
+        reason = message[-1][:240] if message else "missing or invalid Device Runtime response"
+        raise ValueError(f"device SSH to {ssh[-1]} failed (exit {response.returncode}): {reason}") from error
     if not isinstance(device, dict):
         raise ValueError("invalid Device Runtime response")
     report.update(device)
@@ -85,25 +67,25 @@ def preflight(args, report, settings):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--validate-only", action="store_true", help="validate the Host mapping without accessing the card")
-    mode.add_argument("--read-only", action="store_true", help="check the active profile without changing the card")
-    parser.add_argument("--mapping", type=Path, required=True)
-    parser.add_argument("--adb-port")
-    parser.add_argument("--pcie", required=True)
-    parser.add_argument("--card", required=True)
+    parser.add_argument("--validate-only", action="store_true", help="validate Host settings and print the PCIe path")
+    parser.add_argument("--mode", choices=("check", "apply"), default="check")
+    parser.add_argument("--worker", default="npu_worker")
+    parser.add_argument("--profile-env", default="")
+    parser.add_argument("--pcie")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
-    report = {"verified": False, "updated": False, "expected_mib": KERNEL_BUFFER_MIB}
+    report = {"verified": False, "updated": False, "expected_mib": KERNEL_BUFFER_MIB,
+              "transport": "ssh", "mode": args.mode}
     try:
-        report.update(pcie_device=args.pcie, card=int(args.card), chip=0)
-        try:
-            settings = card_settings(args.pcie, args.mapping)
-        except (OSError, ValueError) as error:
-            raise ValueError(f"invalid Host mapping {args.mapping}: {error}") from error
+        ssh = device_ssh()
+        pcie = single_pcie_device()
+        if args.pcie and args.pcie != pcie:
+            raise ValueError(f"assigned PCIe device {args.pcie} does not match the only card {pcie}")
+        report.update(pcie_device=pcie, card=int(pcie.rsplit("_c", 1)[1]), chip=0, ssh_target=ssh[-1])
         if args.validate_only:
+            print(pcie)
             return 0
-        preflight(args, report, settings)
+        preflight(args, report, ssh)
         report["verified"] = True
     except (OSError, ValueError, subprocess.TimeoutExpired) as error:
         report.update(verified=False, error=str(error))
