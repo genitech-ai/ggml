@@ -434,13 +434,16 @@ static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_ten
         return false;
     }
     if (stage) {
-        const size_t row_bytes = contiguous ? bytes : dst->ne[0] * plan.element_size;
+        const bool row_contiguous = dst->nb[0] == plan.element_size;
+        const size_t row_bytes = contiguous ? bytes : row_contiguous ? dst->ne[0] * plan.element_size : plan.element_size;
         const size_t rows = bytes / row_bytes;
         for (size_t row = 0; row < rows; ++row) {
-            const size_t i1 = row % dst->ne[1];
-            const size_t i2 = row / dst->ne[1] % dst->ne[2];
-            const size_t i3 = row / dst->ne[1] / dst->ne[2];
-            char * out = (char *) dst->data + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            const size_t i0 = row_contiguous ? 0 : row % dst->ne[0];
+            const size_t outer = row_contiguous ? row : row / dst->ne[0];
+            const size_t i1 = outer % dst->ne[1];
+            const size_t i2 = outer / dst->ne[1] % dst->ne[2];
+            const size_t i3 = outer / dst->ne[1] / dst->ne[2];
+            char * out = (char *) dst->data + i0 * dst->nb[0] + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
             const char * in = (const char *) temporary.data() + row * row_bytes;
             if (!ggml_allspark_check(ctx.memcpy_async(out, in, row_bytes, rtMemcpyDeviceToDevice, ctx.stream),
                                      "unary output copyback", ctx.device)) {
