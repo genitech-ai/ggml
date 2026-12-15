@@ -409,9 +409,10 @@ template <class Op, class Attrs>
 static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
         const ggml_allspark_unary_plan & plan, const Attrs & attrs) {
     const ggml_tensor * src = dst->src[0];
-    if (!ggml_allspark_tensor_storage(src, ctx.device, plan.span_bytes[0]) ||
+    const bool legacy = dst->op == GGML_OP_CLAMP || ggml_get_unary_op(dst) == GGML_UNARY_OP_ABS;
+    if (legacy && (!ggml_allspark_tensor_storage(src, ctx.device, plan.span_bytes[0]) ||
         !ggml_allspark_tensor_storage(dst, ctx.device, plan.span_bytes[1]) ||
-        (uintptr_t) src->data % plan.element_size || (uintptr_t) dst->data % plan.element_size) {
+        (uintptr_t) src->data % plan.element_size || (uintptr_t) dst->data % plan.element_size)) {
         GGML_LOG_ERROR("AllSpark: invalid unary storage for %s on device %d\n", dst->name, ctx.device);
         return false;
     }
@@ -463,6 +464,66 @@ bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::AbsOp>(ctx, dst, plan, allspark::aclib::AbsAttrs{});
+}
+
+/**
+ * @brief Submits a sigmoid node with a floating-point input.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SigmoidOp>(ctx, dst, plan, allspark::aclib::SigmoidAttrs{});
+}
+
+/**
+ * @brief Submits a SiLU node with a floating-point input.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SiluOp>(ctx, dst, plan, allspark::aclib::SiluAttrs{});
+}
+
+/**
+ * @brief Submits softplus with beta one and threshold twenty.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::SoftplusOp>(ctx, dst, plan, allspark::aclib::SoftplusAttrs{1.0, 20.0});
+}
+
+/**
+ * @brief Submits GELU using its tanh approximation.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::GeluOp>(ctx, dst, plan, allspark::aclib::GeluAttrs{"tanh"});
+}
+
+/**
+ * @brief Submits an exponential node with a floating-point input.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::ExpOp>(ctx, dst, plan, allspark::aclib::ExpAttrs{});
 }
 
 /**
