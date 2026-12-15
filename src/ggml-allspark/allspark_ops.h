@@ -63,6 +63,46 @@ bool ggml_allspark_div(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Submits sigmoid on floating-point tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source with matching shape and type.
+ * @return True when queued, false on failure.
+ */
+bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits SiLU on floating-point tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source with matching shape and type.
+ * @return True when queued, false on failure.
+ */
+bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits softplus with beta one and threshold twenty.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source with matching shape and type.
+ * @return True when queued, false on failure.
+ */
+bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits the tanh approximation of GELU.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source with matching shape and type.
+ * @return True when queued, false on failure.
+ */
+bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits exponential on floating-point tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source with matching shape and type.
+ * @return True when queued, false on failure.
+ */
+bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits CLAMP, preserving ACLIB NaN propagation.
  *
  * @param ctx Backend context owning the stream and temporary pool.

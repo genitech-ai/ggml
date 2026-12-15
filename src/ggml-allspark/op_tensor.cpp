@@ -254,15 +254,28 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
         if (!(plan.bounds[0] <= plan.bounds[1])) {
             return false;
         }
-    } else if (tensor->op != GGML_OP_UNARY || ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {
+    } else if (tensor->op == GGML_OP_UNARY) {
+        switch (ggml_get_unary_op(tensor)) {
+            case GGML_UNARY_OP_ABS:
+            case GGML_UNARY_OP_SIGMOID:
+            case GGML_UNARY_OP_SILU:
+            case GGML_UNARY_OP_SOFTPLUS:
+            case GGML_UNARY_OP_GELU:
+            case GGML_UNARY_OP_EXP:
+                break;
+            default:
+                return false;
+        }
+    } else {
         return false;
     }
 
     plan.element_size = ggml_type_size(tensor->type);
     plan.dtype = ggml_allspark_dtype(tensor->type);
-    if (src->nb[0] != plan.element_size || tensor->nb[0] != plan.element_size ||
-        !ggml_allspark_valid_tensor(src, plan.element_size, plan.span_bytes[0], true) ||
-        !ggml_allspark_valid_tensor(tensor, plan.element_size, plan.span_bytes[1], true)) {
+    const bool legacy = tensor->op == GGML_OP_CLAMP || ggml_get_unary_op(tensor) == GGML_UNARY_OP_ABS;
+    if ((legacy && (src->nb[0] != plan.element_size || tensor->nb[0] != plan.element_size)) ||
+        !ggml_allspark_valid_tensor(src, plan.element_size, plan.span_bytes[0], legacy) ||
+        !ggml_allspark_valid_tensor(tensor, plan.element_size, plan.span_bytes[1], legacy)) {
         return false;
     }
 
