@@ -234,11 +234,6 @@ def check_bindings(program, attempt, env, expected, arch="x86_64", *, relocation
             message += f": {detail}"
         raise BindingError(message, program, status, text)
     bindings = dict(re.findall(r"^\s*(\S+)\s+=>\s+(.+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE))
-    # glibc lists absolute LD_PRELOAD entries without a "name =>" prefix.
-    if env.get("LD_PRELOAD"):
-        for path in re.findall(r"^\s*(/[^\n]+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE):
-            if path == env["LD_PRELOAD"]:
-                bindings.setdefault(Path(path).name, path)
     for name, path in expected.items():
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():

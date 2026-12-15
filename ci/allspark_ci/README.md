@@ -144,7 +144,7 @@ A-core 在本轮共享目录的 `work/` 下解压、执行并清理临时文件�
 
 所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
 
-板端通过 `LD_PRELOAD` 显式加载 `runtime_lib_dir` 下的 `libruntime.so`，默认为 `/usr/local/lib/libruntime.so`。ASIC 预检用 `ldd` 核对依赖来源，不强制解析未调用的函数符号。`device-init` 在初始化后读取自身的 `/proc/self/maps`，确认只加载了指定的板端 Runtime 和本轮测试包中的 `libop.so`。实际路径保存在 `results/final-result.json` 的 `loaded_libraries` 字段中。若测试调用了缺失的符号，进程仍会失败。
+板端仅在执行测试程序时通过 `LD_PRELOAD` 显式加载 `runtime_lib_dir` 下的 `libruntime.so`，默认为 `/usr/local/lib/libruntime.so`。ASIC 预检保留相同的 `LD_LIBRARY_PATH`，运行 `ldd` 时不设置 `LD_PRELOAD`，避免启动检查工具时初始化 Runtime。`device-init` 在初始化后读取自身的 `/proc/self/maps`，确认只加载了指定的板端 Runtime 和本轮测试包中的 `libop.so`。实际路径保存在 `results/final-result.json` 的 `loaded_libraries` 字段中。若测试调用了缺失的符号，进程仍会失败。
 
 板端 `ldd` 检查失败时，先查看 Jenkins 控制台或 `test-console.log`。控制器在 `results/final-result.json` 的 `ldd` 字段中保留程序名、退出码、完整输出、预加载库、动态库搜索路径及板端 ldd 和 glibc 版本，并在 `results/` 下写入 `attempt-*.ldd` 供 Jenkins 归档。版本工具不可用时，报告会保留原始依赖错误。
 

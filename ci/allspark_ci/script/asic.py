@@ -243,7 +243,6 @@ def board_env(board, payload):
         }:
             env.pop(key)
     env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, (runtime, libraries)))
-    env["LD_PRELOAD"] = str(runtime / "libruntime.so")
     if board.get("profile_env"):
         env["RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE"] = board["profile_env"]
     return env, {"libruntime.so": runtime / "libruntime.so", "libop.so": libraries / "libop.so"}
@@ -396,7 +395,7 @@ def board_test(run_dir, payload, board, board_id):
                 raise runner.Cancelled("ASIC run cancelled before preflight")
             device = Path(board["npu_device"])
             check_device_idle(device)
-            env, expected = board_env(board, payload)
+            check_env, expected = board_env(board, payload)
             before = command_output(["dmesg", "--color=never"])
             runtime_log = Path(board["runtime_log"]) if "runtime_log" in board else None
             if runtime_log:
@@ -406,7 +405,7 @@ def board_test(run_dir, payload, board, board_id):
             result["board_environment"] = {
                 "arch": platform.machine(), "kernel": platform.release(),
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "libraries": check_board_bindings(payload, cases, attempt, env, expected),
+                "libraries": check_board_bindings(payload, cases, attempt, check_env, expected),
             }
             runner.write_json(attempt / "board-environment.json", result["board_environment"])
             check_library_baseline(result["board_environment"]["libraries"], board.get("runtime_sha256", {}))
@@ -418,9 +417,11 @@ def board_test(run_dir, payload, board, board_id):
             if critical:
                 raise runner.RunError(f"board preflight detected a device failure: {critical}")
 
+            # Preload only in test processes. The ldd shell would initialize the Runtime too.
+            test_env = dict(check_env, LD_PRELOAD=str(expected["libruntime.so"]))
             for case in result["cases"]:
                 init = case["id"] == "device-init"
-                case_env = dict(env, GGML_ALLSPARK_DUMP_MAPS="1") if init else env
+                case_env = dict(test_env, GGML_ALLSPARK_DUMP_MAPS="1") if init else test_env
                 try:
                     runner.run_case(case, payload / "bin" / case["argv"][0], attempt, case_env, "asic")
                 except runner.Cancelled:
@@ -449,7 +450,7 @@ def board_test(run_dir, payload, board, board_id):
     except (runner.RunError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
         if isinstance(error, runner.BindingError):
-            result["ldd"] = binding_diagnostics(error, env)
+            result["ldd"] = binding_diagnostics(error, check_env)
     finally:
         stop.set()
         watcher.join()
@@ -610,7 +611,7 @@ def report_bindings(attempt, console, details):
     text = (f"[ASIC] ldd {details['program']} ({status})\n"
             f"[ASIC] ldd --version: {details['ldd_version']}\n"
             f"[ASIC] getconf GNU_LIBC_VERSION: {details['libc_version']}\n"
-            f"[ASIC] LD_PRELOAD={details['preload']}\n"
+            f"[ASIC] LD_PRELOAD={details['preload'] or '<unset>'}\n"
             f"[ASIC] LD_LIBRARY_PATH={details['library_path']}\n"
             f"{details['output']}")
     print(text, flush=True)
