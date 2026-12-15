@@ -158,10 +158,10 @@ def print_toolchain(toolchain, build):
         print(f"sysroot\t{sysroot[1]}")
 
 
-def command_output(argv):
+def command_output(argv, timeout=30):
     # Bound diagnostics as well as tests. A stalled device must not hold the board indefinitely.
     with tempfile.TemporaryFile() as output:
-        rc = runner.run_command(argv, None, None, output, subprocess.STDOUT, 30)
+        rc = runner.run_command(argv, None, None, output, subprocess.STDOUT, timeout)
         output.seek(0)
         text = output.read().decode(errors="replace")
     if rc:
@@ -246,6 +246,18 @@ def board_env(board, payload):
     if board.get("profile_env"):
         env["RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE"] = board["profile_env"]
     return env, {"libruntime.so": runtime / "libruntime.so", "libop.so": libraries / "libop.so"}
+
+
+def binding_diagnostics(error, env):
+    details = dict(program=error.program, exit_code=error.status, output=error.output,
+                   library_path=env["LD_LIBRARY_PATH"])
+    # Minimal board images may lack getconf or use an ldd without --version.
+    for key, command in (("ldd_version", ["ldd", "--version"]), ("libc_version", ["getconf", "GNU_LIBC_VERSION"])):
+        try:
+            details[key] = command_output(command, timeout=5).strip().split("\n", 1)[0]
+        except (OSError, runner.RunError, subprocess.TimeoutExpired) as failure:
+            details[key] = f"unavailable ({failure})"
+    return details
 
 
 def check_board_bindings(payload, cases, attempt, env, expected):
@@ -426,6 +438,8 @@ def board_test(run_dir, payload, board, board_id):
         result.update(classification="CANCELLED", exit_code=130, error=str(error))
     except (runner.RunError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
+        if isinstance(error, runner.BindingError):
+            result["ldd"] = binding_diagnostics(error, env)
     finally:
         stop.set()
         watcher.join()
@@ -466,6 +480,13 @@ def collect(remote, host_run, attempt, manifest, board_id):
                    for case, expected in zip(cases, manifest["cases"]))
             or (result["exit_code"] == 0 and any(case.get("status") != "PASS" for case in cases))):
         raise runner.RunError("ASIC result does not match the frozen test plan")
+    if "ldd" in result:
+        details = result["ldd"]
+        fields = ("program", "output", "library_path", "ldd_version", "libc_version")
+        if (code != 2 or not isinstance(details, dict) or any(not isinstance(details.get(k), str) for k in fields)
+                or details["program"] not in {case["argv"][0] for case in cases}
+                or (details.get("exit_code") is not None and type(details["exit_code"]) is not int)):
+            raise runner.RunError("invalid ASIC ldd diagnostics")
     if not (reports / "junit.xml").is_file():
         raise runner.RunError("ASIC board terminal report has no JUnit")
     result["board_attempt"] = str(Path(attempt.name) / "results" / result["attempt"])
@@ -572,6 +593,24 @@ done
         raise runner.RunError(remote.failure(f"cannot clean up ASIC deployment {host_run}"))
 
 
+def report_bindings(attempt, console, details):
+    # Jenkins may not be able to traverse the container user's private attempt directory.
+    log = attempt.parent / f"{attempt.name}.ldd"
+    status = "no exit code" if details.get("exit_code") is None else f"exit {details['exit_code']}"
+    text = (f"[ASIC] ldd -r {details['program']} ({status})\n"
+            f"[ASIC] ldd --version: {details['ldd_version']}\n"
+            f"[ASIC] getconf GNU_LIBC_VERSION: {details['libc_version']}\n"
+            f"[ASIC] LD_LIBRARY_PATH={details['library_path']}\n"
+            f"{details['output']}")
+    print(text, flush=True)
+    try:
+        console.write((text + "\n").encode())
+        runner.write_atomic(log, text.encode())
+        log.chmod(0o644)
+    except OSError as error:
+        print(f"[ASIC] Could not save ldd diagnostics: {error}", flush=True)
+
+
 def control_test(args):
     from asic_remote import BoardLease, SSHTransport
 
@@ -645,6 +684,8 @@ def control_test(args):
                 result = fallback | {"classification": "INFRA_FAIL", "exit_code": 2,
                                      "error": str(error), "run_complete": False}
             runner.publish(results, result)
+            if "ldd" in result:
+                report_bindings(attempt, console, result["ldd"])
         print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
         print(f"ASIC console: {args.console}", flush=True)
         return result["exit_code"]

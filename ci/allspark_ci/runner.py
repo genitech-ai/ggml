@@ -32,6 +32,14 @@ class RunError(Exception):
     pass
 
 
+class BindingError(RunError):
+    def __init__(self, message, program, status, output):
+        super().__init__(message)
+        self.program = program.name
+        self.status = status
+        self.output = output
+
+
 class Cancelled(Exception):
     pass
 
@@ -210,15 +218,25 @@ def check_bindings(program, attempt, env, expected, arch="x86_64"):
     check_elf(program, arch)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
-        status = run_command(["ldd", "-r", program], attempt, env, output, subprocess.STDOUT, 60)
+        try:
+            status = run_command(["ldd", "-r", program], attempt, env, output, subprocess.STDOUT, 60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BindingError(f"ldd -r failed for {program.name}: {error}", program, None,
+                               log.read_text(errors="replace")) from error
     text = log.read_text(errors="replace")
-    if status or re.search(r"not found|undefined symbol:", text):
-        raise RunError(f"unresolved SDK dependency: {log}")
+    failure = re.search(r"^.*(?:not found|undefined symbol:).*$", text, re.MULTILINE)
+    if status or failure:
+        detail = failure.group().strip() if failure else text.strip().split("\n", 1)[0]
+        message = f"unresolved SDK dependency: {log} (ldd -r exited {status})"
+        if detail:
+            message += f": {detail}"
+        raise BindingError(message, program, status, text)
     bindings = dict(re.findall(r"^\s*(\S+)\s+=>\s+(.+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE))
     for name, path in expected.items():
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
-            raise RunError(f"{program.name} did not resolve {name} to {path}; see {log}")
+            message = f"{program.name} did not resolve {name} to {path}; see {log}"
+            raise BindingError(message, program, status, text)
     return bindings
 
 

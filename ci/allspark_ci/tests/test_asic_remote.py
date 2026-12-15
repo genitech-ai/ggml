@@ -174,6 +174,8 @@ getpass.getpass(prompt)
             raise runner.Cancelled("interrupted")
         options["refresh"]()
         run = command[4]
+        if self.mode == "ldd":
+            return self.run_binding_failure(run, json.loads(command[6]))
         result = asic.make_result(self.manifest, run / "results/board")
         for case in result["cases"]:
             case["status"] = "PASS"
@@ -183,6 +185,30 @@ getpass.getpass(prompt)
         runner.publish(run / "results", result)
         runner.write_json(run / "results/board-terminal.json", {"exit_code": 0})
         return 255 if self.mode == "late-disconnect" else 0
+
+    def run_binding_failure(self, run, board):
+        # Exercise the board preflight and report transfer without executing an ARM binary.
+        board["runtime_lib_dir"] = str(self.root)
+        (run / "bin").mkdir()
+        (run / "bin/test-allspark").write_bytes(b"\x7fELF\x02\x01" + bytes(12) + b"\xb7\x00")
+        commands = {
+            "dmesg": "exit 0",
+            "getconf": "echo 'glibc 2.35'",
+            "ldd": """if [ "$1" = --version ]; then echo 'ldd 2.35'; exit; fi
+test "$1" = -r || exit 1
+echo 'libruntime.so => /usr/local/lib/libruntime.so (0x1000)'
+echo 'libc.so.6: version GLIBC_2.38 not found' >&2
+echo 'undefined symbol: missing_symbol' >&2
+exit 1""",
+        }
+        for name, command in commands.items():
+            tool = self.root / name
+            tool.write_text("#!/bin/sh\n" + command + "\n")
+            tool.chmod(0o755)
+        with patch.object(asic.platform, "machine", return_value="aarch64"), \
+                patch.object(asic.platform, "node", return_value=board["hostname"]), \
+                patch.object(asic, "exclusive_lock"), patch.object(asic, "check_device_idle"):
+            return asic.board_test(run, run, board, "p1a")
 
     def control(self, mode):
         (self.root / "gx815p-ci").mkdir(exist_ok=True)
@@ -214,8 +240,9 @@ esac
             self.manifest["unpacked_bytes"] = 1 << 60
         runner.write_json(self.root / "prepared.json", self.manifest)
         os.environ["ALLSPARK_PREPARED_SHA256"] = runner.digest(self.root / "prepared.json")
+        self.stdout = io.StringIO()
         with patch.object(asic_remote, "SSHTransport", return_value=self), \
-                patch.object(asic, "board_settings", return_value=self.board), redirect_stdout(io.StringIO()):
+                patch.object(asic, "board_settings", return_value=self.board), redirect_stdout(self.stdout):
             status = asic.control_test(args)
         self.assertTrue((self.root / "results/junit.xml").is_file())
         result = json.loads((self.root / "results/final-result.json").read_text())
@@ -223,6 +250,52 @@ esac
         lock = self.root / "gx815p-ci/.locks/p1a.lock"
         self.assertEqual(lock.is_dir(), mode in ("disconnect", "cancel"))
         return result
+
+    def test_board_binding_failure_reaches_jenkins(self):
+        result = self.control("ldd")
+        self.assertEqual(result["classification"], "INFRA_FAIL")
+        self.assertTrue(all(case["status"] == "NOT_RUN" for case in result["cases"]))
+        self.assertIn("GLIBC_2.38 not found", result["error"])
+        details = result["ldd"]
+        self.assertEqual(details["exit_code"], 1)
+        self.assertEqual(details["program"], "test-allspark")
+        self.assertEqual(details["libc_version"], "glibc 2.35")
+        self.assertEqual(details["ldd_version"], "ldd 2.35")
+        results = self.root / "results"
+        original = results / result["board_attempt"] / "test-allspark.ldd"
+        self.assertEqual(details["output"], original.read_text())
+        self.assertIn("libruntime.so =>", details["output"])
+        self.assertIn("undefined symbol: missing_symbol", details["output"])
+        archive = results / (result["attempt"] + ".ldd")
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o644)
+        for text in (self.stdout.getvalue(), (self.root / "console").read_text(), archive.read_text()):
+            self.assertIn(details["output"], text)
+            self.assertIn("LD_LIBRARY_PATH=" + details["library_path"], text)
+            self.assertNotIn("test-secret", text)
+
+    def test_missing_library_with_zero_status_still_fails(self):
+        program = self.root / "test-allspark"
+
+        def ldd(argv, cwd, env, output, stderr, timeout):
+            output.write("libop.so => not found\n")
+            return 0
+
+        with patch.object(runner, "check_elf"), patch.object(runner, "run_command", side_effect=ldd), \
+                self.assertRaisesRegex(runner.BindingError, "libop.so => not found") as error:
+            runner.check_bindings(program, self.root, {}, {})
+        self.assertEqual(error.exception.status, 0)
+
+    def test_unavailable_version_tools_preserve_ldd_timeout(self):
+        program = self.root / "test-allspark"
+        with patch.object(runner, "check_elf"), \
+                patch.object(runner, "run_command", side_effect=subprocess.TimeoutExpired("ldd", 60)), \
+                self.assertRaises(runner.BindingError) as error:
+            runner.check_bindings(program, self.root, {}, {})
+        with patch.object(asic, "command_output", side_effect=FileNotFoundError("missing tool")):
+            details = asic.binding_diagnostics(error.exception, {"LD_LIBRARY_PATH": "/lib"})
+        self.assertIsNone(details["exit_code"])
+        self.assertIn("timed out", str(error.exception))
+        self.assertIn("unavailable", details["libc_version"])
 
     def test_controller_collects_terminal_report_even_after_late_disconnect(self):
         for mode in ("pass", "late-disconnect"):

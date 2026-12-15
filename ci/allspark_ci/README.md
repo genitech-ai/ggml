@@ -144,6 +144,8 @@ A-core 在本轮共享目录的 `work/` 下解压、执行并清理临时文件�
 
 所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
 
+板端 `ldd -r` 检查失败时，先查看 Jenkins 控制台或 `test-console.log`。控制器在 `results/final-result.json` 的 `ldd` 字段中保留程序名、退出码、完整输出、动态库搜索路径及板端 ldd 和 glibc 版本，并在 `results/` 下写入 `attempt-*.ldd` 供 Jenkins 归档。版本工具不可用时，报告会保留原始依赖错误。
+
 ### 手动运行与分阶段执行
 
 在已独占分配的板上设置 `ALLSPARK_ASIC_BOARD`、两份密码文件路径和工具链路径，执行 `bash ci/allspark_ci/run_asic.sh`。手动执行不会向 Jenkins 申请资源。Build 需要 CMake 3.24+。通过 `bash ci/allspark_ci/run.sh config --target asic` 查看选包结果。`GX815P_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256` 可固定下载包摘要。
