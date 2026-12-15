@@ -136,12 +136,22 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_unary_op(dst)) {
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
+                case GGML_UNARY_OP_NEG:
+                    return ggml_allspark_neg(ctx, dst);
                 default:
                     GGML_LOG_ERROR("AllSpark: unsupported unary operation %s\n", ggml_op_desc(dst));
                     return false;
             }
         case GGML_OP_CLAMP:
             return ggml_allspark_clamp(ctx, dst);
+        case GGML_OP_SQRT:
+            return ggml_allspark_sqrt(ctx, dst);
+        case GGML_OP_SUM_ROWS:
+            return ggml_allspark_sum_rows(ctx, dst);
+        case GGML_OP_REPEAT:
+            return ggml_allspark_repeat(ctx, dst);
+        case GGML_OP_DUP:
+            return ggml_allspark_dup(ctx, dst);
         default:
             GGML_LOG_ERROR("AllSpark: unsupported operation %s\n", ggml_op_name(dst->op));
             return false;
@@ -968,10 +978,19 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return true;
 
         case GGML_OP_UNARY:
+            if (ggml_get_unary_op(op) == GGML_UNARY_OP_NEG) {
+                return ggml_allspark_supports_single(op);
+            }
+            [[fallthrough]];
         case GGML_OP_CLAMP: {
             ggml_allspark_unary_plan plan;
             return ggml_allspark_prepare_unary(op, plan);
         }
+        case GGML_OP_SQRT:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_REPEAT:
+        case GGML_OP_DUP:
+            return ggml_allspark_supports_single(op);
         case GGML_OP_DIV: {
             ggml_allspark_binary_plan plan;
             return ggml_allspark_prepare_binary(op, plan);
