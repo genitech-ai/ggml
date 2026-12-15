@@ -4,6 +4,54 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Checks metadata for a single-input ACLIB operation.
+ * Validates representable scalar types, shapes and strides without inspecting storage.
+ * @param dst Operation destination and source.
+ * @return True if the node can be represented and submitted.
+ */
+bool ggml_allspark_supports_single(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a NEG node using the backend stream.
+ * @param ctx Backend context owning stream and temporary pool.
+ * @param dst Destination and input tensor.
+ * @return True if successfully queued.
+ */
+bool ggml_allspark_neg(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a SQRT node using the backend stream.
+ * @param ctx Backend context owning stream and temporary pool.
+ * @param dst Destination and input tensor.
+ * @return True if successfully queued.
+ */
+bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a row sum with the last ACLIB axis retained.
+ * @param ctx Backend context owning stream and temporary pool.
+ * @param dst Destination and input tensor.
+ * @return True if successfully queued.
+ */
+bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a REPEAT node using reversed ggml axis order.
+ * @param ctx Backend context owning stream and temporary pool.
+ * @param dst Destination and input tensor.
+ * @return True if successfully queued.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a bit-preserving DUP into a contiguous destination.
+ * @param ctx Backend context owning stream and temporary pool.
+ * @param dst Destination and input tensor.
+ * @return True if successfully queued.
+ */
+bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,

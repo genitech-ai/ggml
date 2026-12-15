@@ -1,0 +1,17 @@
+#include "test-allspark-elementwise.h"
+
+int main() {
+    test_backends backends;
+    if (!backends.device || !backends.cpu) return 1;
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (bool padded : { false, true }) {
+            ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+            auto * input = padded ? padded_input(ctx.get(), type, 17, 3) : ggml_new_tensor_2d(ctx.get(), type, 17, 3);
+            if (!check_elementwise<allspark::aclib::NegOp>(backends, "neg", ctx.get(), ggml_neg(ctx.get(), input),
+                    { -3.5f, -1.f, 0.f, 1.f, 4.f })) return 1;
+        }
+    }
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 8);
+    return ggml_backend_supports_op(backends.device.get(), ggml_neg(ctx.get(), input)) ? 1 : 0;
+}
