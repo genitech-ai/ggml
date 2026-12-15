@@ -173,7 +173,10 @@ struct ggml_allspark_inflight_op {
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
                  std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
                  std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
-                 std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>> op;
+                 std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
+                 std::unique_ptr<allspark::aclib::NegOp>, std::unique_ptr<allspark::aclib::SqrtOp>,
+                 std::unique_ptr<allspark::aclib::SumOp>, std::unique_ptr<allspark::aclib::RepeatOp>,
+                 std::unique_ptr<allspark::aclib::ContiguousOp>> op;
 };
 
 /**
