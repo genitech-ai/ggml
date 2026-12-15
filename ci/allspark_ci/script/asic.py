@@ -20,7 +20,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import runner
-from asic_board_config import BOARD_LIBRARY, bind_board, board_settings
+from asic_board_config import BOARD_IDENTITY_SHELL, BOARD_LIBRARY, bind_board, board_settings, match_board_identity
 
 
 KERNELBUFFER_CONFIG = Path("/etc/config/art/async_copy_buffer_config.json")
@@ -32,36 +32,79 @@ DEVICE_FAILURE = re.compile(
 )
 
 # Run this trusted bootstrap before importing anything from the shared payload.
-BOARD_BOOTSTRAP = """
+# The A-core image is the same one PyTorch uses, so this stays on Python 3.8.
+BOARD_BOOTSTRAP = r"""
 import hashlib
 import json
+import os
 from pathlib import Path
 import runpy
-import shutil
 import sys
 import tarfile
 import tempfile
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        chunk = stream.read(1024 * 1024)
+        while chunk:
+            digest.update(chunk)
+            chunk = stream.read(1024 * 1024)
+    return digest.hexdigest()
+
+def extract_data(archive, root):
+    with tarfile.open(archive, "r:gz") as payload:
+        for member in payload.getmembers():
+            name = member.name
+            # Shared libraries in the ggml handoff use same-directory SONAME links.
+            local_link = (member.issym() and member.linkname not in ("", ".", "..")
+                          and "/" not in member.linkname)
+            if (not (member.isfile() or member.isdir() or local_link)
+                    or os.path.isabs(name) or ".." in name.split("/")):
+                raise SystemExit("ASIC payload member is not safe: " + name)
+        payload.extractall(root)
 
 run_dir = Path(sys.argv[1])
 descriptor = (run_dir / "prepared.json").read_bytes()
 if hashlib.sha256(descriptor).hexdigest() != sys.argv[2]:
     raise SystemExit("ASIC prepared.json checksum mismatch")
-with tempfile.TemporaryDirectory(prefix="ggml-asic-") as temporary:
+with tempfile.TemporaryDirectory(dir=str(run_dir / "work"), prefix="unpack-") as temporary:
     root = Path(temporary)
-    archive = root / "payload.tgz"
-    shutil.copyfile(run_dir / "payload.tgz", archive)
-    with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != json.loads(descriptor)["payload_sha256"]:
-            raise SystemExit("ASIC payload checksum mismatch")
-        stream.seek(0)
-        with tarfile.open(fileobj=stream, mode="r:gz") as payload:
-            payload.extractall(root, filter="data")
+    archive = run_dir / "payload.tgz"
+    recorded = json.loads(descriptor.decode("utf-8"))["payload_sha256"]
+    if sha256_file(str(archive)) != recorded:
+        raise SystemExit("ASIC payload checksum mismatch")
+    extract_data(str(archive), str(root))
     (root / "prepared.json").write_bytes(descriptor)
     control = root / "control"
     entry = control / "asic.py"
     sys.argv = [str(entry), "board", str(run_dir), str(root), sys.argv[3], sys.argv[4]]
     sys.path.insert(0, str(control))
     runpy.run_path(str(entry), run_name="__main__")
+"""
+
+# Same deployment proof as the PyTorch SVB board: the run directory is NFS, the
+# published files match, and the reason for a failure is printed.
+VERIFY_DEPLOYMENT = r"""
+set -eu
+fail() { printf 'board deployment check failed: %s\n' "$*" >&2; exit 72; }
+tries=0
+while ! { test -f "$1/prepared.json" && test -f "$1/payload.tgz" && test -d "$1/results" && test -d "$1/work"; }; do
+    test "$tries" -lt 5 || fail "published files not visible after 10s: $1"
+    sleep 2
+    tries=$((tries + 1))
+done
+cd "$1" || fail "missing board run: $1"
+fstype=$(findmnt -T . -n -o FSTYPE) || fail "cannot inspect mount: $1"
+case "$fstype" in nfs|nfs4) ;; *) fail "$1 is ${fstype:-unknown}, expected NFS" ;; esac
+test "$(findmnt -T . -n -o TARGET)" = "$2" || fail "NFS mount changed since preflight"
+test "$(findmnt -T . -n -o SOURCE)" = "$4" || fail "NFS source changed since preflight"
+test "$(findmnt -T work -n -o TARGET)" = "$2" || fail "work directory is not on the verified NFS mount"
+test -w work || fail "work directory is not writable"
+test -w results || fail "results directory is not writable"
+command -v python3 >/dev/null 2>&1 || fail "python3 is missing"
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 8) else 1)' || fail "python3 is older than 3.8"
+printf '%s' "$3" | sha256sum -c - || fail "artifact checksum mismatch"
 """
 
 
@@ -115,10 +158,10 @@ def print_toolchain(toolchain, build):
         print(f"sysroot\t{sysroot[1]}")
 
 
-def command_output(argv):
+def command_output(argv, timeout=30):
     # Bound diagnostics as well as tests. A stalled device must not hold the board indefinitely.
     with tempfile.TemporaryFile() as output:
-        rc = runner.run_command(argv, None, None, output, subprocess.STDOUT, 30)
+        rc = runner.run_command(argv, None, None, output, subprocess.STDOUT, timeout)
         output.seek(0)
         text = output.read().decode(errors="replace")
     if rc:
@@ -205,18 +248,31 @@ def board_env(board, payload):
     return env, {"libruntime.so": runtime / "libruntime.so", "libop.so": libraries / "libop.so"}
 
 
+def binding_diagnostics(error, env):
+    details = dict(program=error.program, exit_code=error.status, output=error.output,
+                   library_path=env["LD_LIBRARY_PATH"], preload=env.get("LD_PRELOAD", ""))
+    # Minimal board images may lack getconf or use an ldd without --version.
+    for key, command in (("ldd_version", ["ldd", "--version"]), ("libc_version", ["getconf", "GNU_LIBC_VERSION"])):
+        try:
+            details[key] = command_output(command, timeout=5).strip().split("\n", 1)[0]
+        except (OSError, runner.RunError, subprocess.TimeoutExpired) as failure:
+            details[key] = f"unavailable ({failure})"
+    return details
+
+
 def check_board_bindings(payload, cases, attempt, env, expected):
     runtime = expected["libruntime.so"].parent
     resolved = {}
     for case in cases:
         program = payload / "bin" / case["argv"][0]
-        bindings = runner.check_bindings(program, attempt, env, expected, arch="aarch64")
+        # Inventory dependencies without forcing lazy relocations in unused ACLib code.
+        bindings = runner.check_bindings(program, attempt, env, expected, arch="aarch64", relocations=False)
         for name, path in bindings.items():
             if name.startswith(("libjarvis.so", "libnxc2c-pcie.so")):
                 raise runner.RunError(f"unexpected ASIC dependency: {name}")
             if BOARD_LIBRARY.fullmatch(name):
                 path = Path(path).resolve(strict=True)
-                if not path.is_relative_to(runtime):
+                if runtime not in path.parents:
                     raise runner.RunError(f"{name} must come from {runtime}: {path}")
                 resolved[name] = path
     if not any(name.startswith("libnxmap.so") for name in resolved):
@@ -235,13 +291,21 @@ def check_library_baseline(resolved, baseline):
 
 
 def check_loaded_libraries(attempt, expected):
-    stderr = (attempt / "device-init.stderr.log").read_text(errors="replace")
-    mappings = {Path(path.strip()) for path in re.findall(r"calling init:[ \t]+([^\n]+)", stderr)}
+    mappings = set()
+    with (attempt / "device-init.maps").open(errors="replace") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6 and fields[5].startswith("/"):
+                mappings.add(Path(fields[5].rstrip()))
+    loaded = {}
     for name, path in expected.items():
-        candidates = {mapping.resolve() for mapping in mappings
-                      if re.fullmatch(rf"{re.escape(name)}(?:\..+)?", mapping.name) or mapping.resolve() == path.resolve()}
-        if candidates != {path.resolve()}:
-            raise runner.RunError(f"device-init did not load exactly {path}")
+        target = path.resolve(strict=True)
+        candidates = {mapping for mapping in mappings
+                      if mapping == target or re.fullmatch(rf"{re.escape(name)}(?:\..+)?", mapping.name)}
+        if candidates != {target}:
+            raise runner.RunError(f"device-init expected only {target}, mapped {sorted(map(str, candidates))}")
+        loaded[name] = str(target)
+    return loaded
 
 
 def check_device_idle(device):
@@ -276,10 +340,10 @@ def board_health(attempt, before, runtime_log):
 
 
 def make_result(manifest, attempt):
-    return {key: manifest[key] for key in ("target", "commit", "run_id", "arch")} | {
-        "attempt": attempt.name,
-        "cases": [dict(case, status="NOT_RUN") for case in manifest["cases"]],
-    }
+    result = {key: manifest[key] for key in ("target", "commit", "run_id", "arch")}
+    result["attempt"] = attempt.name
+    result["cases"] = [dict(case, status="NOT_RUN") for case in manifest["cases"]]
+    return result
 
 
 def board_test(run_dir, payload, board, board_id):
@@ -313,6 +377,12 @@ def board_test(run_dir, payload, board, board_id):
             raise runner.RunError("ASIC Test requires an AArch64 A-core")
         if command_output(["findmnt", "-T", str(results), "-n", "-o", "FSTYPE"]).strip() not in {"nfs", "nfs4"}:
             raise runner.RunError(f"ASIC results path is not on the configured NFS: {results}")
+        model = ""
+        try:
+            model = Path("/proc/device-tree/model").read_bytes().replace(b"\0", b"").decode("utf-8", "replace")
+        except OSError:
+            model = ""
+        match_board_identity(board_id, f"{platform.node()} {model}".strip())
         if platform.node() != board["hostname"]:
             raise runner.RunError(f"ASIC board identity changed after selecting {board_id}")
         if board.get("expected_model"):
@@ -325,7 +395,7 @@ def board_test(run_dir, payload, board, board_id):
                 raise runner.Cancelled("ASIC run cancelled before preflight")
             device = Path(board["npu_device"])
             check_device_idle(device)
-            env, expected = board_env(board, payload)
+            check_env, expected = board_env(board, payload)
             before = command_output(["dmesg", "--color=never"])
             runtime_log = Path(board["runtime_log"]) if "runtime_log" in board else None
             if runtime_log:
@@ -335,7 +405,7 @@ def board_test(run_dir, payload, board, board_id):
             result["board_environment"] = {
                 "arch": platform.machine(), "kernel": platform.release(),
                 "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-                "libraries": check_board_bindings(payload, cases, attempt, env, expected),
+                "libraries": check_board_bindings(payload, cases, attempt, check_env, expected),
             }
             runner.write_json(attempt / "board-environment.json", result["board_environment"])
             check_library_baseline(result["board_environment"]["libraries"], board.get("runtime_sha256", {}))
@@ -347,9 +417,11 @@ def board_test(run_dir, payload, board, board_id):
             if critical:
                 raise runner.RunError(f"board preflight detected a device failure: {critical}")
 
+            # Preload only in test processes. The ldd shell would initialize the Runtime too.
+            test_env = dict(check_env, LD_PRELOAD=str(expected["libruntime.so"]))
             for case in result["cases"]:
                 init = case["id"] == "device-init"
-                case_env = dict(env, LD_DEBUG="libs") if init else env
+                case_env = dict(test_env, GGML_ALLSPARK_DUMP_MAPS="1") if init else test_env
                 try:
                     runner.run_case(case, payload / "bin" / case["argv"][0], attempt, case_env, "asic")
                 except runner.Cancelled:
@@ -367,7 +439,7 @@ def board_test(run_dir, payload, board, board_id):
                     if case["status"] != "PASS":
                         result["blocked_reason"] = "device initialization failed"
                         break
-                    check_loaded_libraries(attempt, expected)
+                    result["loaded_libraries"] = check_loaded_libraries(attempt, expected)
             check_device_idle(device)
             if not all(case["status"] == "PASS" for case in result["cases"]):
                 result.update(classification="TEST_FAIL", exit_code=1)
@@ -377,6 +449,8 @@ def board_test(run_dir, payload, board, board_id):
         result.update(classification="CANCELLED", exit_code=130, error=str(error))
     except (runner.RunError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         result.update(classification="INFRA_FAIL", exit_code=2, error=str(error))
+        if isinstance(error, runner.BindingError):
+            result["ldd"] = binding_diagnostics(error, check_env)
     finally:
         stop.set()
         watcher.join()
@@ -417,6 +491,13 @@ def collect(remote, host_run, attempt, manifest, board_id):
                    for case, expected in zip(cases, manifest["cases"]))
             or (result["exit_code"] == 0 and any(case.get("status") != "PASS" for case in cases))):
         raise runner.RunError("ASIC result does not match the frozen test plan")
+    if "ldd" in result:
+        details = result["ldd"]
+        fields = ("program", "output", "library_path", "preload", "ldd_version", "libc_version")
+        if (code != 2 or not isinstance(details, dict) or any(not isinstance(details.get(k), str) for k in fields)
+                or details["program"] not in {case["argv"][0] for case in cases}
+                or (details.get("exit_code") is not None and type(details["exit_code"]) is not int)):
+            raise runner.RunError("invalid ASIC ldd diagnostics")
     if not (reports / "junit.xml").is_file():
         raise runner.RunError("ASIC board terminal report has no JUnit")
     result["board_attempt"] = str(Path(attempt.name) / "results" / result["attempt"])
@@ -424,32 +505,122 @@ def collect(remote, host_run, attempt, manifest, board_id):
     return result
 
 
-def deploy(remote, run_dir, host_run, board_run, board, manifest, digest):
+def probe_nfs(remote, board, pending, required):
+    token = uuid.uuid4().hex
+    probe = Path(__file__).with_name("asic_nfs.py").read_text()
+    prepare = """
+set -eu
+umask 022
+mkdir -p -- "$1"
+mkdir -- "$2"
+mkdir -m 1777 -- "$2/results" "$2/work"
+printf %s "$3" > "$2/probe"
+"""
+    if remote.run_host(["sh", "-c", prepare, "sh", pending.parent, pending, token]):
+        raise runner.RunError(remote.failure("cannot prepare ASIC NFS probe"))
+    try:
+        command = ["python3", "-B", "-c", probe, board["board_runs_root"], pending.parent, pending.name,
+                   token, board.get("mount_point", ""), board.get("nfs_source") or "", str(required),
+                   board.get("fallback_mount_point") or ""]
+        output = remote.run_board(command, capture=True, timeout=90)
+        info = json.loads(output)
+        if not isinstance(info, dict) or not all(isinstance(info.get(key), str) for key in ("root", "mount", "source")):
+            raise runner.RunError("invalid ASIC NFS probe response")
+        root = Path(info["root"])
+        mount = Path(info["mount"])
+        if not mount.is_absolute() or ".." in root.parts or not (root == mount or mount in root.parents):
+            raise runner.RunError("invalid ASIC NFS probe path")
+        verify = """
+set -eu
+tries=0
+while ! test -f "$1/results/probe.reply"; do
+    test "$tries" -lt 5 || exit 72
+    sleep 2
+    tries=$((tries + 1))
+done
+cmp -s "$1/probe" "$1/results/probe.reply"
+"""
+        if remote.run_host(["sh", "-c", verify, "sh", pending]):
+            raise runner.RunError(remote.failure("ASIC NFS writeback missing or mismatched"))
+        print(f"[ASIC] NFS verified: mount={mount} source={info['source']} root={root} attempt={info.get('attempt', 1)}",
+              flush=True)
+        return root, mount, info["source"]
+    finally:
+        if remote.run_host(["rm", "-f", "--", pending / "probe", pending / "results/probe.reply"]):
+            raise runner.RunError(remote.failure("cannot clean up ASIC NFS probe"))
+
+
+def deploy(remote, run_dir, host_run, board, manifest, digest):
+    unpacked = manifest.get("unpacked_bytes")
+    if type(unpacked) is not int or unpacked < 1:
+        raise runner.RunError("ASIC handoff lacks unpacked size; rebuild with the current checkout")
+    required = (run_dir / "payload.tgz").stat().st_size + unpacked + 128 * 1024 * 1024
     pending = host_run.with_name(f".{host_run.name}.incoming")
-    if remote.run_host(["mkdir", "-p", "--", host_run.parent]) or remote.run_host(["mkdir", "--", pending]):
-        raise runner.RunError("cannot create ASIC staging directory")
-    if remote.run_host(["mkdir", "-m", "2775", "--", pending / "results"]):
-        raise runner.RunError("cannot create ASIC results directory")
+    if board.get("nfs_source"):
+        print(f"[ASIC] Checking NFS {board['nfs_source']} on {board['mount_point']}, need {required} bytes", flush=True)
+    else:
+        print(f"[ASIC] Checking existing NFS mounts, need {required} bytes", flush=True)
+    root, mount, source = probe_nfs(remote, board, pending, required)
+    board_run = root / host_run.name
+    print("[ASIC] Uploading prepared.json and payload.tgz", flush=True)
     for name in ("prepared.json", "payload.tgz"):
         remote.upload(run_dir / name, pending / name)
     hashes = f"{digest}  prepared.json\n{manifest['payload_sha256']}  payload.tgz\n"
-    publish = 'cd "$1" && printf "%s" "$2" | sha256sum -c - && mv -T -- "$1" "$3"'
-    if remote.run_host(["sh", "-c", publish, "sh", pending, hashes, host_run], timeout=600):
-        raise runner.RunError("ASIC upload checksum or publication failed")
-    # Confirm the board sees this exact deployment before starting any payload code.
-    verify = """
+    publish = """
 set -eu
 cd "$1"
-case "$(findmnt -T . -n -o FSTYPE)" in nfs|nfs4) ;; *) exit 72 ;; esac
-if [ -n "$2" ]; then
-    test "$(findmnt -T . -n -o TARGET)" = "$2"
-fi
-test -w results
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' || { echo "ASIC requires Python 3.12+" >&2; exit 72; }
-printf "%s" "$3" | sha256sum -c -
+printf "%s" "$2" | sha256sum -c -
+chmod 644 prepared.json payload.tgz
+mv -T -- "$1" "$3"
 """
-    if remote.run_board(["sh", "-c", verify, "sh", board_run, board.get("mount_point", ""), hashes], timeout=600):
-        raise runner.RunError("ASIC board cannot verify NFS deployment")
+    if remote.run_host(["sh", "-c", publish, "sh", pending, hashes, host_run], timeout=600):
+        raise runner.RunError(remote.failure("ASIC upload checksum or publication failed"))
+    command = ["sh", "-c", VERIFY_DEPLOYMENT, "sh", board_run, mount, hashes, source]
+    if remote.run_board(command, timeout=600):
+        raise runner.RunError(remote.failure("ASIC board cannot verify NFS deployment"))
+    return board_run
+
+
+def cleanup_deployment(remote, host_run):
+    # Keep published reports. Only remove this run's archives and empty staging directories.
+    if not re.fullmatch(r"ggml-[0-9a-f]{32}", host_run.name):
+        raise runner.RunError("invalid ASIC cleanup directory")
+    pending = host_run.with_name(f".{host_run.name}.incoming")
+    command = """
+set -eu
+for run in "$1" "$2"; do
+    test -d "$run" || continue
+    test ! -L "$run" || exit 1
+    rm -f -- "$run/payload.tgz" "$run/reports.tar"
+    if test -d "$run/work"; then rmdir -- "$run/work"; fi
+    if test ! -f "$run/results/board-terminal.json"; then
+        rm -f -- "$run/prepared.json"
+        if test -d "$run/results"; then rmdir -- "$run/results"; fi
+        rmdir -- "$run"
+    fi
+done
+"""
+    if remote.run_host(["sh", "-c", command, "sh", pending, host_run]):
+        raise runner.RunError(remote.failure(f"cannot clean up ASIC deployment {host_run}"))
+
+
+def report_bindings(attempt, console, details):
+    # Jenkins may not be able to traverse the container user's private attempt directory.
+    log = attempt.parent / f"{attempt.name}.ldd"
+    status = "no exit code" if details.get("exit_code") is None else f"exit {details['exit_code']}"
+    text = (f"[ASIC] ldd {details['program']} ({status})\n"
+            f"[ASIC] ldd --version: {details['ldd_version']}\n"
+            f"[ASIC] getconf GNU_LIBC_VERSION: {details['libc_version']}\n"
+            f"[ASIC] LD_PRELOAD={details['preload'] or '<unset>'}\n"
+            f"[ASIC] LD_LIBRARY_PATH={details['library_path']}\n"
+            f"{details['output']}")
+    print(text, flush=True)
+    try:
+        console.write((text + "\n").encode())
+        runner.write_atomic(log, text.encode())
+        log.chmod(0o644)
+    except OSError as error:
+        print(f"[ASIC] Could not save ldd diagnostics: {error}", flush=True)
 
 
 def control_test(args):
@@ -475,27 +646,31 @@ def control_test(args):
                                 payload_sha256=manifest["payload_sha256"])
                 board = board_settings(os.environ.get("ALLSPARK_ASIC_CONFIG"), board_id)
                 remote = SSHTransport(board, console)
-                hostname = remote.run_board(["hostname"], capture=True)
-                locks = bind_board(board, board_id, hostname)
+                identity = remote.run_board(["sh", "-c", BOARD_IDENTITY_SHELL], capture=True)
+                locks = bind_board(board, board_id, identity)
                 remote_name = f"ggml-{uuid.uuid4().hex}"
                 host_run = Path(board["host_runs_root"]) / remote_name
-                board_run = Path(board["board_runs_root"]) / remote_name
                 lease = BoardLease(remote, locks, board_id, remote_name)
                 fallback["remote_run"] = str(host_run)
-                unconfirmed = False
+                launched = collected = unconfirmed = False
                 lease.update("acquire")
                 try:
-                    deploy(remote, args.run_dir, host_run, board_run, board, manifest, args.manifest_sha256)
+                    board_run = deploy(remote, args.run_dir, host_run, board, manifest, args.manifest_sha256)
+                    fallback["board_run"] = str(board_run)
+                    print("[ASIC] Deployment verified, starting board tests "
+                          f"(kernelbuffer policy: {board['kernelbuffer_policy']})", flush=True)
                     lease.update("refresh")
                     timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
                     command = ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run, args.manifest_sha256,
                                json.dumps(board), board_id]
-                    unconfirmed = True
+                    launched = unconfirmed = True
                     rc = remote.run_board(command, timeout=timeout, refresh=lambda: lease.update("refresh"))
                     unconfirmed = rc == 255
                     result = collect(remote, host_run, attempt, manifest, board_id)
                     unconfirmed = False
+                    collected = True
                     result["remote_run"] = str(host_run)
+                    result["board_run"] = str(board_run)
                     if rc != result["exit_code"] and rc != 255:
                         raise runner.RunError(f"ASIC SSH status {rc} disagrees with board report")
                 finally:
@@ -507,7 +682,13 @@ def control_test(args):
                             pass
                         print(f"ASIC board {board_id} state unconfirmed, retained lock for {remote_name}", flush=True)
                     else:
-                        lease.update("release")
+                        try:
+                            if not launched or collected:
+                                cleanup_deployment(remote, host_run)
+                            else:
+                                print(f"[ASIC] Retained uncollected results in {host_run}", flush=True)
+                        finally:
+                            lease.update("release")
             except (runner.Cancelled, subprocess.TimeoutExpired) as error:
                 cancelled = isinstance(error, runner.Cancelled)
                 result = fallback | {"classification": "CANCELLED" if cancelled else "INFRA_FAIL",
@@ -516,6 +697,18 @@ def control_test(args):
                 result = fallback | {"classification": "INFRA_FAIL", "exit_code": 2,
                                      "error": str(error), "run_complete": False}
             runner.publish(results, result)
+            if "ldd" in result:
+                report_bindings(attempt, console, result["ldd"])
+            if "board_preflight" in result:
+                preflight = result["board_preflight"]
+                updated = ", ".join(preflight["updated_profiles"]) or "none"
+                print(f"[ASIC] Kernel buffer verified: {preflight['after_mib']} MiB, updated profiles: {updated}",
+                      flush=True)
+            if "loaded_libraries" in result:
+                print(f"[ASIC] device-init mapped {result['loaded_libraries']}", flush=True)
+            for case in result["cases"]:
+                if case.get("exit_code") == 127:
+                    print(f"[ASIC] {case['id']}: {case.get('message', 'process exited 127')}", flush=True)
         print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
         print(f"ASIC console: {args.console}", flush=True)
         return result["exit_code"]

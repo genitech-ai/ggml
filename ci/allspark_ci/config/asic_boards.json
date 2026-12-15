@@ -1,5 +1,8 @@
 {
     "p1a": {
+        "jenkins_resource": "asic-37.202_p1a",
+        "dedicated": true,
+        "kernelbuffer_policy": "apply",
         "host": "10.116.37.202",
         "host_port": 1000,
         "host_user": "jenkins",
@@ -7,16 +10,23 @@
         "board_port": 22,
         "board_user": "root",
         "host_nfs_root": "/home/jenkins/nfs",
-        "mount_point": "/mnt_nfs"
+        "nfs_source": "192.168.1.100:/home/jenkins/nfs",
+        "mount_point": "/mnt_nfs",
+        "fallback_mount_point": "/mnt/ggml-asic-nfs"
     },
     "p1b": {
-        "host": "10.116.89.160",
+        "jenkins_resource": "asic-37.202_p1b",
+        "dedicated": true,
+        "kernelbuffer_policy": "apply",
+        "host": "10.116.37.202",
         "host_port": 1000,
         "host_user": "jenkins",
         "board": "192.168.1.20",
         "board_port": 22,
         "board_user": "root",
         "host_nfs_root": "/home/jenkins/nfs",
-        "mount_point": "/mnt_nfs"
+        "nfs_source": "192.168.1.100:/home/jenkins/nfs",
+        "mount_point": "/mnt_nfs",
+        "fallback_mount_point": "/mnt/ggml-asic-nfs"
     }
 }

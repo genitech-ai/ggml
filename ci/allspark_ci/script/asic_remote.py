@@ -4,10 +4,25 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import time
 
 import runner
+
+
+def command_result(output):
+    # Password prompts and known-host warnings share the SSH session with the
+    # command output. The board check needs the identity line by itself.
+    lines = []
+    for raw in output.replace("\r\n", "\n").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("Warning:") or line.lower().endswith("password:"):
+            continue
+        lines.append(line)
+    if not lines:
+        raise runner.RunError("ASIC board probe returned no output")
+    return lines[-1]
 
 
 def password(endpoint):
@@ -28,6 +43,7 @@ class SSHTransport:
         self.destination = {}
         self.options = {}
         self.passwords = {}
+        self.last_output = ""
         for endpoint in ("host", "board"):
             options = ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
             if self.alias:
@@ -83,15 +99,24 @@ class SSHTransport:
                     output = output.replace(value, "***")
                 self.console.write(output.encode())
                 self.console.flush()
+            self.last_output = output
             if capture:
                 if status:
-                    raise runner.RunError(f"ASIC board probe failed with status {status}")
-                return output.strip()
+                    raise runner.RunError(self.failure(f"ASIC board probe failed with status {status}"))
+                return command_result(output)
             return status
         except pexpect.ExceptionPexpect:
             raise runner.RunError(f"ASIC {argv[0]} session failed") from None
         finally:
             child.close(force=True)
+
+    def failure(self, message):
+        detail = (self.last_output or "").strip()
+        if len(detail) > 2000:
+            detail = detail[-2000:]
+        if detail:
+            return f"{message}: {detail}"
+        return message
 
     def run_host(self, command, timeout=60):
         argv = ["ssh", "-T", *self.options["host"], self.destination["host"], shlex.join(map(str, command))]
@@ -105,15 +130,20 @@ class SSHTransport:
         argv = ["ssh", "-tt", *self.options["host"], self.destination["host"], "exec " + shlex.join(argv)]
         return self._run(argv, ["host", "board"], timeout, capture, refresh)
 
+    def _transfer(self, argv, timeout, failure):
+        # OpenSSH scp executes /usr/bin/ssh directly. -S keeps the PATH ssh, including
+        # the Jenkins password wrapper that /usr/bin/ssh does not see.
+        argv = ["scp", "-q", "-S", shutil.which("ssh") or "ssh", *argv]
+        if self._run(argv, ["host"], timeout):
+            raise runner.RunError(self.failure(failure))
+
     def upload(self, source, target):
-        argv = ["scp", "-q", *self.options["host"], "--", str(source), f"{self.destination['host']}:{target}"]
-        if self._run(argv, ["host"], 3600):
-            raise runner.RunError(f"ASIC upload failed for {source.name}")
+        self._transfer([*self.options["host"], "--", str(source), f"{self.destination['host']}:{target}"],
+                       3600, f"ASIC upload failed for {source.name}")
 
     def download(self, source, target):
-        argv = ["scp", "-q", *self.options["host"], "--", f"{self.destination['host']}:{source}", str(target)]
-        if self._run(argv, ["host"], 600):
-            raise runner.RunError("could not fetch ASIC results from the upper host")
+        self._transfer([*self.options["host"], "--", f"{self.destination['host']}:{source}", str(target)],
+                       600, "could not fetch ASIC results from the upper host")
 
 
 # The shared controller serializes holder updates across jobs with this guard.

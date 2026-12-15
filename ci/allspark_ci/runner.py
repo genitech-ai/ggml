@@ -32,6 +32,14 @@ class RunError(Exception):
     pass
 
 
+class BindingError(RunError):
+    def __init__(self, message, program, status, output):
+        super().__init__(message)
+        self.program = program.name
+        self.status = status
+        self.output = output
+
+
 class Cancelled(Exception):
     pass
 
@@ -117,6 +125,7 @@ def prepare(args):
     }
     if args.target == "asic":
         manifest["arch"] = arch
+        manifest["unpacked_bytes"] = sum(member.size for member in payload.members if member.isfile())
     write_json(args.run_dir / "prepared.json", manifest)
     print(f"PREPARED {args.target} {args.commit} {args.run_id}", flush=True)
 
@@ -205,19 +214,31 @@ def runtime_environment(args, payload):
     return env, expected
 
 
-def check_bindings(program, attempt, env, expected, arch="x86_64"):
+def check_bindings(program, attempt, env, expected, arch="x86_64", *, relocations=True):
+    command = ["ldd", "-r"] if relocations else ["ldd"]
+    label = " ".join(command)
     check_elf(program, arch)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
-        status = run_command(["ldd", "-r", program], attempt, env, output, subprocess.STDOUT, 60)
+        try:
+            status = run_command([*command, program], attempt, env, output, subprocess.STDOUT, 60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BindingError(f"{label} failed for {program.name}: {error}", program, None,
+                               log.read_text(errors="replace")) from error
     text = log.read_text(errors="replace")
-    if status or re.search(r"not found|undefined symbol:", text):
-        raise RunError(f"unresolved SDK dependency: {log}")
+    failure = re.search(r"^.*(?:not found|undefined symbol:).*$", text, re.MULTILINE)
+    if status or failure:
+        detail = failure.group().strip() if failure else text.strip().split("\n", 1)[0]
+        message = f"unresolved SDK dependency: {log} ({label} exited {status})"
+        if detail:
+            message += f": {detail}"
+        raise BindingError(message, program, status, text)
     bindings = dict(re.findall(r"^\s*(\S+)\s+=>\s+(.+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE))
     for name, path in expected.items():
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
-            raise RunError(f"{program.name} did not resolve {name} to {path}; see {log}")
+            message = f"{program.name} did not resolve {name} to {path}; see {log}"
+            raise BindingError(message, program, status, text)
     return bindings
 
 
@@ -240,7 +261,14 @@ def run_case(case, program, attempt, env, target):
         with log.open("w") as output, log.with_suffix(".stderr.log").open("w") as errors:
             status = run_command([program, *case["argv"][1:]], attempt, env, output, errors, case["timeout_sec"])
         if status:
-            case.update(status="TEST_FAIL", exit_code=status, message=f"process exited {status}")
+            message = f"process exited {status}"
+            if target == "asic" and status == 127:
+                with log.with_suffix(".stderr.log").open(errors="replace") as stream:
+                    for line in stream:
+                        if "symbol lookup error:" in line or "error while loading shared libraries:" in line:
+                            message += f": {line.strip()}"
+                            break
+            case.update(status="TEST_FAIL", exit_code=status, message=message)
             return
         if target in {"infer", "asic"}:
             for path in (log, log.with_suffix(".stderr.log")):

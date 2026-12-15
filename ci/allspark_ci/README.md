@@ -125,15 +125,33 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 | `GX815P_BOARD_POOL` | 与 PyTorch 共用的 Lockable Resources 标签，默认 `asic-37.202` |
 | `GX815P_HOST_CREDENTIAL_ID` | PyTorch 上位机 Secret File 的 Jenkins 凭据 ID |
 | `GX815P_BOARD_CREDENTIAL_ID` | PyTorch A-core Secret File 的 Jenkins 凭据 ID |
-| `GX815P_KERNELBUFFER_POLICY` | 默认 `check`，获准管理的 CI 板设置为 `apply` |
+| `GX815P_KERNELBUFFER_POLICY` | 受管 P1A、P1B 默认 `apply`，可设为 `check` 仅检查。自定义站点默认 `check` |
 
 作业参数 `GX815P_BOARD_SELECTION` 默认 `auto`，也可指定 `p1a` 或 `p1b`。资源名为 `<池标签>_<板卡 ID>`。Pipeline 取得锁后从资源名提取 `ALLSPARK_ASIC_BOARD`，仅在 Test 阶段绑定 `GX815P_HOST_PASSWORD_FILE` 和 `GX815P_BOARD_PASSWORD_FILE`。两份文件各含一行密码。只在受信任的 checkout 上使用板卡凭据。
 
-默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、SCP 和 Python `pexpect`。上位机需支持 SSH、SCP、`flock`、`tar`、`sha256sum`，并能访问对应 A-core。两跳 SSH 接受首次连接的主机密钥，拒绝密钥变更。A-core 需具备 Python 3.12+、`findmnt`、`sha256sum`、`ldd`、`fuser`，允许访问 NPU 和读取 `dmesg`。
+默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、SCP 和 Python `pexpect`。上位机需支持 SSH、SCP、`flock`、`cmp`、`tar`、`sha256sum`，并能访问对应 A-core。两跳 SSH 接受首次连接的主机密钥，拒绝密钥变更。A-core 需具备 Python 3.8 或更高版本、支持 JSON 输出的 `findmnt`、`sha256sum`、`ldd`、`fuser`，允许访问 NPU 和读取 `dmesg`。这与 PyTorch 使用的板端系统 Python 相同。
 
-上位机的 `/home/jenkins/nfs/ggml-asic/runs` 和板端的 `/mnt_nfs/ggml-asic/runs` 需指向同一可写共享目录。CI 从板端主机名 `<平台>-<站点>-<板卡 ID>` 核对分配结果，使用现有 PyTorch 上位机锁目录和板端设备锁。部署后检查 NFS 挂载点、结果目录写权限和两个制品的 SHA-256。上位机只续租和释放本轮持有的锁。
+CI 根据主机名和设备树型号核对板卡 ID，并与 PyTorch 共用板端设备锁。上位机只续租和释放本轮持有的锁。
 
-所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，失败时恢复备份，成功后保留 256 MiB。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
+### NFS 部署预检
+
+默认配置将上位机的 `/home/jenkins/nfs` 映射到 A-core 的 `/mnt_nfs`。Jenkins 只提供 SSH 别名和两端运行目录时，若两个目录相对默认根目录的路径相同，则沿用该板卡的 `nfs_source`、`mount_point` 和 `fallback_mount_point`。其他站点可在板卡配置中指定这些字段，设置 `"nfs_source": null` 则只探测现有 NFS 挂载。
+
+获取板卡锁后，CI 优先复用同一来源的 NFS 或 NFS4 挂载。缺少挂载时，A-core 默认将 `192.168.1.100:/home/jenkins/nfs` 挂到 `/mnt_nfs`。如果该目录未挂载且非空，CI 保留原有文件，改用独立目录 `/mnt/ggml-asic-nfs`。两个目录均非空时停止部署。将 `fallback_mount_point` 设为 `null` 可禁用备用目录。
+
+板端需安装 NFS 客户端并允许执行 `mount -t nfs -o nolock`，超时为 30 秒。CI 拒绝覆盖其他挂载、沿符号链接挂载或在其他 NFS 共享中创建挂载点。日志中的 `[ASIC] NFS verified` 显示实际挂载点、来源和运行根目录。任务结束后保留挂载供下次复用。
+
+上位机写入随机标记，A-core 必须找到唯一匹配的共享目录并回写标记。上传前检查 NFS 执行权限和可用空间，至少需要压缩包大小、Build 记录的解压文件总大小及 128 MiB 日志余量。发布后再次校验挂载点、来源及 SHA-256。标记和制品首次不可见时，每 2 秒重试一次，最多重试 5 次。
+
+A-core 在本轮共享目录的 `work/` 下解压、执行并清理临时文件，板端 `/tmp` 无需容纳测试包。上位机回收并校验报告后清理压缩包，保留 `results/`。回收失败时保留现场，远端执行状态不确定时保留租约并请求取消。排查时查看 `test-console.log` 和 `results/final-result.json` 中的 `remote_run`、`board_run`，可在板端运行 `findmnt -rn -t nfs,nfs4 -o TARGET,SOURCE,FSTYPE` 核实实际挂载。
+
+受管 P1A 和 P1B 与 PyTorch 一致，默认使用 `apply`。对于 Jenkins 生成的 `out/asic-boards.json`，仅当资源名、两跳 SSH 别名、挂载点和共享目录映射均匹配受管板卡，且未指定 `dedicated` 时，才将模板中的 `check` 替换为仓库策略。`GX815P_KERNELBUFFER_POLICY=check` 始终优先。
+
+所有 profile 的 `kernelbuffer_size` 都需为 256 MiB。`apply` 在持锁、设备空闲且库检查通过后备份原文件，原子更新并回读，写入或回读失败时恢复备份，更新成功后保留 256 MiB。原文件保存在本轮板端报告的 `kernelbuffer.before.json` 中，`final-result.json` 的 `board_preflight` 记录原值和更新列表。外部站点通过 `ALLSPARK_ASIC_CONFIG` 覆盖拓扑时，只有显式设置 `"dedicated": true` 才允许写入。仍支持旧站点的 `host_ssh`、`board_ssh`、`host_runs_root`、`board_runs_root` 和预配置 SSH 认证。可用 `expected_model` 精确校验设备树型号，也可按需设置 `profile_env`、`runtime_log` 和 `runtime_sha256`。
+
+板端仅在执行测试程序时通过 `LD_PRELOAD` 显式加载 `runtime_lib_dir` 下的 `libruntime.so`，默认为 `/usr/local/lib/libruntime.so`。ASIC 预检保留相同的 `LD_LIBRARY_PATH`，运行 `ldd` 时不设置 `LD_PRELOAD`，避免启动检查工具时初始化 Runtime。`device-init` 在初始化后读取自身的 `/proc/self/maps`，确认只加载了指定的板端 Runtime 和本轮测试包中的 `libop.so`。实际路径保存在 `results/final-result.json` 的 `loaded_libraries` 字段中。若测试调用了缺失的符号，进程仍会失败。
+
+板端 `ldd` 检查失败时，先查看 Jenkins 控制台或 `test-console.log`。控制器在 `results/final-result.json` 的 `ldd` 字段中保留程序名、退出码、完整输出、预加载库、动态库搜索路径及板端 ldd 和 glibc 版本，并在 `results/` 下写入 `attempt-*.ldd` 供 Jenkins 归档。版本工具不可用时，报告会保留原始依赖错误。
 
 ### 手动运行与分阶段执行
 
