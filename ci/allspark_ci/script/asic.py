@@ -243,6 +243,7 @@ def board_env(board, payload):
         }:
             env.pop(key)
     env["LD_LIBRARY_PATH"] = os.pathsep.join(map(str, (runtime, libraries)))
+    env["LD_PRELOAD"] = str(runtime / "libruntime.so")
     if board.get("profile_env"):
         env["RUNTIME_ASYNC_COPY_BUFFER_CONFIG_PROFILE"] = board["profile_env"]
     return env, {"libruntime.so": runtime / "libruntime.so", "libop.so": libraries / "libop.so"}
@@ -250,7 +251,7 @@ def board_env(board, payload):
 
 def binding_diagnostics(error, env):
     details = dict(program=error.program, exit_code=error.status, output=error.output,
-                   library_path=env["LD_LIBRARY_PATH"])
+                   library_path=env["LD_LIBRARY_PATH"], preload=env.get("LD_PRELOAD", ""))
     # Minimal board images may lack getconf or use an ldd without --version.
     for key, command in (("ldd_version", ["ldd", "--version"]), ("libc_version", ["getconf", "GNU_LIBC_VERSION"])):
         try:
@@ -265,7 +266,8 @@ def check_board_bindings(payload, cases, attempt, env, expected):
     resolved = {}
     for case in cases:
         program = payload / "bin" / case["argv"][0]
-        bindings = runner.check_bindings(program, attempt, env, expected, arch="aarch64")
+        # Inventory dependencies without forcing lazy relocations in unused ACLib code.
+        bindings = runner.check_bindings(program, attempt, env, expected, arch="aarch64", relocations=False)
         for name, path in bindings.items():
             if name.startswith(("libjarvis.so", "libnxc2c-pcie.so")):
                 raise runner.RunError(f"unexpected ASIC dependency: {name}")
@@ -290,13 +292,21 @@ def check_library_baseline(resolved, baseline):
 
 
 def check_loaded_libraries(attempt, expected):
-    stderr = (attempt / "device-init.stderr.log").read_text(errors="replace")
-    mappings = {Path(path.strip()) for path in re.findall(r"calling init:[ \t]+([^\n]+)", stderr)}
+    mappings = set()
+    with (attempt / "device-init.maps").open(errors="replace") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6 and fields[5].startswith("/"):
+                mappings.add(Path(fields[5].rstrip()))
+    loaded = {}
     for name, path in expected.items():
-        candidates = {mapping.resolve() for mapping in mappings
-                      if re.fullmatch(rf"{re.escape(name)}(?:\..+)?", mapping.name) or mapping.resolve() == path.resolve()}
-        if candidates != {path.resolve()}:
-            raise runner.RunError(f"device-init did not load exactly {path}")
+        target = path.resolve(strict=True)
+        candidates = {mapping for mapping in mappings
+                      if mapping == target or re.fullmatch(rf"{re.escape(name)}(?:\..+)?", mapping.name)}
+        if candidates != {target}:
+            raise runner.RunError(f"device-init expected only {target}, mapped {sorted(map(str, candidates))}")
+        loaded[name] = str(target)
+    return loaded
 
 
 def check_device_idle(device):
@@ -410,7 +420,7 @@ def board_test(run_dir, payload, board, board_id):
 
             for case in result["cases"]:
                 init = case["id"] == "device-init"
-                case_env = dict(env, LD_DEBUG="libs") if init else env
+                case_env = dict(env, GGML_ALLSPARK_DUMP_MAPS="1") if init else env
                 try:
                     runner.run_case(case, payload / "bin" / case["argv"][0], attempt, case_env, "asic")
                 except runner.Cancelled:
@@ -428,7 +438,7 @@ def board_test(run_dir, payload, board, board_id):
                     if case["status"] != "PASS":
                         result["blocked_reason"] = "device initialization failed"
                         break
-                    check_loaded_libraries(attempt, expected)
+                    result["loaded_libraries"] = check_loaded_libraries(attempt, expected)
             check_device_idle(device)
             if not all(case["status"] == "PASS" for case in result["cases"]):
                 result.update(classification="TEST_FAIL", exit_code=1)
@@ -482,7 +492,7 @@ def collect(remote, host_run, attempt, manifest, board_id):
         raise runner.RunError("ASIC result does not match the frozen test plan")
     if "ldd" in result:
         details = result["ldd"]
-        fields = ("program", "output", "library_path", "ldd_version", "libc_version")
+        fields = ("program", "output", "library_path", "preload", "ldd_version", "libc_version")
         if (code != 2 or not isinstance(details, dict) or any(not isinstance(details.get(k), str) for k in fields)
                 or details["program"] not in {case["argv"][0] for case in cases}
                 or (details.get("exit_code") is not None and type(details["exit_code"]) is not int)):
@@ -597,9 +607,10 @@ def report_bindings(attempt, console, details):
     # Jenkins may not be able to traverse the container user's private attempt directory.
     log = attempt.parent / f"{attempt.name}.ldd"
     status = "no exit code" if details.get("exit_code") is None else f"exit {details['exit_code']}"
-    text = (f"[ASIC] ldd -r {details['program']} ({status})\n"
+    text = (f"[ASIC] ldd {details['program']} ({status})\n"
             f"[ASIC] ldd --version: {details['ldd_version']}\n"
             f"[ASIC] getconf GNU_LIBC_VERSION: {details['libc_version']}\n"
+            f"[ASIC] LD_PRELOAD={details['preload']}\n"
             f"[ASIC] LD_LIBRARY_PATH={details['library_path']}\n"
             f"{details['output']}")
     print(text, flush=True)
@@ -686,6 +697,11 @@ def control_test(args):
             runner.publish(results, result)
             if "ldd" in result:
                 report_bindings(attempt, console, result["ldd"])
+            if "loaded_libraries" in result:
+                print(f"[ASIC] device-init mapped {result['loaded_libraries']}", flush=True)
+            for case in result["cases"]:
+                if case.get("exit_code") == 127:
+                    print(f"[ASIC] {case['id']}: {case.get('message', 'process exited 127')}", flush=True)
         print(f"{result['classification']}: {result.get('error', results / 'final-result.json')}", flush=True)
         print(f"ASIC console: {args.console}", flush=True)
         return result["exit_code"]

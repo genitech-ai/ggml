@@ -195,7 +195,7 @@ getpass.getpass(prompt)
             "dmesg": "exit 0",
             "getconf": "echo 'glibc 2.35'",
             "ldd": """if [ "$1" = --version ]; then echo 'ldd 2.35'; exit; fi
-test "$1" = -r || exit 1
+test "$#" = 1 && test "$LD_PRELOAD" = "${LD_LIBRARY_PATH%%:*}/libruntime.so" || exit 1
 echo 'libruntime.so => /usr/local/lib/libruntime.so (0x1000)'
 echo 'libc.so.6: version GLIBC_2.38 not found' >&2
 echo 'undefined symbol: missing_symbol' >&2
@@ -271,12 +271,68 @@ esac
         for text in (self.stdout.getvalue(), (self.root / "console").read_text(), archive.read_text()):
             self.assertIn(details["output"], text)
             self.assertIn("LD_LIBRARY_PATH=" + details["library_path"], text)
+            self.assertIn("LD_PRELOAD=" + str(self.root / "libruntime.so"), text)
             self.assertNotIn("test-secret", text)
+
+    def test_board_preload_and_process_maps(self):
+        with patch.dict(os.environ, LD_PRELOAD="/other/libruntime.so", LD_BIND_NOW="1"):
+            env, expected = asic.board_env({"runtime_lib_dir": self.root}, self.root)
+        self.assertEqual(env["LD_PRELOAD"], str(self.root / "libruntime.so"))
+        self.assertNotIn("LD_BIND_NOW", env)
+        (self.root / "lib").mkdir()
+        runtime = self.root / "libruntime.so.1"
+        runtime.touch()
+        expected["libruntime.so"].symlink_to(runtime)
+        op = expected["libop.so"]
+        op.touch()
+
+        def write_maps(*paths):
+            (self.root / "device-init.maps").write_text("".join(
+                f"1000-2000 r-xp 00000000 08:01 123 {path}\n" for path in paths))
+
+        write_maps(runtime, runtime, op)
+        self.assertEqual(asic.check_loaded_libraries(self.root, expected),
+                         {"libruntime.so": str(runtime), "libop.so": str(op)})
+        for paths in [(op,), (runtime,), ("/other/libruntime.so", op), (runtime, "/other/libruntime.so", op)]:
+            with self.subTest(paths=paths), self.assertRaisesRegex(runner.RunError, "device-init expected"):
+                write_maps(*paths)
+                asic.check_loaded_libraries(self.root, expected)
+
+    def test_board_ldd_lists_absolute_preload(self):
+        env, expected = asic.board_env({"runtime_lib_dir": self.root}, self.root)
+        (self.root / "lib").mkdir()
+        for path in [*expected.values(), self.root / "libnxmap.so.1"]:
+            path.touch()
+
+        def ldd(argv, cwd, env, output, stderr, timeout):
+            self.assertEqual(argv, ["ldd", self.root / "bin/test-allspark"])
+            output.write(f"  {env['LD_PRELOAD']} (0x1000)\n"
+                         f"  libop.so => {expected['libop.so']} (0x2000)\n"
+                         f"  libnxmap.so.1 => {self.root}/libnxmap.so.1 (0x3000)\n")
+            return 0
+
+        with patch.object(runner, "check_elf"), patch.object(runner, "run_command", side_effect=ldd):
+            libraries = asic.check_board_bindings(self.root, [{"argv": ["test-allspark"]}], self.root, env, expected)
+        self.assertEqual(libraries["libruntime.so"]["path"], env["LD_PRELOAD"])
+
+    def test_lazy_symbol_failure_is_reported(self):
+        case = {"id": "device-init", "argv": ["test-allspark"], "timeout_sec": 5}
+
+        def fail(argv, cwd, env, output, stderr, timeout):
+            stderr.write("test-allspark: symbol lookup error: libop.so: undefined symbol: missing_symbol\n")
+            return 127
+
+        with patch.object(runner, "run_command", side_effect=fail), redirect_stdout(io.StringIO()):
+            runner.run_case(case, self.root / "test-allspark", self.root, {}, "asic")
+        self.assertEqual(case["status"], "TEST_FAIL")
+        self.assertEqual(case["exit_code"], 127)
+        self.assertIn("undefined symbol: missing_symbol", case["message"])
 
     def test_missing_library_with_zero_status_still_fails(self):
         program = self.root / "test-allspark"
 
         def ldd(argv, cwd, env, output, stderr, timeout):
+            self.assertEqual(argv, ["ldd", "-r", program])
             output.write("libop.so => not found\n")
             return 0
 

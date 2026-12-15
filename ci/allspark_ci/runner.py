@@ -214,24 +214,31 @@ def runtime_environment(args, payload):
     return env, expected
 
 
-def check_bindings(program, attempt, env, expected, arch="x86_64"):
+def check_bindings(program, attempt, env, expected, arch="x86_64", *, relocations=True):
+    command = ["ldd", "-r"] if relocations else ["ldd"]
+    label = " ".join(command)
     check_elf(program, arch)
     log = attempt / f"{program.name}.ldd"
     with log.open("w") as output:
         try:
-            status = run_command(["ldd", "-r", program], attempt, env, output, subprocess.STDOUT, 60)
+            status = run_command([*command, program], attempt, env, output, subprocess.STDOUT, 60)
         except (OSError, subprocess.TimeoutExpired) as error:
-            raise BindingError(f"ldd -r failed for {program.name}: {error}", program, None,
+            raise BindingError(f"{label} failed for {program.name}: {error}", program, None,
                                log.read_text(errors="replace")) from error
     text = log.read_text(errors="replace")
     failure = re.search(r"^.*(?:not found|undefined symbol:).*$", text, re.MULTILINE)
     if status or failure:
         detail = failure.group().strip() if failure else text.strip().split("\n", 1)[0]
-        message = f"unresolved SDK dependency: {log} (ldd -r exited {status})"
+        message = f"unresolved SDK dependency: {log} ({label} exited {status})"
         if detail:
             message += f": {detail}"
         raise BindingError(message, program, status, text)
     bindings = dict(re.findall(r"^\s*(\S+)\s+=>\s+(.+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE))
+    # glibc lists absolute LD_PRELOAD entries without a "name =>" prefix.
+    if env.get("LD_PRELOAD"):
+        for path in re.findall(r"^\s*(/[^\n]+?)\s+\(0x[0-9a-f]+\)", text, re.MULTILINE):
+            if path == env["LD_PRELOAD"]:
+                bindings.setdefault(Path(path).name, path)
     for name, path in expected.items():
         resolved = bindings.get(name)
         if not resolved or Path(resolved).resolve() != path.resolve():
@@ -259,7 +266,14 @@ def run_case(case, program, attempt, env, target):
         with log.open("w") as output, log.with_suffix(".stderr.log").open("w") as errors:
             status = run_command([program, *case["argv"][1:]], attempt, env, output, errors, case["timeout_sec"])
         if status:
-            case.update(status="TEST_FAIL", exit_code=status, message=f"process exited {status}")
+            message = f"process exited {status}"
+            if target == "asic" and status == 127:
+                with log.with_suffix(".stderr.log").open(errors="replace") as stream:
+                    for line in stream:
+                        if "symbol lookup error:" in line or "error while loading shared libraries:" in line:
+                            message += f": {line.strip()}"
+                            break
+            case.update(status="TEST_FAIL", exit_code=status, message=message)
             return
         if target in {"infer", "asic"}:
             for path in (log, log.with_suffix(".stderr.log")):

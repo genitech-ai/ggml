@@ -4,7 +4,9 @@
 #include "ggml-cpp.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <initializer_list>
 
 static void print_test(ggml_backend_dev_t dev, const char * test, const char * status) {
@@ -225,6 +227,11 @@ int main(int argc, char ** argv) {
         backend_other.reset();
         print_test(dev, "backend-lifetime", "passed");
         printf("AllSpark: registration and initialization passed for %s (%s)\n", name, props.description);
+    }
+    if (std::getenv("GGML_ALLSPARK_DUMP_MAPS")) {
+        // Capture the test process itself while its backend libraries are still loaded.
+        std::ifstream maps("/proc/self/maps");
+        std::ofstream("device-init.maps") << maps.rdbuf();
     }
     return 0;
 }
