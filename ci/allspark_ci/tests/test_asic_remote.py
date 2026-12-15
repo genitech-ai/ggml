@@ -37,6 +37,7 @@ class RemoteTest(unittest.TestCase):
             key.write_text(endpoint + "-test-secret\n")
             os.environ[f"GX815P_{endpoint.upper()}_PASSWORD_FILE"] = str(key)
         os.environ.pop("ALLSPARK_ASIC_CONFIG", None)
+        os.environ.pop("GX815P_KERNELBUFFER_POLICY", None)
         os.environ["ALLSPARK_ASIC_BOARD"] = "p1a"
         self.board = board_settings(None, "p1a")
         self.log = io.BytesIO()
@@ -281,8 +282,12 @@ esac
             self.assertEqual("GGML_ALLSPARK_DUMP_MAPS" in env, case["id"] == "device-init")
             case.update(status="PASS", exit_code=0)
 
+        config = self.root / "async_copy_buffer_config.json"
+        profiles = {name: {"kernelbuffer_size": 128}
+                    for name in ("default", "arg_app", "planner", "map_loc", "desens", "parking")}
+        config.write_text(json.dumps({"profiles": profiles}))
         with patch.object(asic, "check_board_bindings", return_value={}) as checks, \
-                patch.object(asic, "configure_kernelbuffer", return_value={}), \
+                patch.object(asic, "KERNELBUFFER_CONFIG", config), \
                 patch.object(asic, "check_loaded_libraries", return_value={}) as mappings, \
                 patch.object(runner, "run_case", side_effect=run_case) as tests:
             result = self.control("ldd")
@@ -290,6 +295,9 @@ esac
         self.assertNotIn("LD_PRELOAD", checks.call_args.args[3])
         self.assertEqual(tests.call_count, len(result["cases"]))
         mappings.assert_called_once()
+        self.assertEqual(result["board_preflight"]["updated_profiles"], list(profiles))
+        self.assertTrue(all(p["kernelbuffer_size"] == 256 for p in json.loads(config.read_text())["profiles"].values()))
+        self.assertIn("Kernel buffer verified: 256 MiB", self.stdout.getvalue())
 
     def test_board_environment_and_process_maps(self):
         with patch.dict(os.environ, LD_PRELOAD="/other/libruntime.so", LD_BIND_NOW="1"):

@@ -657,7 +657,8 @@ def control_test(args):
                 try:
                     board_run = deploy(remote, args.run_dir, host_run, board, manifest, args.manifest_sha256)
                     fallback["board_run"] = str(board_run)
-                    print("[ASIC] Deployment verified, starting board tests", flush=True)
+                    print("[ASIC] Deployment verified, starting board tests "
+                          f"(kernelbuffer policy: {board['kernelbuffer_policy']})", flush=True)
                     lease.update("refresh")
                     timeout = 180 + sum(case["timeout_sec"] + 100 for case in manifest["cases"])
                     command = ["python3", "-B", "-c", BOARD_BOOTSTRAP, board_run, args.manifest_sha256,
@@ -698,6 +699,11 @@ def control_test(args):
             runner.publish(results, result)
             if "ldd" in result:
                 report_bindings(attempt, console, result["ldd"])
+            if "board_preflight" in result:
+                preflight = result["board_preflight"]
+                updated = ", ".join(preflight["updated_profiles"]) or "none"
+                print(f"[ASIC] Kernel buffer verified: {preflight['after_mib']} MiB, updated profiles: {updated}",
+                      flush=True)
             if "loaded_libraries" in result:
                 print(f"[ASIC] device-init mapped {result['loaded_libraries']}", flush=True)
             for case in result["cases"]:

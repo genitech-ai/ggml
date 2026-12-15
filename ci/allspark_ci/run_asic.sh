@@ -14,7 +14,7 @@ Environment overrides:
   ALLSPARK_ASIC_BOARD          Locked board ID, e.g. p1a or p1b (Test)
   GX815P_HOST_PASSWORD_FILE    Upper-host Jenkins Secret File
   GX815P_BOARD_PASSWORD_FILE   A-core Jenkins Secret File
-  GX815P_KERNELBUFFER_POLICY   check (default) or apply on managed boards
+  GX815P_KERNELBUFFER_POLICY   apply (managed P1A/P1B) or check (default for site configs)
   ALLSPARK_SOURCE_MODE         worktree (manual Build default) or checkout
   ALLSPARK_PREPARED_SHA256     Build's prepared.json digest (standalone Test)
 USAGE

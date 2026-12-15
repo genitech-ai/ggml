@@ -10,6 +10,7 @@ import runner
 
 BOARD_LIBRARY = re.compile(r"lib(?:runtime|inference_api|nxmap|nx_buffer|nx_log)\.so(?:\.[A-Za-z0-9_.-]+)?")
 DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config/asic_boards.json"
+JENKINS_CONFIG = Path(__file__).resolve().parents[3] / "out/asic-boards.json"
 
 
 def mount_path(value, key):
@@ -64,6 +65,16 @@ def board_settings(config, board_id):
                 settings.setdefault("mount_point", mount)
                 settings.setdefault("fallback_mount_point", default.get("fallback_mount_point"))
                 settings["nfs_source"] = default["nfs_source"]
+                # The generated Jenkins file hardcodes check for both managed SSH routes.
+                # Site files and explicit ownership settings keep their own policy.
+                if (config and Path(config).resolve() == JENKINS_CONFIG
+                        and "dedicated" not in board and board.get("kernelbuffer_policy") == "check"
+                        and default.get("dedicated") is True and board.get("mount_point") == mount
+                        and board.get("jenkins_resource") == default["jenkins_resource"]
+                        and board["host_ssh"] == f"asic-upper-{board_id}"
+                        and board["board_ssh"] == f"asic-acore-{board_id}"):
+                    settings["dedicated"] = True
+                    settings["kernelbuffer_policy"] = default["kernelbuffer_policy"]
     source = settings.get("nfs_source")
     if source is not None:
         if (not isinstance(source, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*:/[A-Za-z0-9_./-]+", source)
@@ -77,7 +88,7 @@ def board_settings(config, board_id):
             if fallback == mount or fallback in mount.parents or mount in fallback.parents:
                 raise runner.RunError("ASIC mount points must be independent")
     policy = os.environ.get("GX815P_KERNELBUFFER_POLICY", settings["kernelbuffer_policy"])
-    if policy not in ("check", "apply") or (policy == "apply" and config and settings.get("dedicated") is not True):
+    if policy not in ("check", "apply") or (policy == "apply" and settings.get("dedicated") is not True):
         raise runner.RunError("kernelbuffer apply requires a managed CI board or dedicated site board")
     settings["kernelbuffer_policy"] = policy
     profile = settings.get("profile_env", "")

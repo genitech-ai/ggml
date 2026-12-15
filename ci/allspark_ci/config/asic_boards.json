@@ -1,5 +1,8 @@
 {
     "p1a": {
+        "jenkins_resource": "asic-37.202_p1a",
+        "dedicated": true,
+        "kernelbuffer_policy": "apply",
         "host": "10.116.37.202",
         "host_port": 1000,
         "host_user": "jenkins",
@@ -12,6 +15,9 @@
         "fallback_mount_point": "/mnt/ggml-asic-nfs"
     },
     "p1b": {
+        "jenkins_resource": "asic-37.202_p1b",
+        "dedicated": true,
+        "kernelbuffer_policy": "apply",
         "host": "10.116.37.202",
         "host_port": 1000,
         "host_user": "jenkins",
