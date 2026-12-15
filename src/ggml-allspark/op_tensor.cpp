@@ -232,7 +232,7 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
 }
 
 /**
- * @brief Prepares an ABS or CLAMP input and a contiguous result descriptor.
+ * @brief Prepares a supported unary input and a contiguous result descriptor.
  *
  * Row gaps in the original destination are handled during copyback. A valid
  * non-overlapping output span bounds the dense stride products below.
@@ -248,6 +248,39 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     const ggml_tensor * src = tensor->src[0];
     if (tensor->type != src->type || !ggml_are_same_shape(tensor, src)) {
         return false;
+    }
+    if (tensor->op == GGML_OP_UNARY && ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {
+        switch (ggml_get_unary_op(tensor)) {
+            case GGML_UNARY_OP_SIGMOID:
+            case GGML_UNARY_OP_SILU:
+            case GGML_UNARY_OP_SOFTPLUS:
+            case GGML_UNARY_OP_GELU:
+            case GGML_UNARY_OP_EXP:
+                break;
+            default:
+                return false;
+        }
+        plan.element_size = ggml_type_size(tensor->type);
+        plan.dtype = ggml_allspark_dtype(tensor->type);
+        if (!ggml_is_contiguous(tensor) ||
+            !ggml_allspark_nbytes(src, plan.span_bytes[0]) ||
+            !ggml_allspark_nbytes(tensor, plan.span_bytes[1]) ||
+            !plan.span_bytes[0] || !plan.span_bytes[1] ||
+            plan.span_bytes[0] > INT64_MAX || plan.span_bytes[1] > INT64_MAX) {
+            return false;
+        }
+        plan.layouts = {};
+        const int rank = ggml_n_dims(tensor);
+        int64_t stride = ggml_nelements(tensor);
+        for (int i = rank - 1; i >= 0; --i) {
+            if (src->nb[i] % plan.element_size || src->nb[i] / plan.element_size > INT64_MAX) {
+                return false;
+            }
+            stride /= tensor->ne[i];
+            plan.layouts[0].append(src->ne[i], src->nb[i] / plan.element_size);
+            plan.layouts[1].append(tensor->ne[i], stride);
+        }
+        return true;
     }
     if (tensor->op == GGML_OP_CLAMP) {
         memcpy(plan.bounds, tensor->op_params, sizeof(plan.bounds));

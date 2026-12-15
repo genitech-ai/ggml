@@ -92,7 +92,7 @@ bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan);
 
 /**
- * @brief Validates ABS or CLAMP metadata without requiring device storage.
+ * @brief Validates supported unary metadata without requiring device storage.
  *
  * @param tensor The output node with a single input.
  * @param plan Input and dense output descriptors, usable only on success.
