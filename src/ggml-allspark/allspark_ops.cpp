@@ -1,6 +1,9 @@
 #include "allspark_ops.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cfloat>
+#include <climits>
 
 // pool
 
@@ -268,6 +271,166 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
     }
     workspace.allow_release();
     return true;
+}
+
+/**
+ * @brief Converts a ggml tensor's dimensions and byte strides to an ACLIB layout.
+ * @param tensor Tensor metadata with an unquantized element type.
+ * @return Layout with outermost axis first and strides in elements.
+ * @pre Dimensions and strides are representable and the tensor is nonempty.
+ */
+static ggml_allspark_tensor_layout ggml_allspark_tensor_layout_for(const ggml_tensor * tensor) {
+    ggml_allspark_tensor_layout layout;
+    const size_t element_size = ggml_type_size(tensor->type);
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        layout.append(tensor->ne[axis], tensor->nb[axis] / element_size);
+    }
+    return layout;
+}
+
+/**
+ * @brief Computes a valid ACLIB end scalar for a ggml ARANGE node.
+ * @param dst F32 output containing the ggml scalar parameters.
+ * @param end Receives the original or adjusted end scalar.
+ * @return True when the ACLIB length equals the ggml output length.
+ */
+static bool ggml_allspark_arange_end(const ggml_tensor * dst, double & end) {
+    const double start = ggml_get_op_params_f32(dst, 0);
+    end = ggml_get_op_params_f32(dst, 1);
+    const double step = ggml_get_op_params_f32(dst, 2);
+    const double length = static_cast<double>(dst->ne[0]);
+    if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(step) ||
+        end <= start || step <= 0 || length <= 0) {
+        return false;
+    }
+    if (std::ceil((end - start) / step) != length) {
+        end = start + length * step;
+        if (std::ceil((end - start) / step) != length) {
+            end = std::nextafter(end, start);
+        }
+    }
+    return std::isfinite(end) && std::abs(end) <= FLT_MAX && end > start &&
+           std::ceil((end - start) / step) == length;
+}
+
+/**
+ * @brief Checks descriptor and semantic restrictions for a supported node.
+ * @param dst The graph node to inspect without accessing device storage.
+ * @return True if the node can be submitted to its ACLIB operator.
+ */
+bool ggml_allspark_supports_node(const ggml_tensor * dst) {
+    if (!dst) return false;
+    if (dst->op == GGML_OP_ARANGE) {
+        double end;
+        return dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+            dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+            ggml_allspark_arange_end(dst, end);
+    }
+    const ggml_tensor * src = dst->src[0];
+    if (!src || ggml_is_empty(src)) return false;
+    if (dst->op == GGML_OP_TOP_K || dst->op == GGML_OP_ARGSORT) {
+        const int64_t max_columns = int64_t(INT32_MAX) + (dst->op == GGML_OP_TOP_K ? 1 : 0);
+        if (src->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_I32 ||
+            src->ne[0] > max_columns || !ggml_is_contiguous(dst)) return false;
+        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+            if (src->nb[axis] % sizeof(float) || src->nb[axis] / sizeof(float) > INT64_MAX ||
+                (axis && src->ne[axis] != dst->ne[axis])) return false;
+        }
+        if (dst->op == GGML_OP_TOP_K) return dst->ne[0] >= 0 && dst->ne[0] <= src->ne[0];
+        const int order = ggml_get_op_params_i32(dst, 0);
+        return dst->ne[0] == src->ne[0] &&
+            (order == GGML_SORT_ORDER_DESC || order == GGML_SORT_ORDER_ASC);
+    }
+    if (dst->op == GGML_OP_FILL) {
+        return !ggml_is_empty(dst) && !dst->view_src &&
+            (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_F16) &&
+            dst->type == src->type && ggml_are_same_shape(src, dst) &&
+            ggml_is_contiguous(src) && ggml_is_contiguous(dst);
+    }
+    return false;
+}
+
+/**
+ * @brief Submits a TOP_K node with an independent temporary values output.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The index destination and input tensor.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (ggml_is_empty(dst)) return true;
+    ggml_allspark_pool_alloc values(ctx);
+    if (!values.alloc(ggml_nbytes(dst), GGML_ALLSPARK_ALIGNMENT)) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32,
+        dst->src[0]->data, ggml_allspark_tensor_layout_for(dst->src[0])) };
+    const auto layout = ggml_allspark_tensor_layout_for(dst);
+    pending->outputs = {
+        ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, values.data(), layout),
+        ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kInt32, dst->data, layout),
+    };
+    pending->op = std::make_unique<allspark::aclib::TopkOp>(pending->inputs, pending->outputs,
+        allspark::aclib::TopkAttrs(dst->ne[0], -1, true, false), ctx.aclib);
+    values.defer_release();
+    const bool submitted = ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    if (submitted) values.allow_release();
+    return submitted;
+}
+
+/**
+ * @brief Submits a full ascending or descending ARGSORT node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The index destination and input tensor.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32,
+        dst->src[0]->data, ggml_allspark_tensor_layout_for(dst->src[0])) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kInt32,
+        dst->data, ggml_allspark_tensor_layout_for(dst)) };
+    pending->op = std::make_unique<allspark::aclib::ArgsortOp>(pending->inputs, pending->outputs,
+        allspark::aclib::ArgsortAttrs(-1, ggml_get_op_params_i32(dst, 0) == GGML_SORT_ORDER_DESC, false), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a non-in-place FILL node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The destination, shape input and fill value.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto dtype = dst->type == GGML_TYPE_F16 ? allspark::aclib::DataType::kFloat16 : allspark::aclib::DataType::kFloat32;
+    float value = ggml_get_op_params_f32(dst, 0);
+    if (dst->type == GGML_TYPE_F16) value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->mixed_inputs.tensors = { ggml_allspark_bind_aclib_tensor(dtype, dst->src[0]->data,
+        ggml_allspark_tensor_layout_for(dst->src[0])) };
+    pending->mixed_inputs.scalars.emplace_back(value);
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(dtype, dst->data, ggml_allspark_tensor_layout_for(dst)) };
+    pending->op = std::make_unique<allspark::aclib::FullLikeOp>(pending->mixed_inputs, pending->outputs,
+        allspark::aclib::FullLikeAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits a one-dimensional F32 ARANGE node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The output and start, stop and step parameters.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    double end;
+    if (!ggml_allspark_arange_end(dst, end)) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->scalars = { allspark::aclib::Scalar(ggml_get_op_params_f32(dst, 0)),
+        allspark::aclib::Scalar(end), allspark::aclib::Scalar(ggml_get_op_params_f32(dst, 2)) };
+    ggml_allspark_tensor_layout layout;
+    layout.append(dst->ne[0], 1);
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->data, layout) };
+    pending->op = std::make_unique<allspark::aclib::ArangeOp>(pending->scalars, pending->outputs,
+        allspark::aclib::ArangeAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
 
 /**

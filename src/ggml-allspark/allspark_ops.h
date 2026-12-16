@@ -4,6 +4,45 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Checks descriptor and semantic restrictions for a supported node.
+ * @param dst The graph node to inspect without accessing device storage.
+ * @return True if the node can be submitted to its ACLIB operator.
+ */
+bool ggml_allspark_supports_node(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a TOP_K node with an independent temporary values output.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The index destination and input tensor.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a full ascending or descending ARGSORT node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The index destination and input tensor.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a non-in-place FILL node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The destination, shape input and fill value.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a one-dimensional F32 ARANGE node.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The output and start, stop and step parameters.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,

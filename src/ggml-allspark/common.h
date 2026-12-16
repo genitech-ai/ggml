@@ -170,13 +170,16 @@ struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
     allspark::aclib::MixedInputs mixed_inputs;
+    allspark::aclib::Scalars scalars;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
                  std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
                  std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
                  std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
                  std::unique_ptr<allspark::aclib::SigmoidOp>, std::unique_ptr<allspark::aclib::SiluOp>,
                  std::unique_ptr<allspark::aclib::SoftplusOp>, std::unique_ptr<allspark::aclib::GeluOp>,
-                 std::unique_ptr<allspark::aclib::ExpOp>> op;
+                 std::unique_ptr<allspark::aclib::ExpOp>,
+                 std::unique_ptr<allspark::aclib::TopkOp>, std::unique_ptr<allspark::aclib::ArgsortOp>,
+                 std::unique_ptr<allspark::aclib::FullLikeOp>, std::unique_ptr<allspark::aclib::ArangeOp>> op;
 };
 
 /**
