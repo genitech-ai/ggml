@@ -124,6 +124,14 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_TOP_K:
+            return ggml_allspark_top_k(ctx, dst);
+        case GGML_OP_ARGSORT:
+            return ggml_allspark_argsort(ctx, dst);
+        case GGML_OP_FILL:
+            return ggml_allspark_fill(ctx, dst);
+        case GGML_OP_ARANGE:
+            return ggml_allspark_arange(ctx, dst);
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
         case GGML_OP_MUL:
@@ -967,6 +975,11 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_TOP_K:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_FILL:
+        case GGML_OP_ARANGE:
+            return ggml_allspark_supports_node(op);
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
         case GGML_OP_RESHAPE:
