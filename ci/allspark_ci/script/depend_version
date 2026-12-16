@@ -11,16 +11,16 @@ RUNTIME_AARCH64_ADK_URL="https://artifactory.nioint.com/artifactory/b2-allspark-
 RUNTIME_AARCH64_ADK_SHA256=""
 
 ############### ACLIB install config ##################
-# ACLIB_VERSION selects the package for SIM and aarch64. Infer defaults to debug.
-# ALLSPARK_ACLIB_VERSION overrides the platform default.
+# ACLIB_VERSION selects the package for SIM, infer, and aarch64.
+# ALLSPARK_ACLIB_VERSION overrides this value.
 # debug: both builds -> <base>/debug/aclib-debug-<product>-ubuntu24.04-<arch>.tar.gz
 # develop: debug build  -> <base>/debug/aclib-debug-<product>-ubuntu24.04-<arch>.tar.gz
 #          release build -> <base>/develop/aclib-dev-<product>-ubuntu24.04-<arch>.tar.gz
-# <version>, e.g. 0.1.0, both builds:
-#          <base>/release/<version>/aclib-<version>-<product>-ubuntu24.04-<arch>.tar.gz
+# <version>, e.g. 0.1.1, both builds:
+#          <base>/release/<version>/aclib-ggml-<version>-<product>-ubuntu24.04-<arch>.tar.gz
 # Product names use lowercase chip IDs: gx819x, gx819u, gx819c, gx815p, gx815e.
 ACLIB_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/aclib"
-ACLIB_VERSION="develop"
+ACLIB_VERSION="0.1.1"
 ACLIB_GX815P_X86_RELEASE_SHA256=""
 ACLIB_GX815P_X86_DEBUG_SHA256=""
 

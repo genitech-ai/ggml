@@ -7,6 +7,13 @@
 #include <memory>
 
 /**
+ * @brief Maps a ggml scalar type to the corresponding ACLIB type.
+ * @param type The ggml type.
+ * @return The ACLIB type or kDefault when it is not representable.
+ */
+allspark::aclib::DataType ggml_allspark_dtype(ggml_type type);
+
+/**
  * @brief Describes an ACLIB tensor in outermost-to-innermost axis order.
  *
  * Strides are measured in elements, not bytes. Only the first rank entries are

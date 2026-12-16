@@ -142,6 +142,14 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_pad(ctx, dst);
         case GGML_OP_ARGMAX:
             return ggml_allspark_argmax(ctx, dst);
+        case GGML_OP_SUM_ROWS:
+            return ggml_allspark_sum_rows(ctx, dst);
+        case GGML_OP_REPEAT:
+            return ggml_allspark_repeat(ctx, dst);
+        case GGML_OP_DUP:
+            return ggml_allspark_dup(ctx, dst);
+        case GGML_OP_SQRT:
+            return ggml_allspark_sqrt(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
                 case GGML_UNARY_OP_ABS:
@@ -995,6 +1003,11 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_pad(op);
         case GGML_OP_ARGMAX:
             return ggml_allspark_supports_argmax(op);
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_REPEAT:
+        case GGML_OP_DUP:
+        case GGML_OP_SQRT:
+            return ggml_allspark_supports_single(op);
 
         case GGML_OP_UNARY:
         case GGML_OP_LOG:
