@@ -4,6 +4,85 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Enqueues natural logarithm on the backend stream.
+ *
+ * Uses floating-point input and output of the same shape and type.
+ * @param ctx The backend context owning the stream.
+ * @param dst The LOG output and its source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks whether a REPEAT node can be represented by ACLIB.
+ * @param dst The repeat output and its source tensor.
+ * @return True if the repeat metadata is supported.
+ */
+bool ggml_allspark_supports_repeat(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues four-dimensional tensor repetition on the backend stream.
+ *
+ * The source and destination must satisfy ggml_allspark_supports_repeat.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The repeat output and its source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks whether a full SUM node is representable by ACLIB.
+ * @param dst The scalar sum output and source tensor.
+ * @return True for supported metadata.
+ */
+bool ggml_allspark_supports_sum(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a full SUM or zero for an empty reduction domain.
+ *
+ * Workspace is borrowed from the stream pool and kept through execution.
+ * @param ctx The backend context owning the stream and pool.
+ * @param dst The scalar sum output and source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_sum(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a PAD node against its ACLIB contract.
+ * @param dst The pad output and source tensor.
+ * @return True for representable supported metadata.
+ */
+bool ggml_allspark_supports_pad(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues PAD or Zeros for an empty constant-mode source.
+ *
+ * The caller provides a supported F32 node and output storage.
+ * @param ctx The backend context owning the stream and pool.
+ * @param dst The pad output and source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a row-wise ARGMAX node against the batch contract.
+ * @param dst The I32 index output and F32 matrix source.
+ * @return True for supported nonempty metadata.
+ */
+bool ggml_allspark_supports_argmax(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues row-wise ARGMAX with last-maximum tie semantics.
+ *
+ * Rows are reversed on the stream and indices mapped back to ggml order.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The I32 index output and F32 matrix source.
+ * @return True if all operations were queued, false otherwise.
+ * @note NaN input is outside the batch contract.
+ */
+bool ggml_allspark_argmax(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,

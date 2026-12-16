@@ -249,8 +249,8 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     if (tensor->type != src->type || !ggml_are_same_shape(tensor, src)) {
         return false;
     }
-    if (tensor->op == GGML_OP_UNARY && ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {
-        switch (ggml_get_unary_op(tensor)) {
+    if (tensor->op == GGML_OP_LOG || (tensor->op == GGML_OP_UNARY && ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS)) {
+        if (tensor->op == GGML_OP_UNARY) switch (ggml_get_unary_op(tensor)) {
             case GGML_UNARY_OP_SIGMOID:
             case GGML_UNARY_OP_SILU:
             case GGML_UNARY_OP_SOFTPLUS:

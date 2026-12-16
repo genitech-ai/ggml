@@ -164,19 +164,23 @@ private:
 };
 
 /**
- * @brief Owns an ACLIB operator and descriptors until stream completion.
+ * @brief Owns an ACLIB operator, scalar inputs and descriptors until stream completion.
  */
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
     allspark::aclib::MixedInputs mixed_inputs;
+    allspark::aclib::Scalars scalars;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
                  std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
                  std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
                  std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
                  std::unique_ptr<allspark::aclib::SigmoidOp>, std::unique_ptr<allspark::aclib::SiluOp>,
                  std::unique_ptr<allspark::aclib::SoftplusOp>, std::unique_ptr<allspark::aclib::GeluOp>,
-                 std::unique_ptr<allspark::aclib::ExpOp>> op;
+                 std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::LogOp>,
+                 std::unique_ptr<allspark::aclib::RepeatOp>, std::unique_ptr<allspark::aclib::SumOp>,
+                 std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
+                 std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>> op;
 };
 
 /**

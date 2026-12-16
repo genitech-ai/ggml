@@ -409,7 +409,7 @@ template <class Op, class Attrs>
 static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
         const ggml_allspark_unary_plan & plan, const Attrs & attrs) {
     const ggml_tensor * src = dst->src[0];
-    const bool legacy = dst->op == GGML_OP_CLAMP || ggml_get_unary_op(dst) == GGML_UNARY_OP_ABS;
+    const bool legacy = dst->op == GGML_OP_CLAMP || (dst->op == GGML_OP_UNARY && ggml_get_unary_op(dst) == GGML_UNARY_OP_ABS);
     if (legacy && (!ggml_allspark_tensor_storage(src, ctx.device, plan.span_bytes[0]) ||
         !ggml_allspark_tensor_storage(dst, ctx.device, plan.span_bytes[1]) ||
         (uintptr_t) src->data % plan.element_size || (uintptr_t) dst->data % plan.element_size)) {
@@ -450,6 +450,319 @@ static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_ten
         }
     }
     temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Enqueues natural logarithm on the backend stream.
+ *
+ * Uses floating-point input and output of the same shape and type.
+ * @param ctx The backend context owning the stream.
+ * @param dst The LOG output and its source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_unary_plan plan;
+    return ggml_allspark_prepare_unary(dst, plan) &&
+        ggml_allspark_unary_op<allspark::aclib::LogOp>(ctx, dst, plan, allspark::aclib::LogAttrs{});
+}
+
+/**
+ * @brief Checks whether a REPEAT node can be represented by ACLIB.
+ * @param dst The repeat output and its source tensor.
+ * @return True if the repeat metadata is supported.
+ */
+bool ggml_allspark_supports_repeat(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type) return false;
+    switch (dst->type) {
+        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16:
+        case GGML_TYPE_I16: case GGML_TYPE_I32: break;
+        default: return false;
+    }
+    const auto * src = dst->src[0];
+    if (ggml_is_empty(dst)) return true;
+    if (ggml_is_empty(src)) return false;
+    const size_t size = ggml_type_size(src->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] <= 0 || dst->ne[axis] <= 0 || dst->ne[axis] % src->ne[axis] ||
+            src->nb[axis] % size || src->nb[axis] / size > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues four-dimensional tensor repetition on the backend stream.
+ *
+ * The source and destination must satisfy ggml_allspark_supports_repeat.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The repeat output and its source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_repeat(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    using allspark::aclib::DataType;
+    DataType dtype = DataType::kDefault;
+    switch (dst->type) {
+        case GGML_TYPE_F32: dtype = DataType::kFloat32; break;
+        case GGML_TYPE_F16: dtype = DataType::kFloat16; break;
+        case GGML_TYPE_BF16: dtype = DataType::kBfloat16; break;
+        case GGML_TYPE_I16: dtype = DataType::kInt16; break;
+        case GGML_TYPE_I32: dtype = DataType::kInt32; break;
+        default: return false;
+    }
+    const auto * src = dst->src[0];
+    const size_t element_size = ggml_type_size(src->type);
+    ggml_allspark_tensor_layout source_layout, output_layout;
+    std::vector<int64_t> repeats;
+    int64_t stride = ggml_nelements(dst);
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        source_layout.append(src->ne[axis], src->nb[axis] / element_size);
+        stride /= dst->ne[axis];
+        output_layout.append(dst->ne[axis], stride);
+        repeats.push_back(dst->ne[axis] / src->ne[axis]);
+    }
+    size_t source_span = 0, output_span = 0;
+    if (!ggml_allspark_nbytes(src, source_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    const bool contiguous = ggml_is_contiguous(dst);
+    const bool stage = !contiguous || ggml_allspark_ranges_overlap(src->data, source_span, dst->data, output_span);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (stage && !temporary.alloc(ggml_nelements(dst) * element_size, GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, source_layout)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, stage ? temporary.data() : dst->data, output_layout)};
+    pending->op = std::make_unique<allspark::aclib::RepeatOp>(pending->inputs, pending->outputs,
+        allspark::aclib::RepeatAttrs(repeats), ctx.aclib);
+    temporary.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (stage) {
+        const size_t count = ggml_nelements(dst);
+        for (size_t index = 0; index < count;) {
+            int64_t i0, i1, i2, i3;
+            ggml_unravel_index(dst, index, &i0, &i1, &i2, &i3);
+            const size_t amount = contiguous ? count : (dst->nb[0] == element_size ? dst->ne[0] : 1);
+            char * out = static_cast<char *>(dst->data) + i0 * dst->nb[0] + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            const char * in = static_cast<const char *>(temporary.data()) + index * element_size;
+            if (!ggml_allspark_check(ctx.memcpy_async(out, in, amount * element_size, rtMemcpyDeviceToDevice, ctx.stream),
+                    "repeat output copyback", ctx.device)) return false;
+            index += amount;
+        }
+    }
+    temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Checks whether a full SUM node is representable by ACLIB.
+ * @param dst The scalar sum output and source tensor.
+ * @return True for supported metadata.
+ */
+bool ggml_allspark_supports_sum(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type || ggml_nelements(dst) != 1) return false;
+    if (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) return false;
+    const auto * src = dst->src[0];
+    const size_t size = ggml_type_size(src->type);
+    if (src->type != GGML_TYPE_F32 && src->nb[0] != size && !ggml_is_empty(src)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] < 0 || src->nb[axis] % size || src->nb[axis] / size > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues a full SUM or zero for an empty reduction domain.
+ *
+ * Workspace is borrowed from the stream pool and kept through execution.
+ * @param ctx The backend context owning the stream and pool.
+ * @param dst The scalar sum output and source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_sum(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_sum(dst)) return false;
+    using namespace allspark::aclib;
+    const auto * src = dst->src[0];
+    const DataType dtype = dst->type == GGML_TYPE_F32 ? DataType::kFloat32 :
+        dst->type == GGML_TYPE_F16 ? DataType::kFloat16 : DataType::kBfloat16;
+    const bool empty = ggml_is_empty(src);
+    size_t source_span = 0;
+    if (!ggml_allspark_nbytes(src, source_span)) return false;
+    const size_t size = ggml_type_size(src->type);
+    const bool stage = !empty && ggml_allspark_ranges_overlap(src->data, source_span, dst->data, size);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (stage && !temporary.alloc(size, GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    if (!empty) {
+        ggml_allspark_tensor_layout layout;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) layout.append(src->ne[axis], src->nb[axis] / size);
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, layout)};
+    }
+    pending->outputs = {std::make_shared<Tensor>(dtype, empty ? std::vector<int64_t>{1} : std::vector<int64_t>{},
+        std::shared_ptr<void>(stage ? temporary.data() : dst->data, [](void *) {}))};
+    if (empty) pending->op = std::make_unique<ZerosOp>(pending->inputs, pending->outputs, ZerosAttrs{}, ctx.aclib);
+    else pending->op = std::make_unique<SumOp>(pending->inputs, pending->outputs, SumAttrs{}, ctx.aclib);
+    temporary.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (stage && !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), size, rtMemcpyDeviceToDevice, ctx.stream),
+            "sum output copyback", ctx.device)) return false;
+    temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Checks a PAD node against its ACLIB contract.
+ * @param dst The pad output and source tensor.
+ * @return True for representable supported metadata.
+ */
+bool ggml_allspark_supports_pad(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32) return false;
+    const auto * src = dst->src[0];
+    if (ggml_is_empty(dst)) return true;
+    const bool circular = ggml_get_op_params_i32(dst, 8) != 0;
+    if (circular && ggml_is_empty(src)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        const int64_t left = ggml_get_op_params_i32(dst, axis * 2);
+        const int64_t right = ggml_get_op_params_i32(dst, axis * 2 + 1);
+        if (circular && (left < 0 || right < 0)) return false;
+        if (src->ne[axis] < 0 || dst->ne[axis] != src->ne[axis] + left + right || dst->ne[axis] <= 0 ||
+            src->nb[axis] % sizeof(float) || src->nb[axis] / sizeof(float) > INT64_MAX) return false;
+        if (!ggml_is_empty(src) && src->ne[axis] + std::min<int64_t>(left, 0) + std::min<int64_t>(right, 0) <= 0) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues PAD or Zeros for an empty constant-mode source.
+ *
+ * The caller provides a supported F32 node and output storage.
+ * @param ctx The backend context owning the stream and pool.
+ * @param dst The pad output and source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_pad(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    using namespace allspark::aclib;
+    const auto * src = dst->src[0];
+    const bool empty = ggml_is_empty(src);
+    size_t source_span = 0, output_span = 0;
+    if (!ggml_allspark_nbytes(src, source_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    const bool contiguous = ggml_is_contiguous(dst);
+    const bool stage = !contiguous || (!empty && ggml_allspark_ranges_overlap(src->data, source_span, dst->data, output_span));
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (stage && !temporary.alloc(ggml_nelements(dst) * sizeof(float), GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) return false;
+    ggml_allspark_tensor_layout source_layout, output_layout;
+    std::vector<int64_t> pads;
+    int64_t stride = ggml_nelements(dst);
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        if (!empty) source_layout.append(src->ne[axis], src->nb[axis] / sizeof(float));
+        stride /= dst->ne[axis];
+        output_layout.append(dst->ne[axis], stride);
+    }
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        pads.push_back(ggml_get_op_params_i32(dst, 2 * axis));
+        pads.push_back(ggml_get_op_params_i32(dst, 2 * axis + 1));
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    if (!empty) pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, src->data, source_layout)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, stage ? temporary.data() : dst->data, output_layout)};
+    if (empty) pending->op = std::make_unique<ZerosOp>(pending->inputs, pending->outputs, ZerosAttrs{}, ctx.aclib);
+    else pending->op = std::make_unique<PadOp>(pending->inputs, pending->outputs,
+        PadAttrs(pads, ggml_get_op_params_i32(dst, 8) ? "circular" : "constant", 0.0), ctx.aclib);
+    temporary.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (stage) {
+        const size_t count = ggml_nelements(dst);
+        for (size_t index = 0; index < count;) {
+            int64_t i0, i1, i2, i3;
+            ggml_unravel_index(dst, index, &i0, &i1, &i2, &i3);
+            const size_t amount = contiguous ? count : (dst->nb[0] == sizeof(float) ? dst->ne[0] : 1);
+            char * out = static_cast<char *>(dst->data) + i0 * dst->nb[0] + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+            const char * in = static_cast<const char *>(temporary.data()) + index * sizeof(float);
+            if (!ggml_allspark_check(ctx.memcpy_async(out, in, amount * sizeof(float), rtMemcpyDeviceToDevice, ctx.stream),
+                    "pad output copyback", ctx.device)) return false;
+            index += amount;
+        }
+    }
+    temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Checks a row-wise ARGMAX node against the batch contract.
+ * @param dst The I32 index output and F32 matrix source.
+ * @return True for supported nonempty metadata.
+ */
+bool ggml_allspark_supports_argmax(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_I32 || dst->src[0]->type != GGML_TYPE_F32) return false;
+    const auto * src = dst->src[0];
+    return src->ne[0] > 0 && src->ne[0] <= INT32_MAX && src->ne[1] > 0 && src->ne[2] == 1 && src->ne[3] == 1 &&
+        src->nb[0] == sizeof(float) && dst->ne[0] == src->ne[1] && dst->ne[1] == 1 && dst->ne[2] == 1 && dst->ne[3] == 1 &&
+        src->ne[1] <= INT64_MAX / src->ne[0] / int64_t(sizeof(float));
+}
+
+/**
+ * @brief Enqueues row-wise ARGMAX with last-maximum tie semantics.
+ *
+ * Rows are reversed on the stream and indices mapped back to ggml order.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The I32 index output and F32 matrix source.
+ * @return True if all operations were queued, false otherwise.
+ * @note NaN input is outside the batch contract.
+ */
+bool ggml_allspark_argmax(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_argmax(dst)) return false;
+    using namespace allspark::aclib;
+    const auto * src = dst->src[0];
+    const size_t width = src->ne[0], rows = src->ne[1];
+    ggml_allspark_pool_alloc reversed(ctx), indices(ctx), constants(ctx), result(ctx);
+    if (!reversed.alloc(width * rows * sizeof(float), GGML_ALLSPARK_WORKSPACE_ALIGNMENT) ||
+        !indices.alloc(rows * sizeof(int32_t), GGML_ALLSPARK_WORKSPACE_ALIGNMENT) ||
+        !constants.alloc(rows * sizeof(int32_t), GGML_ALLSPARK_WORKSPACE_ALIGNMENT) ||
+        !result.alloc(rows * sizeof(int32_t), GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) return false;
+    reversed.defer_release();
+    indices.defer_release();
+    constants.defer_release();
+    result.defer_release();
+    for (size_t row = 0; row < rows; ++row) {
+        for (size_t column = 0; column < width; ++column) {
+            const char * in = static_cast<const char *>(src->data) + row * src->nb[1] + (width - 1 - column) * sizeof(float);
+            char * out = static_cast<char *>(reversed.data()) + (row * width + column) * sizeof(float);
+            if (!ggml_allspark_check(ctx.memcpy_async(out, in, sizeof(float), rtMemcpyDeviceToDevice, ctx.stream),
+                    "argmax reverse copy", ctx.device)) return false;
+        }
+    }
+    auto input = std::make_shared<Tensor>(DataType::kFloat32, std::vector<int64_t>{int64_t(rows), int64_t(width)},
+        std::shared_ptr<void>(reversed.data(), [](void *) {}));
+    auto index = std::make_shared<Tensor>(DataType::kInt32, std::vector<int64_t>{int64_t(rows)},
+        std::shared_ptr<void>(indices.data(), [](void *) {}));
+    auto constant = std::make_shared<Tensor>(DataType::kInt32, std::vector<int64_t>{int64_t(rows)},
+        std::shared_ptr<void>(constants.data(), [](void *) {}));
+    auto output = std::make_shared<Tensor>(DataType::kInt32, std::vector<int64_t>{int64_t(rows)},
+        std::shared_ptr<void>(result.data(), [](void *) {}));
+    auto argmax = std::make_unique<ggml_allspark_inflight_op>();
+    argmax->inputs = {input};
+    argmax->outputs = {index};
+    argmax->op = std::make_unique<ArgmaxOp>(argmax->inputs, argmax->outputs, ArgmaxAttrs(-1, false), ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(argmax))) return false;
+    auto full = std::make_unique<ggml_allspark_inflight_op>();
+    full->scalars = {Scalar(int64_t(width - 1))};
+    full->outputs = {constant};
+    full->op = std::make_unique<FullOp>(full->scalars, full->outputs, FullAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(full))) return false;
+    auto subtract = std::make_unique<ggml_allspark_inflight_op>();
+    subtract->inputs = {constant, index};
+    subtract->outputs = {output};
+    subtract->op = std::make_unique<SubOp>(subtract->inputs, subtract->outputs, SubAttrs(1.0), ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(subtract))) return false;
+    for (size_t row = 0; row < rows; ++row) {
+        if (!ggml_allspark_check(ctx.memcpy_async(static_cast<char *>(dst->data) + row * dst->nb[0],
+                static_cast<const char *>(result.data()) + row * sizeof(int32_t), sizeof(int32_t), rtMemcpyDeviceToDevice, ctx.stream),
+                "argmax index copyback", ctx.device)) return false;
+    }
+    reversed.allow_release();
+    indices.allow_release();
+    constants.allow_release();
+    result.allow_release();
     return true;
 }
 
