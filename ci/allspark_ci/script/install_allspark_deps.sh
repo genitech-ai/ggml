@@ -7,7 +7,7 @@
 #   bash ci/allspark_ci/script/install_allspark_deps.sh --platform aarch64 --npu-version GX819X
 #
 # x86_infer and aarch64 do not install a simulator.
-# ACLIB_VERSION=develop uses ACLIB debug or develop by build mode. A version such as 0.1.0 uses release/<version>.
+# ACLIB_VERSION=develop uses ACLIB debug or develop by build mode. A version such as 0.1.1 uses release/<version>/aclib-ggml-<version>-...
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

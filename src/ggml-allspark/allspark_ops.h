@@ -41,6 +41,43 @@ bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
  * @return True if submission succeeds.
  */
 bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+ * @brief Checks whether a single-input operation has representable metadata.
+ * @param dst The graph node and its source.
+ * @return True for the supported type, shape and stride combinations.
+ */
+bool ggml_allspark_supports_single(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a row reduction with a retained last axis.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst SUM_ROWS node with an F32 source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a tensor tiling operation.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst REPEAT node and its shape source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a same-type logical tensor copy.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst DUP node and its source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits a same-type elementwise square root.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst SQRT node and its source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.

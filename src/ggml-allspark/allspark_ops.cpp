@@ -704,3 +704,153 @@ bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
         ggml_allspark_unary_op<allspark::aclib::ClampOp>(ctx, dst, plan,
             allspark::aclib::ClampAttrs(plan.bounds[0], plan.bounds[1]));
 }
+
+/**
+ * @brief Validates a single-input operation's representable metadata.
+ * @param dst The operation node with its input in src0.
+ * @return True if the node can be represented by the selected ACLIB interface.
+ */
+bool ggml_allspark_supports_single(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
+        ggml_allspark_dtype(dst->type) == allspark::aclib::DataType::kDefault) {
+        return false;
+    }
+    const auto * src = dst->src[0];
+    const size_t element_size = ggml_type_size(dst->type);
+    int64_t elements = 1;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] <= 0 || dst->ne[axis] <= 0 ||
+            src->nb[axis] % element_size || dst->nb[axis] % element_size ||
+            src->nb[axis] / element_size > INT64_MAX || dst->nb[axis] / element_size > INT64_MAX ||
+            dst->ne[axis] > INT64_MAX / elements) {
+            return false;
+        }
+        elements *= dst->ne[axis];
+    }
+    if ((uint64_t) elements > SIZE_MAX / element_size) return false;
+    switch (dst->op) {
+        case GGML_OP_SUM_ROWS:
+            return dst->type == GGML_TYPE_F32 && dst->ne[0] == 1 &&
+                dst->ne[1] == src->ne[1] && dst->ne[2] == src->ne[2] && dst->ne[3] == src->ne[3];
+        case GGML_OP_REPEAT:
+            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                if (dst->ne[axis] % src->ne[axis]) return false;
+            }
+            return true;
+        case GGML_OP_DUP:
+            return ggml_are_same_shape(dst, src);
+        case GGML_OP_SQRT:
+            return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
+                ggml_are_same_shape(dst, src);
+        default:
+            return false;
+    }
+}
+
+/**
+ * @brief Binds single-input descriptors and submits an ACLIB operation.
+ *
+ * Results are staged in dense storage and copied back in stream order, so
+ * arbitrary representable destination strides and input aliases are safe.
+ * @tparam Op ACLIB operator type.
+ * @tparam Attrs ACLIB attributes type.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Operation node whose input is src0.
+ * @param attrs Attributes passed to the ACLIB constructor.
+ * @return True when submission and copyback were queued.
+ * @pre The node passes ggml_allspark_supports_single.
+ */
+template <class Op, class Attrs>
+static bool ggml_allspark_single_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    const auto * src = dst->src[0];
+    const size_t element_size = ggml_type_size(dst->type);
+    const size_t bytes = ggml_nelements(dst) * element_size;
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (!temporary.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+    ggml_allspark_tensor_layout input, output;
+    int64_t dense_stride = 1;
+    std::array<int64_t, GGML_MAX_DIMS> dense{};
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        dense[axis] = dense_stride;
+        dense_stride *= dst->ne[axis];
+    }
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input.append(src->ne[axis], src->nb[axis] / element_size);
+        output.append(dst->ne[axis], dense[axis]);
+    }
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(dtype, src->data, input) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), output) };
+    pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    temporary.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    if (ggml_is_contiguous(dst)) {
+        if (!ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), bytes,
+                rtMemcpyDeviceToDevice, ctx.stream), "single output copyback", ctx.device)) return false;
+        temporary.allow_release();
+        return true;
+    }
+    const size_t chunk = dst->nb[0] == element_size ? dst->ne[0] : 1;
+    for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < dst->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < dst->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < dst->ne[0]; i0 += chunk) {
+                    const size_t offset = i0 * dst->nb[0] + i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+                    const size_t source = (i0 + dense[1] * i1 + dense[2] * i2 + dense[3] * i3) * element_size;
+                    if (!ggml_allspark_check(ctx.memcpy_async((char *) dst->data + offset,
+                            (char *) temporary.data() + source, chunk * element_size,
+                            rtMemcpyDeviceToDevice, ctx.stream), "single output copyback", ctx.device)) return false;
+                }
+            }
+        }
+    }
+    temporary.allow_release();
+    return true;
+}
+
+/**
+ * @brief Submits a row sum retaining the reduced axis.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst SUM_ROWS node with an F32 source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SumOp>(
+        ctx, dst, allspark::aclib::SumAttrs(int64_t(-1), true));
+}
+
+/**
+ * @brief Submits a tensor tiling operation.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst REPEAT node and its source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_single(dst)) return false;
+    std::vector<int64_t> repeats;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) repeats.push_back(dst->ne[axis] / dst->src[0]->ne[axis]);
+    return ggml_allspark_single_op<allspark::aclib::RepeatOp>(ctx, dst, allspark::aclib::RepeatAttrs(repeats));
+}
+
+/**
+ * @brief Submits a same-type logical tensor copy.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst DUP node and its source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::ContiguousOp>(
+        ctx, dst, allspark::aclib::ContiguousAttrs{});
+}
+
+/**
+ * @brief Submits an elementwise square root.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst SQRT node and its source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SqrtOp>(
+        ctx, dst, allspark::aclib::SqrtAttrs{});
+}

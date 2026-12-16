@@ -23,7 +23,7 @@
 #      - 完整 tar.gz 链接：直接下载
 #   2. --tarball PATH：显式使用本地 tarball；
 #   3. 按 depend_version 的 ACLIB_VERSION 拉包。debug 时固定拉 debug；develop 时 debug 构建拉 debug、
-#      release 构建拉 develop；版本号（如 0.1.0）时两种构建都拉 release/<版本>。
+#      release 构建拉 develop；版本号（如 0.1.1）时两种构建都拉 release/<版本>/aclib-ggml-<版本>-...。
 #      ALLSPARK_ACLIB_VERSION、ALLSPARK_OPLIB_URL / --url 可覆盖。
 #      从环境变量 ALLSPARK_ARTIFACTORY_PASSWORD 读取 Artifactory 凭据。
 #
@@ -154,9 +154,9 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       echo "Usage: $0 [--tarball PATH | --url URL] [--npu-version GX819X|GX819U|GX819C|GX815P|GX815E]"
       echo ""
-      echo "ACLIB_VERSION=debug: both build modes fetch debug (x86_infer default)."
+      echo "ACLIB_VERSION=debug: both build modes fetch debug."
       echo "ACLIB_VERSION=develop: debug build fetches debug, release build fetches develop."
-      echo "ACLIB_VERSION=<version>: both build modes fetch release/<version>."
+      echo "ACLIB_VERSION=<version>: both build modes fetch release/<version>/aclib-ggml-<version>-..."
       echo "ALLSPARK_ACLIB_VERSION overrides the configured value. The chip ID selects the ACLib product."
       echo ""
       echo "Extract ACLIB operator library from tarball (local or artifactory) and install to:"
