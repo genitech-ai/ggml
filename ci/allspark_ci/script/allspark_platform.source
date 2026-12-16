@@ -69,14 +69,10 @@ allspark_aclib_arch() {
 # ACLIB_VERSION=develop:
 #   debug   -> debug/aclib-debug-<product>-...
 #   release -> develop/aclib-dev-<product>-...
-# ACLIB_VERSION=<version> (both build modes) -> release/<version>/aclib-<version>-<product>-...
+# ACLIB_VERSION=<version> (both build modes) -> release/<version>/aclib-ggml-<version>-<product>-...
 allspark_aclib_version() {
   if [[ -n "${ALLSPARK_ACLIB_VERSION:-}" ]]; then
     printf '%s\n' "$ALLSPARK_ACLIB_VERSION"
-    return 0
-  fi
-  if [[ "${1:-${ALLSPARK_PLATFORM:-x86_sim}}" == x86_infer ]]; then
-    printf '%s\n' debug
     return 0
   fi
   dependency_config_get ACLIB_VERSION
@@ -109,7 +105,7 @@ allspark_aclib_url() {
       esac
       ;;
     *)
-      printf '%s/release/%s/aclib-%s-%s-ubuntu24.04-%s.tar.gz\n' \
+      printf '%s/release/%s/aclib-ggml-%s-%s-ubuntu24.04-%s.tar.gz\n' \
         "$base" "$version" "$version" "$product" "$arch"
       ;;
   esac
