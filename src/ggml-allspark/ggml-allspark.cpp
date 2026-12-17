@@ -124,6 +124,10 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_GET_ROWS:
+            return ggml_allspark_get_rows(ctx, dst);
+        case GGML_OP_SET_ROWS:
+            return ggml_allspark_set_rows(ctx, dst);
         case GGML_OP_ARANGE:
             return ggml_allspark_arange(ctx, dst);
         case GGML_OP_FILL:
@@ -997,6 +1001,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_GET_ROWS:
+            return ggml_allspark_supports_get_rows(op);
+        case GGML_OP_SET_ROWS:
+            return ggml_allspark_supports_set_rows(op);
         case GGML_OP_ARANGE:
             return ggml_allspark_supports_arange(op);
         case GGML_OP_FILL:

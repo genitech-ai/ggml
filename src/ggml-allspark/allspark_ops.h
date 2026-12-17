@@ -4,6 +4,36 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Checks GET_ROWS scalar tensor metadata for ACLIB submission.
+ * @param dst The output node and its table and indices.
+ * @return True when the scalar path can be represented.
+ */
+bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues indexed row selection and any needed conversion.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The GET_ROWS node and its sources.
+ * @return True when all operations are submitted.
+ */
+bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks SET_ROWS scalar tensor metadata for ACLIB submission.
+ * @param dst The output node and its update, index and destination sources.
+ * @return True when the scalar path can be represented.
+ */
+bool ggml_allspark_supports_set_rows(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues in-place row updates and needed conversions.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The SET_ROWS node and its sources.
+ * @return True when all operations are submitted.
+ */
+bool ggml_allspark_set_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether an ARANGE node has a representable ACLIB sequence.
  * @param dst The F32 sequence output and its scalar parameters.
  * @return True when its length and scalar parameters can be submitted.
