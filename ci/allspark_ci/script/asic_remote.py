@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import time
 
-import asic_board_config
 import runner
 
 
@@ -20,36 +19,26 @@ def command_result(output):
         line = raw.strip()
         if not line or line.startswith("Warning:") or line.lower().endswith("password:"):
             continue
-        # A forced PTY can append one closing message per SSH hop.
-        if re.fullmatch(r"Connection to \S+ closed(?: by remote host)?\.", line):
-            continue
         lines.append(line)
     if not lines:
         raise runner.RunError("ASIC board probe returned no output")
     return lines[-1]
 
 
-def password(endpoint, secret_dir=None):
+def password(endpoint):
     variable = f"GX815P_{endpoint.upper()}_PASSWORD_FILE"
-    path = secret_dir / endpoint if secret_dir else Path(os.environ.get(variable, ""))
+    path = Path(os.environ.get(variable, ""))
     if not path.is_file():
-        if secret_dir:
-            raise runner.RunError(f"missing staged ASIC {endpoint} password file")
         raise runner.RunError(f"set {variable} to the Jenkins Secret File")
     value = path.read_text().rstrip("\r\n")
     if not value or any(character in value for character in "\r\n\0"):
-        label = endpoint if secret_dir else variable
-        raise runner.RunError(f"invalid password file for {label}")
+        raise runner.RunError(f"invalid password file for {variable}")
     return value
 
 
 class SSHTransport:
     def __init__(self, board, console):
         self.console = console
-        secret_dir = None
-        if "jenkins_ssh" in board:
-            board = board["jenkins_ssh"]
-            secret_dir = asic_board_config.JENKINS_CONFIG.parents[1] / ".asic-secrets"
         self.alias = "host_ssh" in board
         self.destination = {}
         self.options = {}
@@ -62,27 +51,12 @@ class SSHTransport:
                 options += ["-o", "BatchMode=yes"]
             else:
                 destination = board[endpoint + "_user"] + "@" + board[endpoint]
-                self.passwords[endpoint] = password(endpoint, secret_dir)
+                self.passwords[endpoint] = password(endpoint)
                 options += ["-o", f"Port={board[endpoint + '_port']}", "-o", "StrictHostKeyChecking=accept-new",
-                            "-o", "BatchMode=no", "-o", "LogLevel=ERROR",
                             "-o", "PubkeyAuthentication=no", "-o", "PreferredAuthentications=password",
                             "-o", "NumberOfPasswordPrompts=1", "-o", "ControlPath=none"]
             self.destination[endpoint] = destination
             self.options[endpoint] = options
-
-    def _login_error(self, endpoint, output, timed_out):
-        # The upper host can reject its password while we wait for the board prompt.
-        if self.destination["host"] in output and "Permission denied" in output:
-            endpoint = "host"
-        reason = "password prompt timed out" if timed_out else "connection closed"
-        # Never copy the authentication transcript into the CI report.
-        for message in ("Permission denied", "Connection refused", "No route to host",
-                        "Connection timed out", "Host key verification failed"):
-            if message.lower() in output.lower():
-                reason = message
-                break
-        return runner.RunError(
-            f"ASIC SSH connection or authentication failed for {endpoint} ({self.destination[endpoint]}): {reason}")
 
     def _run(self, argv, endpoints, timeout, capture=False, refresh=None):
         # Only the Jenkins Test node needs pexpect. Never pass either password to a shell.
@@ -103,9 +77,8 @@ class SSHTransport:
                     destination = self.destination[endpoint]
                     prompt = r"(?im)^\r?" + re.escape(destination) + r"'s password:\s*$"
                     wait = max(0, min(30, deadline - time.monotonic()))
-                    status = child.expect([prompt, pexpect.EOF, pexpect.TIMEOUT], timeout=wait)
-                    if status:
-                        raise self._login_error(endpoint, child.before, status == 2)
+                    if child.expect([prompt, pexpect.EOF, pexpect.TIMEOUT], timeout=wait):
+                        raise runner.RunError(f"ASIC SSH connection or authentication failed for {endpoint}")
                     child.sendline(self.passwords[endpoint])
             while True:
                 remaining = deadline - time.monotonic()
@@ -121,9 +94,9 @@ class SSHTransport:
             output = child.before.replace("\r\n", "\n")
             child.close()
             status = child.exitstatus if child.exitstatus is not None else 255
-            for value in self.passwords.values():
-                output = output.replace(value, "***")
             if not capture or status:
+                for value in self.passwords.values():
+                    output = output.replace(value, "***")
                 self.console.write(output.encode())
                 self.console.flush()
             self.last_output = output

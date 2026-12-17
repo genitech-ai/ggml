@@ -127,9 +127,7 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 | `GX815P_BOARD_CREDENTIAL_ID` | PyTorch A-core Secret File 的 Jenkins 凭据 ID |
 | `GX815P_KERNELBUFFER_POLICY` | 受管 P1A、P1B 默认 `apply`，可设为 `check` 仅检查。自定义站点默认 `check` |
 
-作业参数 `GX815P_BOARD_SELECTION` 默认 `auto`，也可指定 `p1a` 或 `p1b`。资源名为 `<池标签>_<板卡 ID>`。Pipeline 取得锁后从资源名提取 `ALLSPARK_ASIC_BOARD`，仅在 Test 阶段绑定 `GX815P_HOST_PASSWORD_FILE` 和 `GX815P_BOARD_PASSWORD_FILE`。两份文件各含一行密码。只在受信任的 checkout 上使用板卡凭据。
-
-外部流水线 `ggml_asic` 使用 `ASIC_BOARD` 选择板卡。对 Jenkins 生成的 `out/asic-boards.json`，受管 P1A、P1B 使用仓库拓扑，先登录上位机，再由上位机执行 SSH 登录 A-core，无需开启 TCP 转发。Test 阶段从工作区 `.asic-secrets/host` 和 `.asic-secrets/board` 分别读取两跳凭据。自定义站点仍使用其配置的 SSH 别名和认证方式。
+仓库内 `Jenkinsfile.asic` 的 `GX815P_BOARD_SELECTION` 默认选择 `p1b`，也可选 `auto` 或 `p1a`。指定板卡时使用大写资源后缀，例如 `asic-37.202_P1B`。Pipeline 取得锁后从资源名提取 `ALLSPARK_ASIC_BOARD`，仅在 Test 阶段绑定 `GX815P_HOST_PASSWORD_FILE` 和 `GX815P_BOARD_PASSWORD_FILE`。两份文件各含一行密码。只在受信任的 checkout 上使用板卡凭据。
 
 默认拓扑见 [config/asic_boards.json](config/asic_boards.json)。执行节点需要 OpenSSH、SCP 和 Python `pexpect`。上位机需支持 SSH、SCP、`flock`、`cmp`、`tar`、`sha256sum`，并能访问对应 A-core。两跳 SSH 接受首次连接的主机密钥，拒绝密钥变更。A-core 需具备 Python 3.8 或更高版本、支持 JSON 输出的 `findmnt`、`sha256sum`、`ldd`、`fuser`，允许访问 NPU 和读取 `dmesg`。这与 PyTorch 使用的板端系统 Python 相同。
 
