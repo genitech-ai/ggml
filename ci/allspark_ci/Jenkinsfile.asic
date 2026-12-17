@@ -2,7 +2,7 @@
 pipeline {
     agent { label "${env.GX815P_ASIC_AGENT ?: 'linux'}" }
     parameters {
-        choice(name: 'GX815P_BOARD_SELECTION', choices: ['p1b', 'auto', 'p1a'], description: 'GX815P ASIC board')
+        choice(name: 'GX815P_BOARD_SELECTION', choices: ['auto', 'p1a', 'p1b'], description: 'GX815P ASIC board')
     }
     environment {
         ALLSPARK_SOURCE_MODE = 'checkout'
@@ -25,14 +25,14 @@ pipeline {
             steps {
                 script {
                     def pool = env.GX815P_BOARD_POOL ?: 'asic-37.202'
-                    def selection = params.GX815P_BOARD_SELECTION ?: 'p1b'
+                    def selection = params.GX815P_BOARD_SELECTION ?: 'auto'
                     if (!(selection in ['auto', 'p1a', 'p1b'])) {
                         error('Invalid GX815P board selection')
                     }
                     if (!env.GX815P_HOST_CREDENTIAL_ID || !env.GX815P_BOARD_CREDENTIAL_ID) {
                         error('Configure the upper-host and A-core Secret File credential IDs')
                     }
-                    def request = selection == 'auto' ? [label: pool, quantity: 1] : [resource: "${pool}_${selection.toUpperCase()}"]
+                    def request = selection == 'auto' ? [label: pool, quantity: 1] : [resource: "${pool}_${selection}"]
                     request.variable = 'GX815P_RESOURCE'
                     lock(request) {
                         def board = env.GX815P_RESOURCE.tokenize('_').last().toLowerCase()
