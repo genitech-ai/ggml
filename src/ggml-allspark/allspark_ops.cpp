@@ -1243,6 +1243,9 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
         case GGML_OP_SQRT:
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
                 ggml_are_same_shape(dst, src);
+        case GGML_OP_NORM:
+        case GGML_OP_RMS_NORM:
+            return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
         default:
             return false;
     }
@@ -1342,4 +1345,30 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SqrtOp>(
         ctx, dst, allspark::aclib::SqrtAttrs{});
+}
+
+/**
+ * @brief Submits F32 row layer normalization without affine inputs.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Normalization node and input.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    float eps;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::LayerNormOp>(
+        ctx, dst, allspark::aclib::LayerNormAttrs({dst->ne[0]}, eps, false, false));
+}
+
+/**
+ * @brief Submits F32 row RMS normalization without weights.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Normalization node and input.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    float eps;
+    memcpy(&eps, dst->op_params, sizeof(eps));
+    return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::RmsNormOp>(
+        ctx, dst, allspark::aclib::RmsNormAttrs({dst->ne[0]}, eps));
 }
