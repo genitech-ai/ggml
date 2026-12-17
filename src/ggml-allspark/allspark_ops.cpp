@@ -1246,6 +1246,15 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
+        case GGML_OP_TRI:
+            return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
+                ggml_are_same_shape(dst, src) && ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
+                src->ne[0] == src->ne[1] && dst->op_params[0] >= GGML_TRI_TYPE_UPPER_DIAG &&
+                dst->op_params[0] <= GGML_TRI_TYPE_LOWER;
+        case GGML_OP_GROUP_NORM:
+            return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src) &&
+                src->nb[0] == element_size && dst->op_params[0] > 0 &&
+                (dst->view_src != nullptr || ggml_is_contiguous(dst));
         default:
             return false;
     }
@@ -1371,4 +1380,64 @@ bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * d
     memcpy(&eps, dst->op_params, sizeof(eps));
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::RmsNormOp>(
         ctx, dst, allspark::aclib::RmsNormAttrs({dst->ne[0]}, eps));
+}
+
+/**
+ * @brief Submits a triangular extraction using the selected diagonal.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst TRI node and its input.
+ * @return True when submission and copyback were queued.
+ */
+bool ggml_allspark_tri(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_single(dst)) return false;
+    switch ((ggml_tri_type) dst->op_params[0]) {
+        case GGML_TRI_TYPE_UPPER_DIAG:
+            return ggml_allspark_single_op<allspark::aclib::TriuOp>(ctx, dst, allspark::aclib::TriuAttrs(0));
+        case GGML_TRI_TYPE_UPPER:
+            return ggml_allspark_single_op<allspark::aclib::TriuOp>(ctx, dst, allspark::aclib::TriuAttrs(1));
+        case GGML_TRI_TYPE_LOWER_DIAG:
+            return ggml_allspark_single_op<allspark::aclib::TrilOp>(ctx, dst, allspark::aclib::TrilAttrs(0));
+        case GGML_TRI_TYPE_LOWER:
+            return ggml_allspark_single_op<allspark::aclib::TrilOp>(ctx, dst, allspark::aclib::TrilAttrs(-1));
+        default: return false;
+    }
+}
+
+/**
+ * @brief Submits per-batch group normalization, including in-place views.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst GROUP_NORM node and its input.
+ * @return True when the operation was queued.
+ */
+bool ggml_allspark_group_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_single(dst)) return false;
+    const ggml_tensor * src = dst->src[0];
+    ggml_allspark_tensor_layout input, output, affine;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input.append(src->ne[axis], src->nb[axis] / sizeof(float));
+        output.append(dst->ne[axis], dst->nb[axis] / sizeof(float));
+    }
+    affine.append(src->ne[2], 1);
+    const size_t affine_bytes = size_t(src->ne[2]) * sizeof(float);
+    if (affine_bytes > SIZE_MAX / 2) return false;
+    ggml_allspark_pool_alloc placeholders(ctx);
+    if (!placeholders.alloc(2 * affine_bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+    const auto dtype = allspark::aclib::DataType::kFloat32;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = { ggml_allspark_bind_aclib_tensor(dtype, src->data, input),
+        ggml_allspark_bind_aclib_tensor(dtype, placeholders.data(), affine),
+        ggml_allspark_bind_aclib_tensor(dtype, (char *) placeholders.data() + affine_bytes, affine) };
+    pending->outputs = { ggml_allspark_bind_aclib_tensor(dtype, dst->data, output) };
+    float epsilon;
+    memcpy(&epsilon, dst->op_params + 1, sizeof(epsilon));
+    const allspark::aclib::GroupNormAttrs attrs(dst->op_params[0], epsilon, false, false);
+    if (dst->view_src != nullptr) {
+        pending->op = std::make_unique<allspark::aclib::GroupNormOp_>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    } else {
+        pending->op = std::make_unique<allspark::aclib::GroupNormOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    }
+    placeholders.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    placeholders.allow_release();
+    return true;
 }
