@@ -192,6 +192,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::InterpolateOp>, std::unique_ptr<allspark::aclib::IndexSelectOp>,
                  std::unique_ptr<allspark::aclib::CastOp>, std::unique_ptr<allspark::aclib::ScatterOp_>,
                  std::unique_ptr<allspark::aclib::DequantizeOp>,
+                 std::unique_ptr<allspark::aclib::DiagEmbedOp>, std::unique_ptr<allspark::aclib::SolveTriangularOp>,
                  std::unique_ptr<allspark::aclib::LayerNormOp>, std::unique_ptr<allspark::aclib::RmsNormOp>,
                  std::unique_ptr<allspark::aclib::TriuOp>, std::unique_ptr<allspark::aclib::TrilOp>,
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
