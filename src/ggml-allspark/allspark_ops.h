@@ -116,6 +116,22 @@ bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 bool ggml_allspark_supports_single(const ggml_tensor * dst);
 
 /**
+ * @brief Submits a triangular extraction using the selected diagonal.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst TRI node and its input.
+ * @return True when submission and copyback were queued.
+ */
+bool ggml_allspark_tri(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits per-batch group normalization, including in-place views.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst GROUP_NORM node and its input.
+ * @return True when the operation was queued.
+ */
+bool ggml_allspark_group_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits a row reduction with a retained last axis.
  * @param ctx Backend context owning the stream and pool.
  * @param dst SUM_ROWS node with an F32 source.
