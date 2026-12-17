@@ -164,11 +164,12 @@ private:
 };
 
 /**
- * @brief Owns an ACLIB operator, scalar inputs and descriptors until stream completion.
+ * @brief Owns an ACLIB operator, descriptors and host transfer data until stream completion.
  */
 struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
+    std::vector<int64_t> host_indices;
     allspark::aclib::MixedInputs mixed_inputs;
     allspark::aclib::Scalars scalars;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
@@ -184,7 +185,9 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
                  std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,
                  std::unique_ptr<allspark::aclib::EinsumOp>, std::unique_ptr<allspark::aclib::CopyOp>,
-                 std::unique_ptr<allspark::aclib::ConcatOp>,
+                 std::unique_ptr<allspark::aclib::ConcatOp>, std::unique_ptr<allspark::aclib::TopkOp>,
+                 std::unique_ptr<allspark::aclib::ArgsortOp>,
+                 std::unique_ptr<allspark::aclib::InterpolateOp>, std::unique_ptr<allspark::aclib::IndexSelectOp>,
                  std::unique_ptr<allspark::aclib::LayerNormOp>, std::unique_ptr<allspark::aclib::RmsNormOp>,
                  std::unique_ptr<allspark::aclib::TriuOp>, std::unique_ptr<allspark::aclib::TrilOp>,
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>> op;

@@ -1,6 +1,51 @@
 #pragma once
 
 #include "common.h"
+
+/**
+ * @brief Checks a TOP_K node for the release-note contract.
+ * @param dst The index output and F32 input.
+ * @return True if the metadata is representable.
+ */
+bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues row-wise top-k indices and discards the values output.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst The supported TOP_K node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a descending ARGSORT node for the release-note contract.
+ * @param dst The index output and F32 input.
+ * @return True if the metadata is representable.
+ */
+bool ggml_allspark_supports_argsort(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a full row-wise descending index sort.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst The supported ARGSORT node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a resampling node for representable ACLIB metadata.
+ * @param dst The UPSCALE output and F32 input.
+ * @return True when the requested mode and shapes are supported.
+ */
+bool ggml_allspark_supports_upscale(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues index selection and spatial interpolation for UPSCALE.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The supported UPSCALE node.
+ * @return True if all operations were submitted successfully.
+ */
+bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 #include "op_tensor.h"
 
 /**
