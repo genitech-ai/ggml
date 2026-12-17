@@ -4,6 +4,240 @@
 #include <cmath>
 #include <limits>
 
+/**
+ * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Graph node used for diagnostics.
+ * @param pending Operator and descriptors transferred to the backend.
+ * @return True if submission succeeds.
+ */
+static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        std::unique_ptr<ggml_allspark_inflight_op> pending);
+
+/**
+ * @brief Checks a TOP_K node for the release-note contract.
+ * @param dst The index output and F32 input.
+ * @return True if the metadata is representable.
+ */
+bool ggml_allspark_supports_top_k(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_I32 || dst->src[0]->type != GGML_TYPE_F32) return false;
+    const auto * src = dst->src[0];
+    if (src->ne[0] <= 0 || src->ne[0] - 1 > INT32_MAX || dst->ne[0] < 0 || dst->ne[0] > src->ne[0] ||
+        src->nb[1] % sizeof(float) != 0 || src->nb[1] / sizeof(float) > INT64_MAX || !ggml_is_contiguous(dst)) return false;
+    int64_t rows = 1;
+    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] <= 0 || dst->ne[axis] != src->ne[axis] || src->ne[axis] > INT64_MAX / rows) return false;
+        rows *= src->ne[axis];
+    }
+    return src->ne[0] <= INT64_MAX / rows && (dst->ne[0] == 0 || dst->ne[0] <= INT64_MAX / rows / int64_t(sizeof(float)));
+}
+
+/**
+ * @brief Enqueues row-wise top-k indices and discards the values output.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst The supported TOP_K node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_top_k(dst)) return false;
+    if (dst->ne[0] == 0) return true;
+    const auto * src = dst->src[0];
+    ggml_allspark_pool_alloc values(ctx);
+    if (!values.alloc(ggml_nbytes(dst), GGML_ALLSPARK_ALIGNMENT)) return false;
+    ggml_allspark_tensor_layout input, output;
+    input.append(ggml_nrows(src), src->nb[1] / sizeof(float));
+    input.append(src->ne[0], 1);
+    output.append(ggml_nrows(dst), dst->ne[0]);
+    output.append(dst->ne[0], 1);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, values.data(), output),
+                        ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kInt32, dst->data, output)};
+    pending->op = std::make_unique<allspark::aclib::TopkOp>(pending->inputs, pending->outputs,
+        allspark::aclib::TopkAttrs(dst->ne[0], -1, true, false), ctx.aclib);
+    values.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    values.allow_release();
+    return true;
+}
+
+/**
+ * @brief Checks a descending ARGSORT node for the release-note contract.
+ * @param dst The index output and F32 input.
+ * @return True if the metadata is representable.
+ */
+bool ggml_allspark_supports_argsort(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_I32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_i32(dst, 0) != GGML_SORT_ORDER_DESC) return false;
+    const auto * src = dst->src[0];
+    if (src->ne[0] <= 0 || src->ne[0] > INT32_MAX || src->nb[1] % sizeof(float) != 0 || src->nb[1] / sizeof(float) > INT64_MAX ||
+        !ggml_is_contiguous(dst)) return false;
+    int64_t rows = 1;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] <= 0 || dst->ne[axis] != src->ne[axis]) return false;
+        if (axis > 0) {
+            if (src->ne[axis] > INT64_MAX / rows) return false;
+            rows *= src->ne[axis];
+        }
+    }
+    return src->ne[0] <= INT64_MAX / rows / int64_t(sizeof(float));
+}
+
+/**
+ * @brief Enqueues a full row-wise descending index sort.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst The supported ARGSORT node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_argsort(dst)) return false;
+    const auto * src = dst->src[0];
+    ggml_allspark_tensor_layout input, output;
+    input.append(ggml_nrows(src), src->nb[1] / sizeof(float));
+    input.append(src->ne[0], 1);
+    output.append(ggml_nrows(dst), dst->ne[0]);
+    output.append(dst->ne[0], 1);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kInt32, dst->data, output)};
+    pending->op = std::make_unique<allspark::aclib::ArgsortOp>(pending->inputs, pending->outputs,
+        allspark::aclib::ArgsortAttrs(-1, true, false), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks a resampling node for representable ACLIB metadata.
+ * @param dst The UPSCALE output and F32 input.
+ * @return True when the requested mode and shapes are supported.
+ */
+bool ggml_allspark_supports_upscale(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(dst)) return false;
+    const int32_t flags = ggml_get_op_params_i32(dst, 0);
+    const int32_t mode = flags & 0xff;
+    if (mode >= GGML_SCALE_MODE_COUNT || (flags & ~(0xff | GGML_SCALE_FLAG_ALIGN_CORNERS | GGML_SCALE_FLAG_ANTIALIAS)) ||
+        ((flags & GGML_SCALE_FLAG_ANTIALIAS) && (mode != GGML_SCALE_MODE_BILINEAR || (flags & GGML_SCALE_FLAG_ALIGN_CORNERS)))) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->src[0]->ne[axis] <= 0 || dst->src[0]->nb[axis] % sizeof(float) != 0 ||
+            dst->src[0]->nb[axis] / sizeof(float) > INT64_MAX) return false;
+        const int64_t input_size = dst->src[0]->ne[axis];
+        const int64_t output_size = dst->ne[axis];
+        if (input_size != output_size && (axis >= 2 || mode == GGML_SCALE_MODE_NEAREST)) {
+            float scale = float(output_size) / float(input_size);
+            if ((flags & GGML_SCALE_FLAG_ALIGN_CORNERS) && axis < 2 && input_size > 1 && output_size > 1) {
+                scale = float(output_size - 1) / float(input_size - 1);
+            }
+            if (double(float(output_size - 1) / scale) >= double(input_size)) return false;
+        }
+    }
+    std::array<int64_t, GGML_MAX_DIMS> shape{};
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) shape[axis] = dst->src[0]->ne[axis];
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (shape[axis] != dst->ne[axis] && (axis >= 2 || mode == GGML_SCALE_MODE_NEAREST)) {
+            if (uint64_t(dst->ne[axis]) > SIZE_MAX / sizeof(int64_t)) return false;
+            shape[axis] = dst->ne[axis];
+            int64_t elements = 1;
+            for (const auto extent : shape) {
+                if (extent > INT64_MAX / elements / int64_t(sizeof(float))) return false;
+                elements *= extent;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues index selection and spatial interpolation for UPSCALE.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The supported UPSCALE node.
+ * @return True if all operations were submitted successfully.
+ */
+bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_upscale(dst)) return false;
+    using namespace allspark::aclib;
+    const auto * src = dst->src[0];
+    const int32_t flags = ggml_get_op_params_i32(dst, 0);
+    const int32_t mode = flags & 0xff;
+    const bool aligned = flags & GGML_SCALE_FLAG_ALIGN_CORNERS;
+    std::array<int64_t, GGML_MAX_DIMS> shape{}, strides{};
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        shape[axis] = src->ne[axis];
+        strides[axis] = src->nb[axis] / sizeof(float);
+    }
+    std::vector<int> axes;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] != dst->ne[axis] && (axis >= 2 || mode == GGML_SCALE_MODE_NEAREST)) axes.push_back(axis);
+    }
+    std::vector<std::unique_ptr<ggml_allspark_pool_alloc>> temporaries;
+    void * current = src->data;
+    for (size_t step = 0; step < axes.size(); ++step) {
+        const int axis = axes[step];
+        const int64_t input_size = shape[axis];
+        const int64_t output_size = dst->ne[axis];
+        float scale = float(output_size) / float(input_size);
+        if (aligned && axis < 2 && input_size > 1 && output_size > 1) scale = float(output_size - 1) / float(input_size - 1);
+        auto host = std::make_unique<ggml_allspark_inflight_op>();
+        host->host_indices.resize(output_size);
+        for (int64_t index = 0; index < output_size; ++index) {
+            host->host_indices[index] = int64_t(float(index) / scale);
+            if (host->host_indices[index] >= input_size) return false;
+        }
+        auto index_memory = std::make_unique<ggml_allspark_pool_alloc>(ctx);
+        if (!index_memory->alloc(size_t(output_size) * sizeof(int64_t), GGML_ALLSPARK_ALIGNMENT)) return false;
+        void * indices = index_memory->data();
+        index_memory->defer_release();
+        temporaries.push_back(std::move(index_memory));
+        const void * host_data = host->host_indices.data();
+        ctx.inflight.push_back(std::move(host));
+        if (!ggml_allspark_check(ctx.memcpy_async(indices, host_data, size_t(output_size) * sizeof(int64_t),
+                rtMemcpyHostToDevice, ctx.stream), "UPSCALE index copy", ctx.device)) return false;
+        ggml_allspark_tensor_layout input_layout, output_layout, index_layout;
+        for (int dim = GGML_MAX_DIMS - 1; dim >= 0; --dim) input_layout.append(shape[dim], strides[dim]);
+        shape[axis] = output_size;
+        int64_t dense = 1;
+        for (int dim = 0; dim < GGML_MAX_DIMS; ++dim) {
+            strides[dim] = dense;
+            if (shape[dim] > INT64_MAX / dense) return false;
+            dense *= shape[dim];
+        }
+        for (int dim = GGML_MAX_DIMS - 1; dim >= 0; --dim) output_layout.append(shape[dim], strides[dim]);
+        index_layout.append(output_size, 1);
+        void * output = dst->data;
+        auto temporary = std::make_unique<ggml_allspark_pool_alloc>(ctx);
+        if (uint64_t(dense) > SIZE_MAX / sizeof(float) || !temporary->alloc(size_t(dense) * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) return false;
+        output = temporary->data();
+        temporary->defer_release();
+        temporaries.push_back(std::move(temporary));
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, current, input_layout),
+                           ggml_allspark_bind_aclib_tensor(DataType::kInt64, indices, index_layout)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, output, output_layout)};
+        pending->op = std::make_unique<IndexSelectOp>(pending->inputs, pending->outputs, IndexSelectAttrs(3 - axis), ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+        current = output;
+    }
+    {
+        ggml_allspark_tensor_layout input_layout, output_layout;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            input_layout.append(shape[axis], strides[axis]);
+            output_layout.append(dst->ne[axis], dst->nb[axis] / sizeof(float));
+        }
+        InterpolateAttrs attrs;
+        attrs.layout = "NCHW";
+        attrs.size = std::vector<int64_t>{dst->ne[1], dst->ne[0]};
+        attrs.mode = mode == GGML_SCALE_MODE_NEAREST ? "nearest" : mode == GGML_SCALE_MODE_BILINEAR ? "bilinear" : "bicubic";
+        if (mode != GGML_SCALE_MODE_NEAREST) attrs.align_corners = aligned;
+        attrs.antialias = flags & GGML_SCALE_FLAG_ANTIALIAS;
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, current, input_layout)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, dst->data, output_layout)};
+        pending->op = std::make_unique<InterpolateOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    }
+    for (auto & temporary : temporaries) temporary->allow_release();
+    return true;
+}
+
 // pool
 
 /**
