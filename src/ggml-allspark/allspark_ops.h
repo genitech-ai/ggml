@@ -15,6 +15,7 @@ bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether a REPEAT node can be represented by ACLIB.
+ *
  * @param dst The repeat output and its source tensor.
  * @return True if the repeat metadata is supported.
  */
@@ -24,10 +25,16 @@ bool ggml_allspark_supports_repeat(const ggml_tensor * dst);
  * @brief Enqueues four-dimensional tensor repetition on the backend stream.
  *
  * The source and destination must satisfy ggml_allspark_supports_repeat.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The repeat output and its source tensor.
  * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether a single-input operation has representable metadata.
+ *
  * @param dst The graph node and its source.
  * @return True for the supported type, shape and stride combinations.
  */
@@ -40,14 +47,6 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst);
  * @return True when queued successfully.
  */
 bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/**
- * @brief Submits a tensor tiling operation.
- * @param ctx Backend context owning the stream and pool.
- * @param dst REPEAT node and its shape source.
- * @return True when queued successfully.
- */
-bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether a full SUM node is representable by ACLIB.
@@ -100,7 +99,10 @@ bool ggml_allspark_supports_argmax(const ggml_tensor * dst);
  * @note NaN input is outside the batch contract.
  */
 bool ggml_allspark_argmax(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits a same-type logical tensor copy.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst DUP node and its source.
  * @return True when queued successfully.
