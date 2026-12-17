@@ -181,7 +181,10 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::SoftplusOp>, std::unique_ptr<allspark::aclib::GeluOp>,
                  std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::LogOp>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
-                 std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>> op;
+                 std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
+                 std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,
+                 std::unique_ptr<allspark::aclib::EinsumOp>, std::unique_ptr<allspark::aclib::CopyOp>,
+                 std::unique_ptr<allspark::aclib::ConcatOp>> op;
 };
 
 /**

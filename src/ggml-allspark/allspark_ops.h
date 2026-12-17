@@ -4,6 +4,81 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Checks whether an ARANGE node has a representable ACLIB sequence.
+ * @param dst The F32 sequence output and its scalar parameters.
+ * @return True when its length and scalar parameters can be submitted.
+ */
+bool ggml_allspark_supports_arange(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a one-dimensional F32 sequence on the backend stream.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported ARANGE output and its scalar parameters.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks whether a non-inplace FILL node matches FullLike.
+ * @param dst The fill output and its source tensor.
+ * @return True for supported nonempty F32 and F16 tensors.
+ */
+bool ggml_allspark_supports_fill(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a non-inplace constant fill on the backend stream.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported FILL output and its source tensor.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks whether an SSM_CONV node matches the sliding-window contract.
+ * @param dst The convolution output and its two F32 sources.
+ * @return True for representable sliding-window inputs.
+ */
+bool ggml_allspark_supports_ssm_conv(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a channelwise sliding-window dot product using Einsum.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported SSM_CONV output and its sources.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks an in-place SET node's destination view and input metadata.
+ * @param dst The SET output and its sources.
+ * @return True when the requested rows are valid and nonoverlapping.
+ */
+bool ggml_allspark_supports_set(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues an in-place SET using a staged input and row copies.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported SET node.
+ * @return True if all copies were submitted, false otherwise.
+ */
+bool ggml_allspark_set(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks whether CONCAT tensors have representable byte or scalar layouts.
+ * @param dst The concatenation output and two inputs.
+ * @return True for supported shapes, types and strides.
+ */
+bool ggml_allspark_supports_concat(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues CONCAT, materializing strided inputs where needed.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported CONCAT output and two inputs.
+ * @return True if all operations were submitted, false otherwise.
+ */
+bool ggml_allspark_concat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Enqueues natural logarithm on the backend stream.
  *
  * Uses floating-point input and output of the same shape and type.
