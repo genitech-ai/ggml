@@ -238,6 +238,159 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
     return true;
 }
 
+/**
+ * @brief Checks that a tensor has nonempty, element-addressable dimensions.
+ * @param tensor Tensor metadata without requiring allocated storage.
+ * @param unit Number of bytes per descriptor element.
+ * @return True if the dimensions and strides fit the ACLIB descriptor.
+ */
+static bool ggml_allspark_descriptor_valid(const ggml_tensor * tensor, size_t unit) {
+    if (!tensor || !unit) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (tensor->ne[axis] <= 0 || tensor->nb[axis] % unit || tensor->nb[axis] / unit > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Builds an outermost-first descriptor using existing tensor strides.
+ * @param tensor Tensor with validated dimensions and strides.
+ * @param unit Bytes per descriptor element.
+ * @return The non-owning layout metadata.
+ */
+static ggml_allspark_tensor_layout ggml_allspark_descriptor_layout(const ggml_tensor * tensor, size_t unit) {
+    ggml_allspark_tensor_layout layout;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        layout.append(tensor->ne[axis], tensor->nb[axis] / unit);
+    }
+    return layout;
+}
+
+/**
+ * @brief Checks whether CONT can be represented by ACLIB.
+ * @param dst The CONT node and its source.
+ * @return True for nonempty representable same-type copies.
+ */
+bool ggml_allspark_supports_cont(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type || dst->type < 0 || dst->type >= GGML_TYPE_COUNT) return false;
+    const auto * src = dst->src[0];
+    const int64_t block = ggml_blck_size(dst->type);
+    const size_t bytes = ggml_type_size(dst->type);
+    if (!block || !bytes || src->ne[0] % block || dst->ne[0] % block ||
+        !ggml_allspark_descriptor_valid(src, block == 1 && ggml_allspark_dtype(dst->type) != allspark::aclib::DataType::kDefault ? bytes : 1) ||
+        !ggml_allspark_descriptor_valid(dst, block == 1 && ggml_allspark_dtype(dst->type) != allspark::aclib::DataType::kDefault ? bytes : 1)) return false;
+    return ggml_nelements(src) == ggml_nelements(dst) && ggml_is_contiguous(dst);
+}
+
+/**
+ * @brief Enqueues a logical copy with the requested output shape.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported CONT node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_cont(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_cont(dst)) return false;
+    const auto * src = dst->src[0];
+    const int64_t block = ggml_blck_size(dst->type);
+    const size_t bytes = ggml_type_size(dst->type);
+    auto dtype = ggml_allspark_dtype(dst->type);
+    const bool raw = block != 1 || dtype == allspark::aclib::DataType::kDefault;
+    ggml_allspark_tensor_layout input, output;
+    if (raw) {
+        dtype = allspark::aclib::DataType::kUint8;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            input.append(axis == 0 ? src->ne[axis] / block : src->ne[axis], src->nb[axis]);
+            output.append(axis == 0 ? dst->ne[axis] / block : dst->ne[axis], dst->nb[axis]);
+        }
+        input.append(bytes, 1);
+        output.append(bytes, 1);
+    } else {
+        input = ggml_allspark_descriptor_layout(src, bytes);
+        output = ggml_allspark_descriptor_layout(dst, bytes);
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output)};
+    pending->op = std::make_unique<allspark::aclib::ContiguousOp>(pending->inputs, pending->outputs,
+        allspark::aclib::ContiguousAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks the GGML diagonal embedding metadata.
+ * @param dst The DIAG node and its source.
+ * @return True for representable supported input and output layouts.
+ */
+bool ggml_allspark_supports_diag(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return false;
+    const auto * src = dst->src[0];
+    if (src->type != dst->type || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16)) return false;
+    const size_t bytes = ggml_type_size(dst->type);
+    return ggml_allspark_descriptor_valid(src, bytes) && ggml_allspark_descriptor_valid(dst, bytes) &&
+        src->ne[1] == 1 && src->nb[0] == bytes && dst->ne[0] == src->ne[0] && dst->ne[1] == src->ne[0] &&
+        dst->ne[2] == src->ne[2] && dst->ne[3] == src->ne[3] && ggml_is_contiguous(dst);
+}
+
+/**
+ * @brief Enqueues a batched main diagonal embedding.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported DIAG node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_diag(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_diag(dst)) return false;
+    const auto * src = dst->src[0];
+    const size_t bytes = ggml_type_size(dst->type);
+    ggml_allspark_tensor_layout input;
+    for (int axis : {3, 2, 0}) input.append(src->ne[axis], src->nb[axis] / bytes);
+    const auto output = ggml_allspark_descriptor_layout(dst, bytes);
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output)};
+    pending->op = std::make_unique<allspark::aclib::DiagEmbedOp>(pending->inputs, pending->outputs,
+        allspark::aclib::DiagEmbedAttrs(0, -2, -1), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks the GGML lower triangular solve metadata.
+ * @param dst The SOLVE_TRI node and its sources.
+ * @return True for representable F32 inputs and output.
+ */
+bool ggml_allspark_supports_solve_tri(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * lhs = dst->src[0];
+    const auto * rhs = dst->src[1];
+    return dst->type == GGML_TYPE_F32 && lhs->type == dst->type && rhs->type == dst->type &&
+        ggml_allspark_descriptor_valid(lhs, sizeof(float)) && ggml_allspark_descriptor_valid(rhs, sizeof(float)) &&
+        ggml_allspark_descriptor_valid(dst, sizeof(float)) && lhs->ne[0] == lhs->ne[1] &&
+        lhs->ne[1] == rhs->ne[1] && lhs->ne[2] == rhs->ne[2] && lhs->ne[3] == rhs->ne[3] &&
+        ggml_are_same_shape(dst, rhs);
+}
+
+/**
+ * @brief Enqueues a left lower triangular solve.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported SOLVE_TRI node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_solve_tri(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_solve_tri(dst)) return false;
+    const auto dtype = allspark::aclib::DataType::kFloat32;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (int index = 0; index < 2; ++index) {
+        auto * src = dst->src[index];
+        pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(dtype, src->data,
+            ggml_allspark_descriptor_layout(src, sizeof(float))));
+    }
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data,
+        ggml_allspark_descriptor_layout(dst, sizeof(float)))};
+    pending->op = std::make_unique<allspark::aclib::SolveTriangularOp>(pending->inputs, pending->outputs,
+        allspark::aclib::SolveTriangularAttrs(false, true, false), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
 // pool
 
 /**

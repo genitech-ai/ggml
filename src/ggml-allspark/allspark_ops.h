@@ -84,6 +84,51 @@ bool ggml_allspark_supports_set_rows(const ggml_tensor * dst);
 bool ggml_allspark_set_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks whether CONT can be represented by ACLIB.
+ * @param dst The CONT node and its source.
+ * @return True for nonempty representable same-type copies.
+ */
+bool ggml_allspark_supports_cont(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a logical copy with the requested output shape.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported CONT node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_cont(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the GGML diagonal embedding metadata.
+ * @param dst The DIAG node and its source.
+ * @return True for representable supported input and output layouts.
+ */
+bool ggml_allspark_supports_diag(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a batched main diagonal embedding.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported DIAG node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_diag(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the GGML lower triangular solve metadata.
+ * @param dst The SOLVE_TRI node and its sources.
+ * @return True for representable F32 inputs and output.
+ */
+bool ggml_allspark_supports_solve_tri(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a left lower triangular solve.
+ * @param ctx Backend context owning the stream.
+ * @param dst A supported SOLVE_TRI node.
+ * @return True on successful submission.
+ */
+bool ggml_allspark_solve_tri(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether an ARANGE node has a representable ACLIB sequence.
  * @param dst The F32 sequence output and its scalar parameters.
  * @return True when its length and scalar parameters can be submitted.
