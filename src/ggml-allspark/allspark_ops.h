@@ -63,6 +63,36 @@ bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
 bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks the currently implemented F32 matrix multiplication path.
+ * @param dst Matrix multiplication node.
+ * @return True for representable nonempty F32 matrices and batches.
+ */
+bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues batched F32 matrix multiplication using Mm.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported matrix multiplication node.
+ * @return True if every batch was submitted.
+ */
+bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the currently implemented byte copies and scalar conversions.
+ * @param dst Copy node and source tensor.
+ * @return True for representable nonempty copies.
+ */
+bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a logical byte copy or conversion through a temporary buffer.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported copy node.
+ * @return True if all copy operations were submitted.
+ */
+bool ggml_allspark_cpy(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks a descending ARGSORT node for the release-note contract.
  * @param dst The index output and F32 input.
  * @return True if the metadata is representable.
