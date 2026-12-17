@@ -124,6 +124,16 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_ARANGE:
+            return ggml_allspark_arange(ctx, dst);
+        case GGML_OP_FILL:
+            return ggml_allspark_fill(ctx, dst);
+        case GGML_OP_SSM_CONV:
+            return ggml_allspark_ssm_conv(ctx, dst);
+        case GGML_OP_SET:
+            return ggml_allspark_set(ctx, dst);
+        case GGML_OP_CONCAT:
+            return ggml_allspark_concat(ctx, dst);
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
         case GGML_OP_MUL:
@@ -983,6 +993,16 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_ARANGE:
+            return ggml_allspark_supports_arange(op);
+        case GGML_OP_FILL:
+            return ggml_allspark_supports_fill(op);
+        case GGML_OP_SSM_CONV:
+            return ggml_allspark_supports_ssm_conv(op);
+        case GGML_OP_SET:
+            return ggml_allspark_supports_set(op);
+        case GGML_OP_CONCAT:
+            return ggml_allspark_supports_concat(op);
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
         case GGML_OP_RESHAPE:
