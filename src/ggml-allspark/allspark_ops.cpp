@@ -469,6 +469,7 @@ bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 
 /**
  * @brief Checks whether a REPEAT node can be represented by ACLIB.
+ *
  * @param dst The repeat output and its source tensor.
  * @return True if the repeat metadata is supported.
  */
@@ -493,7 +494,9 @@ bool ggml_allspark_supports_repeat(const ggml_tensor * dst) {
 /**
  * @brief Enqueues four-dimensional tensor repetition on the backend stream.
  *
- * The source and destination must satisfy ggml_allspark_supports_repeat.
+ * Write directly to a disjoint contiguous output. Otherwise, stage the
+ * result until the stream has consumed the source, then copy it back.
+ *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The repeat output and its source tensor.
  * @return True if submission succeeded, false otherwise.
@@ -882,11 +885,6 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
         case GGML_OP_SUM_ROWS:
             return dst->type == GGML_TYPE_F32 && dst->ne[0] == 1 &&
                 dst->ne[1] == src->ne[1] && dst->ne[2] == src->ne[2] && dst->ne[3] == src->ne[3];
-        case GGML_OP_REPEAT:
-            for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
-                if (dst->ne[axis] % src->ne[axis]) return false;
-            }
-            return true;
         case GGML_OP_DUP:
             return ggml_are_same_shape(dst, src);
         case GGML_OP_SQRT:
@@ -971,20 +969,8 @@ bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
- * @brief Submits a tensor tiling operation.
- * @param ctx Backend context owning the stream and pool.
- * @param dst REPEAT node and its source.
- * @return True when queued successfully.
- */
-bool ggml_allspark_repeat(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
-    if (!ggml_allspark_supports_single(dst)) return false;
-    std::vector<int64_t> repeats;
-    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) repeats.push_back(dst->ne[axis] / dst->src[0]->ne[axis]);
-    return ggml_allspark_single_op<allspark::aclib::RepeatOp>(ctx, dst, allspark::aclib::RepeatAttrs(repeats));
-}
-
-/**
  * @brief Submits a same-type logical tensor copy.
+ *
  * @param ctx Backend context owning the stream and pool.
  * @param dst DUP node and its source.
  * @return True when queued successfully.
