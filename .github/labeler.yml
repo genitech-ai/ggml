@@ -1,0 +1,127 @@
+# Matches paths in this fork. The labeler workflow creates a missing label
+# before applying it. Names match the backend directory.
+
+AllSpark:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-allspark/**
+          - tests/allspark-tests/**
+
+CPU:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-cpu/**
+
+CUDA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-cuda/**
+
+Metal:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-metal/**
+
+Vulkan:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-vulkan/**
+
+CANN:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-cann/**
+
+OpenCL:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-opencl/**
+
+OpenVINO:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-openvino/**
+
+SYCL:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-sycl/**
+
+HIP:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-hip/**
+
+WebGPU:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-webgpu/**
+
+Hexagon:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-hexagon/**
+
+zDNN:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-zdnn/**
+
+ZenDNN:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-zendnn/**
+
+RPC:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-rpc/**
+
+BLAS:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-blas/**
+
+MUSA:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-musa/**
+
+HRX:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-hrx/**
+
+ET:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-et/**
+
+virtgpu:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-virtgpu/**
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file:
+          - "**/*.md"
+          - docs/**
+
+testing:
+  - changed-files:
+      - any-glob-to-any-file:
+          - tests/**
+
+build:
+  - changed-files:
+      - any-glob-to-any-file:
+          - cmake/**
+          - CMakeLists.txt
+          - "**/*.pc.in"
+
+CI:
+  - changed-files:
+      - any-glob-to-any-file:
+          - .github/**
+          - ci/**

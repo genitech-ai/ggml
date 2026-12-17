@@ -1,0 +1,33 @@
+name: labeler
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  label:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Ensure labels from labeler.yml
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Top-level keys of .github/labeler.yml are the label names.
+          # Leave an existing label's color alone.
+          existing="$(gh label list --repo "$GITHUB_REPOSITORY" --limit 200 --json name --jq '.[].name')"
+          awk '/^[^ #][^:]*:$/ { sub(/:$/, ""); print }' .github/labeler.yml \
+            | while read -r name; do
+                if ! grep -Fxq "$name" <<< "$existing"; then
+                  gh label create "$name" --repo "$GITHUB_REPOSITORY" --color 1d76db
+                fi
+              done
+
+      - uses: actions/labeler@v5

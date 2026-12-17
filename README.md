@@ -7,8 +7,8 @@
 <b>Tensor library for machine learning</b>
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/ggml?filter=v*)](https://github.com/ggml-org/ggml/releases)
-[![CI](https://github.com/ggml-org/ggml/actions/workflows/build-cpu.yml/badge.svg)](https://github.com/ggml-org/ggml/actions/workflows/build-cpu.yml)
+[![Release](https://img.shields.io/github/v/release/genitech-ai/ggml?filter=v*)](https://github.com/genitech-ai/ggml/releases)
+[![CI](https://github.com/genitech-ai/ggml/actions/workflows/build-cpu.yml/badge.svg)](https://github.com/genitech-ai/ggml/actions/workflows/build-cpu.yml)
 
 </div>
 
@@ -17,7 +17,7 @@
 Build from source:
 
 ```bash
-git clone https://github.com/ggml-org/ggml
+git clone https://github.com/genitech-ai/ggml
 cd ggml
 
 mkdir build && cd build
@@ -46,4 +46,6 @@ The main goal of `ggml` is to be a simple, portable, and efficient tensor librar
 
 ## Contributing
 
-- For changes to the core `ggml` library (including to the CMake build system), please open a PR in [llama.cpp](https://github.com/ggml-org/llama.cpp) - doing so will make your PR more visible, better tested, and more likely to be reviewed
+This is the GeniTech fork. Pull requests for this repository, including the AllSpark backend, are reviewed here. Read [CONTRIBUTING.md](CONTRIBUTING.md).
+
+Changes that should land in upstream ggml can also be proposed to [llama.cpp](https://github.com/ggml-org/llama.cpp), which is where ggml-org reviews the core library.

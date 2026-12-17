@@ -1,0 +1,15 @@
+# Code owners for the GeniTech fork.
+# GitHub requests a review from the owners of a touched path.
+# Upstream backend directories are intentionally unlisted. Owning those
+# directories here would assign them either to ggml-org teams, which do not
+# review this fork, or to people who do not maintain that backend here.
+
+/src/ggml-allspark/ @yishen-wang111 @guannan-guo-nio
+/tests/allspark-tests/ @yishen-wang111 @guannan-guo-nio
+/ci/allspark_ci/ @yishen-wang111 @guannan-guo-nio
+/.github/ @yishen-wang111 @guannan-guo-nio
+/CONTRIBUTING.md @yishen-wang111 @guannan-guo-nio
+/SECURITY.md @yishen-wang111 @guannan-guo-nio
+/AGENTS.md @yishen-wang111 @guannan-guo-nio
+/skills/ @yishen-wang111 @guannan-guo-nio
+/docs/release.md @yishen-wang111 @guannan-guo-nio

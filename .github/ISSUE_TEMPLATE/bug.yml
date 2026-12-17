@@ -1,0 +1,42 @@
+name: Bug
+description: A failure in this fork's library, backend, or CI
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and the actual result.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit or release
+      placeholder: company/main @ abcdef or v1.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - AllSpark
+        - CPU
+        - CUDA
+        - Metal
+        - Vulkan
+        - other backend
+        - build or CI
+        - public API
+    validations:
+      required: true
+  - type: textarea
+    id: build
+    attributes:
+      label: Build and test command
+      description: Include the CMake options and the test binary you ran.
+      render: shell
+    validations:
+      required: true

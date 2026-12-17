@@ -59,37 +59,39 @@ check_git_status() {
     fi
 }
 
-check_master_branch() {
-    # Ensure we're on master branch
+RELEASE_BRANCH="company/main"
+
+check_release_branch() {
+    # Releases are cut from the fork's default branch.
     CURRENT_BRANCH=$(git branch --show-current)
-    if [ "$CURRENT_BRANCH" != "master" ]; then
+    if [ "$CURRENT_BRANCH" != "$RELEASE_BRANCH" ]; then
         if [ "$DRY_RUN" = true ]; then
-            echo "[dry run] Warning: Not on master branch (currently on: $CURRENT_BRANCH). Continuing with dry-run..."
+            echo "[dry run] Warning: Not on ${RELEASE_BRANCH} (currently on: $CURRENT_BRANCH). Continuing with dry-run..."
             echo ""
         else
-            echo "Error: Must be on master branch. Currently on: $CURRENT_BRANCH"
+            echo "Error: Must be on ${RELEASE_BRANCH}. Currently on: $CURRENT_BRANCH"
             exit 1
         fi
     fi
 }
 
-check_master_up_to_date() {
-    # Check if we have the latest from master (skip in dry-run)
+check_release_branch_up_to_date() {
+    # Check if we have the latest from the release branch (skip in dry-run)
     if [ "$DRY_RUN" = false ]; then
-        echo "Checking if local master is up-to-date with remote..."
-        git fetch origin master
+        echo "Checking if local ${RELEASE_BRANCH} is up-to-date with remote..."
+        git fetch origin "$RELEASE_BRANCH"
         LOCAL=$(git rev-parse HEAD)
-        REMOTE=$(git rev-parse origin/master)
+        REMOTE=$(git rev-parse "origin/${RELEASE_BRANCH}")
 
         if [ "$LOCAL" != "$REMOTE" ]; then
-            echo "Error: Your local master branch is not up-to-date with origin/master."
-            echo "Please run 'git pull origin master' first."
+            echo "Error: Your local ${RELEASE_BRANCH} branch is not up-to-date with origin/${RELEASE_BRANCH}."
+            echo "Please run 'git pull origin ${RELEASE_BRANCH}' first."
             exit 1
         fi
-        echo "✓ Local master is up-to-date with remote"
+        echo "✓ Local ${RELEASE_BRANCH} is up-to-date with remote"
         echo ""
-    elif [ "$(git branch --show-current)" = "master" ]; then
-        echo "[dry run] Warning: Dry-run mode - not checking if master is up-to-date with remote"
+    elif [ "$(git branch --show-current)" = "$RELEASE_BRANCH" ]; then
+        echo "[dry run] Warning: Dry-run mode - not checking if ${RELEASE_BRANCH} is up-to-date with remote"
         echo ""
     fi
 }
@@ -103,8 +105,8 @@ prepare_release() {
     echo ""
 
     check_git_status
-    check_master_branch
-    check_master_up_to_date
+    check_release_branch
+    check_release_branch_up_to_date
 
     # Extract current version from CMakeLists.txt
     echo "Step 1: Reading current version..."
@@ -156,9 +158,10 @@ prepare_release() {
         echo "  [dry-run] Would update GGML_VERSION_MINOR to $NEW_MINOR"
         echo "  [dry-run] Would update GGML_VERSION_PATCH to $NEW_PATCH"
     else
-        sed -i '' -e "s/set(GGML_VERSION_MAJOR [0-9]*)/set(GGML_VERSION_MAJOR $NEW_MAJOR)/" CMakeLists.txt
-        sed -i '' -e "s/set(GGML_VERSION_MINOR [0-9]*)/set(GGML_VERSION_MINOR $NEW_MINOR)/" CMakeLists.txt
-        sed -i '' -e "s/set(GGML_VERSION_PATCH [0-9]*)/set(GGML_VERSION_PATCH $NEW_PATCH)/" CMakeLists.txt
+        sed -i.bak -e "s/set(GGML_VERSION_MAJOR [0-9]*)/set(GGML_VERSION_MAJOR $NEW_MAJOR)/" CMakeLists.txt
+        sed -i.bak -e "s/set(GGML_VERSION_MINOR [0-9]*)/set(GGML_VERSION_MINOR $NEW_MINOR)/" CMakeLists.txt
+        sed -i.bak -e "s/set(GGML_VERSION_PATCH [0-9]*)/set(GGML_VERSION_PATCH $NEW_PATCH)/" CMakeLists.txt
+        rm -f CMakeLists.txt.bak
     fi
     echo ""
 
@@ -185,7 +188,7 @@ prepare_release() {
         echo ""
         echo "Next steps:"
         echo "  • Push branch to remote: git push origin $RC_BRANCH"
-        echo "  • Create a Pull Request from $RC_BRANCH to master"
+        echo "  • Create a Pull Request from $RC_BRANCH to ${RELEASE_BRANCH}"
         echo "  • After the PR is merged and the build-cpu workflow has passed,"
         echo "    create the release with the make-release workflow"
         echo "    (.github/workflows/make-release.yml)"

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/genitech-ai/ggml/security/advisories/new
+    about: Report a vulnerability in private. See SECURITY.md. Do not file a public issue.
