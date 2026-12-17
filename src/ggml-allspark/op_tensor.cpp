@@ -256,6 +256,8 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
             case GGML_UNARY_OP_SOFTPLUS:
             case GGML_UNARY_OP_GELU:
             case GGML_UNARY_OP_EXP:
+            case GGML_UNARY_OP_NEG:
+            case GGML_UNARY_OP_SGN:
                 break;
             default:
                 return false;

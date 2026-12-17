@@ -99,6 +99,21 @@ bool ggml_allspark_supports_arange(const ggml_tensor * dst);
 bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks the scalar scale node for supported floating-point metadata.
+ * @param dst The scale node and its input.
+ * @return True if its layout and type can be represented.
+ */
+bool ggml_allspark_supports_scale(const ggml_tensor * dst);
+
+/**
+ * @brief Submits scale and bias with floating-point scalar device inputs.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported scale node.
+ * @return True if all operations were submitted successfully.
+ */
+bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether a non-inplace FILL node matches FullLike.
  * @param dst The fill output and its source tensor.
  * @return True for supported nonempty F32 and F16 tensors.
@@ -362,6 +377,22 @@ bool ggml_allspark_div(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
  * @return True if the operation and any copyback were queued.
  */
 bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits negation for floating-point tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_neg(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits sign for floating-point tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_sgn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Submits a sigmoid node with a floating-point input.

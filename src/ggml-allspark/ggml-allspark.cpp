@@ -146,6 +146,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_binary_op<ggml_allspark_sub>(ctx, dst);
         case GGML_OP_DIV:
             return ggml_allspark_binary_op<ggml_allspark_div>(ctx, dst);
+        case GGML_OP_SCALE:
+            return ggml_allspark_scale(ctx, dst);
         case GGML_OP_LOG:
             return ggml_allspark_log(ctx, dst);
         case GGML_OP_REPEAT:
@@ -180,6 +182,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_unary_op(dst)) {
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
+                case GGML_UNARY_OP_NEG:
+                    return ggml_allspark_neg(ctx, dst);
+                case GGML_UNARY_OP_SGN:
+                    return ggml_allspark_sgn(ctx, dst);
                 case GGML_UNARY_OP_SIGMOID:
                     return ggml_allspark_sigmoid(ctx, dst);
                 case GGML_UNARY_OP_SILU:
@@ -1035,6 +1041,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_ADD:
             return true;
 
+        case GGML_OP_SCALE:
+            return ggml_allspark_supports_scale(op);
         case GGML_OP_REPEAT:
             return ggml_allspark_supports_repeat(op);
         case GGML_OP_SUM:

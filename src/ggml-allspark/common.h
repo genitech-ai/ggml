@@ -167,6 +167,7 @@ private:
  * @brief Owns an ACLIB operator, descriptors and host transfer data until stream completion.
  */
 struct ggml_allspark_inflight_op {
+    std::array<uint8_t, 2 * sizeof(float)> host_data{};
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
     std::vector<int64_t> host_indices;
@@ -176,6 +177,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
                  std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
                  std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
+                 std::unique_ptr<allspark::aclib::NegOp>, std::unique_ptr<allspark::aclib::SignOp>,
                  std::unique_ptr<allspark::aclib::SumOp>, std::unique_ptr<allspark::aclib::RepeatOp>,
                  std::unique_ptr<allspark::aclib::ContiguousOp>, std::unique_ptr<allspark::aclib::SqrtOp>,
                  std::unique_ptr<allspark::aclib::SigmoidOp>, std::unique_ptr<allspark::aclib::SiluOp>,
@@ -192,7 +194,10 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::DequantizeOp>,
                  std::unique_ptr<allspark::aclib::LayerNormOp>, std::unique_ptr<allspark::aclib::RmsNormOp>,
                  std::unique_ptr<allspark::aclib::TriuOp>, std::unique_ptr<allspark::aclib::TrilOp>,
-                 std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>> op;
+                 std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
+                 std::unique_ptr<allspark::aclib::MmOp>, std::unique_ptr<allspark::aclib::MatmulOp>,
+                 std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
+                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
 };
 
 /**
