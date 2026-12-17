@@ -96,7 +96,7 @@ jobs:
 
             ## More info
 
-            - [Releases and versioning of `ggml-org` projects](https://github.com/ggml-org/ggml/discussions/1579)
+            - [Release process](https://github.com/genitech-ai/ggml/blob/company/main/docs/release.md)
 
             ## ${{ steps.desc.outputs.changelog_title }}
 

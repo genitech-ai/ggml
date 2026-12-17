@@ -21,7 +21,7 @@ Write a summary of the change log in a few sections:
 
 ```
 
-For all changes, you can refer to the `llama.cpp` and `whisper.cpp` repositories for more information. For example, a change comming from `(llama/XXXX)` has more information in the respective PR in the `llama.cpp` repository.
+Link each item to the pull request in this repository (`genitech-ai/ggml`). A commit that only syncs an upstream ggml change can also link the upstream pull request, after the link to this repository.
 
 Guidelines:
 
@@ -29,7 +29,6 @@ Guidelines:
 - Do not wrap or break lines within a bullet point or paragraph - each bullet point must fit on a single line (PR links allowed to exceed the line limit)
 - Avoid mentioning that the changes are synchronized - this is not relevant
 - Avoid mentioning specific models - focus on generality of the ggml framework
-- Replace `(llama/XXXX)` and `(whisper/XXXX)` with a link to the respective PR
 - Group similar/related items into a single bullet with multiple trailing PR links, one bullet per topic
   - A full list of commits will be appended independently at end of the summary, so it is not a problem to skip some less important changes
 - Skip minor-impact notes (e.g. "fix compile warnings", "refactored code", ...)

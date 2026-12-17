@@ -1,0 +1,30 @@
+name: Enhancement
+description: A change to this fork's API, backend, or tests
+title: "enhancement: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What cannot be done with the current library.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Which directory it would touch, and how a caller would use it.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - AllSpark
+        - public API
+        - CPU or another existing backend
+        - tests or CI
+    validations:
+      required: true
