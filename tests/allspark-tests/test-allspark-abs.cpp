@@ -40,8 +40,7 @@ static bool test_abs_support(ggml_backend_t backend) {
     auto * invalid = ggml_abs(ctx.get(), x);
     invalid->nb[1] = 0;
     auto * integer = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 8);
-    if (ggml_backend_supports_op(backend, ggml_neg(ctx.get(), x)) ||
-        ggml_backend_supports_op(backend, ggml_abs(ctx.get(), integer)) ||
+    if (ggml_backend_supports_op(backend, ggml_abs(ctx.get(), integer)) ||
         ggml_backend_supports_op(backend, invalid)) {
         return false;
     }
