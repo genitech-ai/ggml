@@ -97,6 +97,11 @@ ET:
       - any-glob-to-any-file:
           - src/ggml-et/**
 
+virtgpu:
+  - changed-files:
+      - any-glob-to-any-file:
+          - src/ggml-virtgpu/**
+
 documentation:
   - changed-files:
       - any-glob-to-any-file:
