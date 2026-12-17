@@ -28,6 +28,8 @@ def board_settings(config, board_id):
     if not isinstance(board, dict):
         raise runner.RunError(f"unknown ASIC board: {board_id}")
     settings = dict(runtime_lib_dir="/usr/local/lib", npu_device="/dev/nnp0", kernelbuffer_policy="check") | board
+    # Only the generated Jenkins route may use the staged credentials.
+    settings.pop("jenkins_ssh", None)
     if "host_ssh" in board or "board_ssh" in board:
         # Existing site files use two SSH aliases with their own authentication and routing.
         for key in ("host_ssh", "board_ssh"):
@@ -73,6 +75,11 @@ def board_settings(config, board_id):
                         and board.get("jenkins_resource") == default["jenkins_resource"]
                         and board["host_ssh"] == f"asic-upper-{board_id}"
                         and board["board_ssh"] == f"asic-acore-{board_id}"):
+                    # Keep the Jenkins run roots and lock path, but use the managed
+                    # endpoints for nested SSH instead of the board alias's ssh -W.
+                    settings["jenkins_ssh"] = {
+                        key: default[key] for key in ("host", "host_user", "host_port", "board", "board_user", "board_port")
+                    }
                     settings["dedicated"] = True
                     settings["kernelbuffer_policy"] = default["kernelbuffer_policy"]
     source = settings.get("nfs_source")

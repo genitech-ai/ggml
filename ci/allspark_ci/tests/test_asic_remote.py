@@ -65,6 +65,83 @@ print("gx815p-ci-p1a" if command == "hostname" else "completed")
         self.assertIn(b"completed", self.log.getvalue())
         self.assertNotIn(b"test-secret", self.log.getvalue())
 
+    def test_jenkins_uses_nested_ssh_for_both_boards(self):
+        config = self.root / "out/asic-boards.json"
+        config.parent.mkdir()
+        secrets = self.root / ".asic-secrets"
+        secrets.mkdir()
+        for endpoint in ("host", "board"):
+            (secrets / endpoint).write_text(endpoint + "-staged-secret\n")
+            os.environ.pop(f"GX815P_{endpoint.upper()}_PASSWORD_FILE")
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/usr/bin/env python3
+import getpass, os, shlex, sys
+user, command = sys.argv[-2:]
+assert all("staged-secret" not in arg and "asic-acore" not in arg for arg in sys.argv)
+assert "-W" not in sys.argv and "BatchMode=yes" not in sys.argv
+if user == "jenkins@10.116.37.202":
+    assert "Port=1000" in sys.argv and "-tt" in sys.argv and command.startswith("exec ssh ")
+    assert getpass.getpass(user + "'s password: ") == "host-staged-secret"
+    os.execvp("ssh", shlex.split(command)[1:])
+assert "Port=22" in sys.argv and command == "hostname"
+board = {"root@192.168.1.10": "p1a", "root@192.168.1.20": "p1b"}[user]
+assert getpass.getpass(user + "'s password: ") == "board-staged-secret"
+print("n93p-ci-" + board)
+print("Connection to " + user.split("@")[1] + " closed by remote host.")
+print("Connection to 10.116.37.202 closed.")
+""")
+        ssh.chmod(0o700)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        for board_id in ("p1a", "p1b"):
+            settings = dict(jenkins_resource=f"asic-37.202_{board_id}", host_ssh=f"asic-upper-{board_id}",
+                            board_ssh=f"asic-acore-{board_id}", host_runs_root="/home/jenkins/nfs/n93p-ci/runs",
+                            board_runs_root="/mnt_nfs/n93p-ci/runs", mount_point="/mnt_nfs", kernelbuffer_policy="check")
+            config.write_text(json.dumps({board_id: settings}))
+            with self.subTest(board=board_id), patch("asic_board_config.JENKINS_CONFIG", config):
+                board = board_settings(config, board_id)
+                remote = asic_remote.SSHTransport(board, self.log)
+                identity = remote.run_board(["hostname"], timeout=5, capture=True)
+                self.assertEqual(identity, "n93p-ci-" + board_id)
+                self.assertEqual(asic.bind_board(board, board_id, identity), Path(settings["host_runs_root"]) / ".locks")
+                self.assertNotIn("staged-secret", json.dumps(board))
+        self.assertNotIn(b"staged-secret", self.log.getvalue())
+        (secrets / "board").unlink()
+        with patch("asic_board_config.JENKINS_CONFIG", config), self.assertRaisesRegex(runner.RunError, "staged ASIC board"):
+            asic_remote.SSHTransport(board, self.log)
+
+    def test_ssh_error_identifies_the_failed_hop(self):
+        ssh = self.root / "ssh"
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        for endpoint, error in (("host", "Connection refused"), ("board", "No route to host")):
+            with self.subTest(endpoint=endpoint):
+                ssh.write_text(f"""#!/usr/bin/env python3
+import getpass
+if "{endpoint}" == "board":
+    getpass.getpass("jenkins@10.116.37.202's password: ")
+print("ssh: connect to host test port 22: {error}")
+""")
+                ssh.chmod(0o700)
+                remote = asic_remote.SSHTransport(self.board, self.log)
+                with self.assertRaisesRegex(runner.RunError, f"for {endpoint} .*{error}"):
+                    remote.run_board(["hostname"], timeout=5, capture=True)
+        self.assertNotIn(b"test-secret", self.log.getvalue())
+
+    def test_host_rejection_during_board_login_keeps_credentials_private(self):
+        ssh = self.root / "ssh"
+        ssh.write_text("""#!/usr/bin/env python3
+import getpass
+user = "jenkins@10.116.37.202"
+value = getpass.getpass(user + "'s password: ")
+print(user + ": Permission denied (password).", value)
+""")
+        ssh.chmod(0o700)
+        os.environ["PATH"] = str(self.root) + os.pathsep + os.environ["PATH"]
+        remote = asic_remote.SSHTransport(self.board, self.log)
+        with self.assertRaisesRegex(runner.RunError, "for host .*Permission denied") as error:
+            remote.run_board(["hostname"], timeout=5, capture=True)
+        self.assertNotIn("test-secret", str(error.exception))
+        self.assertNotIn(b"test-secret", self.log.getvalue())
+
     def test_alias_hostname_ignores_ssh_diagnostics(self):
         ssh = self.root / "ssh"
         ssh.write_text("""#!/usr/bin/env python3

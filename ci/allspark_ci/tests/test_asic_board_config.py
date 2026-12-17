@@ -54,8 +54,10 @@ class BoardConfigTest(unittest.TestCase):
 
     def test_site_config_and_policy(self):
         settings = dict(host_ssh="site-host", board_ssh="site-board", host_runs_root="/runs",
-                        board_runs_root="/mnt/runs", runtime_sha256={"libnxmap.so": "e" * 64})
+                        board_runs_root="/mnt/runs", runtime_sha256={"libnxmap.so": "e" * 64},
+                        jenkins_ssh={"host": "site-host"})
         self.config.write_text(json.dumps({"p1a": settings}))
+        self.assertNotIn("jenkins_ssh", board_settings(self.config, "p1a"))
         self.assertEqual(board_settings(self.config, "p1a")["host_ssh"], "site-host")
         self.assertEqual(board_settings(self.config, "p1a")["kernelbuffer_policy"], "check")
         os.environ["GX815P_KERNELBUFFER_POLICY"] = "apply"
@@ -97,6 +99,7 @@ class BoardConfigTest(unittest.TestCase):
                                  {"nfs_source": None}):
                     self.config.write_text(json.dumps({board_id: settings | override}))
                     with self.subTest(override=override):
+                        self.assertNotIn("jenkins_ssh", board_settings(self.config, board_id))
                         self.assertEqual(board_settings(self.config, board_id)["kernelbuffer_policy"], "check")
 
     def test_fallback_must_be_an_independent_absolute_path(self):
