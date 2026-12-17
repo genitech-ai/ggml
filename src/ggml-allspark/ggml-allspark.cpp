@@ -134,6 +134,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_set(ctx, dst);
         case GGML_OP_CONCAT:
             return ggml_allspark_concat(ctx, dst);
+        case GGML_OP_MUL_MAT:
+            return ggml_allspark_mul_mat(ctx, dst);
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
         case GGML_OP_MUL:
@@ -150,6 +152,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_sum(ctx, dst);
         case GGML_OP_PAD:
             return ggml_allspark_pad(ctx, dst);
+        case GGML_OP_GATED_DELTA_NET:
+            return ggml_allspark_gated_delta_net(ctx, dst);
         case GGML_OP_ARGMAX:
             return ggml_allspark_argmax(ctx, dst);
         case GGML_OP_SUM_ROWS:
@@ -1007,6 +1011,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_set(op);
         case GGML_OP_CONCAT:
             return ggml_allspark_supports_concat(op);
+        case GGML_OP_MUL_MAT:
+            return ggml_allspark_supports_mul_mat(op);
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
         case GGML_OP_RESHAPE:
@@ -1032,6 +1038,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_RMS_NORM:
             return ggml_allspark_supports_single(op);
 
+        case GGML_OP_GATED_DELTA_NET:
+            return ggml_allspark_supports_gated_delta_net(op);
         case GGML_OP_UNARY:
         case GGML_OP_LOG:
         case GGML_OP_CLAMP: {

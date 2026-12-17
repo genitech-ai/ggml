@@ -4,6 +4,21 @@
 #include "op_tensor.h"
 
 /**
+ * @brief Checks the currently implemented floating-point matrix multiplication paths.
+ * @param dst The matrix multiplication node and its two inputs.
+ * @return True for representable F32, F16 and BF16 matrices.
+ */
+bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
+
+/**
+ * @brief Submits batched floating-point matrix multiplication using Mm or Matmul.
+ * @param ctx The backend context owning the stream.
+ * @param dst The supported matrix multiplication node.
+ * @return True if all matrix products were submitted.
+ */
+bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether an ARANGE node has a representable ACLIB sequence.
  * @param dst The F32 sequence output and its scalar parameters.
  * @return True when its length and scalar parameters can be submitted.
@@ -32,6 +47,21 @@ bool ggml_allspark_supports_fill(const ggml_tensor * dst);
  * @return True if submission succeeded, false otherwise.
  */
 bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the implemented gated recurrent paths.
+ * @param dst The recurrent node and its input tensors.
+ * @return True for representable F32 inputs without replay state.
+ */
+bool ggml_allspark_supports_gated_delta_net(const ggml_tensor * dst);
+
+/**
+ * @brief Submits gated recurrent batches and copies snapshots.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported recurrent output node.
+ * @return True if all operations were queued successfully.
+ */
+bool ggml_allspark_gated_delta_net(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether an SSM_CONV node matches the sliding-window contract.

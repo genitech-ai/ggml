@@ -369,6 +369,124 @@ bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
 }
 
 /**
+ * @brief Checks the currently implemented floating-point matrix multiplication paths.
+ * @param dst The matrix multiplication node and its two inputs.
+ * @return True for representable F32, F16 and BF16 matrices.
+ */
+bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * left = dst->src[0];
+    const auto * right = dst->src[1];
+    if (dst->src[3] || (dst->src[2] && left->ne[0] == 0)) return false;
+    if ((left->type != GGML_TYPE_F32 && left->type != GGML_TYPE_F16 && left->type != GGML_TYPE_BF16) ||
+        (right->type != GGML_TYPE_F32 && right->type != GGML_TYPE_F16 && right->type != GGML_TYPE_BF16) ||
+        dst->type != GGML_TYPE_F32 || ggml_is_empty(dst) ||
+        left->ne[0] != right->ne[0] || dst->ne[0] != left->ne[1] || dst->ne[1] != right->ne[1]) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (left->nb[axis] % ggml_type_size(left->type) || right->nb[axis] % ggml_type_size(right->type) || dst->nb[axis] % sizeof(float)) return false;
+        if (axis >= 2 && (left->ne[axis] <= 0 || right->ne[axis] % left->ne[axis] != 0 ||
+                          dst->ne[axis] != right->ne[axis])) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Submits batched floating-point matrix multiplication using Mm or Matmul.
+ * @param ctx The backend context owning the stream.
+ * @param dst The supported matrix multiplication node.
+ * @return True if all matrix products were submitted.
+ */
+bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_mul_mat(dst)) return false;
+    const auto * left = dst->src[0];
+    const auto * right = dst->src[1];
+    if (left->ne[0] == 0) {
+        return ggml_allspark_check(rtMemsetAsync(dst->data, 0, ggml_nbytes(dst), ctx.stream), "mul_mat zero", ctx.device);
+    }
+    const bool matmul = (left->type == GGML_TYPE_F16 && right->type == GGML_TYPE_F16) ||
+                        (left->type == GGML_TYPE_BF16 && (right->type == GGML_TYPE_BF16 || right->type == GGML_TYPE_F32));
+    const auto target_type = matmul ? ggml_allspark_dtype(left->type) : allspark::aclib::DataType::kFloat32;
+    const size_t target_size = matmul ? ggml_type_size(left->type) : sizeof(float);
+    ggml_allspark_pool_alloc left_temp(ctx), right_temp(ctx), scale_temp(ctx);
+    const bool convert_left = ggml_allspark_dtype(left->type) != target_type ||
+        (matmul && (left->nb[0] != target_size || left->nb[1] != size_t(left->ne[0]) * target_size));
+    const bool convert_right = ggml_allspark_dtype(right->type) != target_type ||
+        (matmul && (right->nb[0] != target_size || right->nb[1] != size_t(right->ne[0]) * target_size));
+    if (convert_left && !left_temp.alloc(size_t(left->ne[0]) * left->ne[1] * target_size, GGML_ALLSPARK_ALIGNMENT)) return false;
+    if (convert_right && !right_temp.alloc(size_t(right->ne[0]) * right->ne[1] * target_size, GGML_ALLSPARK_ALIGNMENT)) return false;
+    if (convert_left) left_temp.defer_release();
+    if (convert_right) right_temp.defer_release();
+    const auto * scale = dst->src[2];
+    if (scale && (!scale_temp.alloc(size_t(scale->ne[0]) * sizeof(float), GGML_ALLSPARK_ALIGNMENT))) return false;
+    if (scale) {
+        scale_temp.defer_release();
+        for (int64_t index = 0; index < scale->ne[0]; ++index) {
+            if (!ggml_allspark_check(ctx.memcpy_async((char *) scale_temp.data() + index * sizeof(float),
+                    (char *) scale->data + index * scale->nb[0], sizeof(float), rtMemcpyDeviceToDevice, ctx.stream),
+                    "mul_mat scale copy", ctx.device)) return false;
+        }
+    }
+    ggml_allspark_tensor_layout output;
+    output.append(dst->ne[1], dst->nb[1] / sizeof(float));
+    output.append(dst->ne[0], dst->nb[0] / sizeof(float));
+    for (int64_t batch3 = 0; batch3 < right->ne[3]; ++batch3) {
+        for (int64_t batch2 = 0; batch2 < right->ne[2]; ++batch2) {
+            const size_t left_offset = (batch3 / (right->ne[3] / left->ne[3])) * left->nb[3] +
+                                       (batch2 / (right->ne[2] / left->ne[2])) * left->nb[2];
+            const size_t right_offset = batch3 * right->nb[3] + batch2 * right->nb[2];
+            const size_t output_offset = batch3 * dst->nb[3] + batch2 * dst->nb[2];
+            const ggml_tensor * tensors[2] = { right, left };
+            const size_t offsets[2] = { right_offset, left_offset };
+            const bool convert[2] = { convert_right, convert_left };
+            void * buffers[2] = { right_temp.data(), left_temp.data() };
+            allspark::aclib::Tensors_ptr inputs;
+            for (int index = 0; index < 2; ++index) {
+                const auto * src = tensors[index];
+                const size_t size = ggml_type_size(src->type);
+                ggml_allspark_tensor_layout layout, dense;
+                layout.append(src->ne[1], src->nb[1] / size); layout.append(src->ne[0], src->nb[0] / size);
+                dense.append(src->ne[1], src->ne[0]); dense.append(src->ne[0], 1);
+                void * data = (char *) src->data + offsets[index];
+                if (convert[index]) {
+                    auto cast_op = std::make_unique<ggml_allspark_inflight_op>();
+                    cast_op->inputs = {ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(src->type), data, layout)};
+                    cast_op->outputs = {ggml_allspark_bind_aclib_tensor(target_type, buffers[index], dense)};
+                    cast_op->op = std::make_unique<allspark::aclib::CastOp>(cast_op->inputs, cast_op->outputs, allspark::aclib::CastAttrs{}, ctx.aclib);
+                    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(cast_op))) return false;
+                    data = buffers[index]; layout = dense;
+                }
+                if (!matmul && index == 1) {
+                    std::swap(layout.shape[0], layout.shape[1]);
+                    std::swap(layout.strides[0], layout.strides[1]);
+                }
+                inputs.push_back(ggml_allspark_bind_aclib_tensor(target_type, data, layout));
+            }
+            auto pending = std::make_unique<ggml_allspark_inflight_op>();
+            pending->inputs = std::move(inputs);
+            pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, (char *) dst->data + output_offset, output)};
+            if (matmul) pending->op = std::make_unique<allspark::aclib::MatmulOp>(pending->inputs, pending->outputs,
+                allspark::aclib::MatmulAttrs(allspark::aclib::DataType::kFloat32, false, false), ctx.aclib);
+            else pending->op = std::make_unique<allspark::aclib::MmOp>(pending->inputs, pending->outputs, allspark::aclib::MmAttrs{}, ctx.aclib);
+            if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+            if (scale) {
+                ggml_allspark_tensor_layout scale_layout;
+                scale_layout.append(1, scale->ne[0]); scale_layout.append(scale->ne[0], 1);
+                auto multiply = std::make_unique<ggml_allspark_inflight_op>();
+                auto result = ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, (char *) dst->data + output_offset, output);
+                multiply->inputs = {result, ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, scale_temp.data(), scale_layout)};
+                multiply->outputs = {result};
+                multiply->op = std::make_unique<allspark::aclib::MulOp_>(multiply->inputs, multiply->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(multiply))) return false;
+            }
+        }
+    }
+    if (convert_left) left_temp.allow_release();
+    if (convert_right) right_temp.allow_release();
+    if (scale) scale_temp.allow_release();
+    return true;
+}
+
+/**
  * @brief Checks whether an SSM_CONV node matches the sliding-window contract.
  * @param dst The convolution output and its two F32 sources.
  * @return True for representable sliding-window inputs.
@@ -701,6 +819,149 @@ bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
     auto pending = ggml_allspark_bind_binary(dst, plan);
     pending->op = std::make_unique<allspark::aclib::MulOp>(pending->inputs, pending->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks the implemented gated recurrent paths.
+ * @param dst The recurrent node and its input tensors.
+ * @return True for representable F32 inputs without replay state.
+ */
+bool ggml_allspark_supports_gated_delta_net(const ggml_tensor * dst) {
+    if (!dst || dst->type != GGML_TYPE_F32 || dst->src[6]) return false;
+    for (int index = 0; index < 6; ++index) {
+        if (!dst->src[index] || dst->src[index]->type != GGML_TYPE_F32) return false;
+    }
+    const auto * query = dst->src[0];
+    const auto * key = dst->src[1];
+    const auto * value = dst->src[2];
+    if (ggml_is_empty(dst->src[5]) || (value->ne[2] > 0 &&
+        (ggml_is_empty(query) || ggml_is_empty(key) || ggml_is_empty(value) ||
+         ggml_is_empty(dst->src[3]) || ggml_is_empty(dst->src[4])))) return false;
+    if ((dst->src[3]->ne[0] != 1 && dst->src[3]->ne[0] != value->ne[0]) || value->ne[0] != query->ne[0] || value->ne[0] != key->ne[0] ||
+        value->ne[2] != query->ne[2] || value->ne[2] != key->ne[2] || query->ne[1] <= 0 || key->ne[1] <= 0 ||
+        query->ne[3] <= 0 || key->ne[3] <= 0 || value->ne[3] % query->ne[3] || value->ne[3] % key->ne[3]) return false;
+    return ggml_is_contiguous_rows(query) && ggml_is_contiguous_rows(key) && ggml_is_contiguous_rows(value) &&
+           ggml_is_contiguous(dst->src[3]) && ggml_is_contiguous(dst->src[4]) && ggml_is_contiguous(dst->src[5]);
+}
+
+/**
+ * @brief Submits gated recurrent batches and copies snapshots.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The supported recurrent output node.
+ * @return True if all operations were queued successfully.
+ */
+bool ggml_allspark_gated_delta_net(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_gated_delta_net(dst)) return false;
+    const auto * value = dst->src[2];
+    const int64_t dim = value->ne[0], heads = value->ne[1], steps = value->ne[2], batches = value->ne[3];
+    const int64_t slots = ggml_get_op_params_i32(dst, 0);
+    if (steps == 0) {
+        return slots != 1 || ggml_allspark_check(ctx.memcpy_async(dst->data, dst->src[5]->data, ggml_nbytes(dst->src[5]),
+            rtMemcpyDeviceToDevice, ctx.stream), "gated initial state copy", ctx.device);
+    }
+    const size_t row_bytes = size_t(dim) * sizeof(float);
+    const size_t activation_bytes = size_t(steps) * heads * row_bytes;
+    const size_t state_bytes = size_t(heads) * dim * row_bytes;
+    const bool vector_gate = dst->src[3]->ne[0] != 1;
+    ggml_allspark_pool_alloc packed_query(ctx), packed_key(ctx), packed_value(ctx), states(ctx), gate_exp(ctx), decayed(ctx), zero_gate(ctx);
+    if (!packed_query.alloc(activation_bytes, GGML_ALLSPARK_ALIGNMENT) ||
+        !packed_key.alloc(activation_bytes, GGML_ALLSPARK_ALIGNMENT) ||
+        !packed_value.alloc(activation_bytes, GGML_ALLSPARK_ALIGNMENT) ||
+        !states.alloc(size_t(steps) * state_bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
+    if (vector_gate && (!gate_exp.alloc(size_t(heads) * row_bytes, GGML_ALLSPARK_ALIGNMENT) ||
+        !decayed.alloc(state_bytes, GGML_ALLSPARK_ALIGNMENT) || !zero_gate.alloc(size_t(heads) * sizeof(float), GGML_ALLSPARK_ALIGNMENT))) return false;
+    packed_query.defer_release(); packed_key.defer_release(); packed_value.defer_release(); states.defer_release();
+    if (vector_gate) {
+        gate_exp.defer_release(); decayed.defer_release(); zero_gate.defer_release();
+        if (!ggml_allspark_check(rtMemsetAsync(zero_gate.data(), 0, size_t(heads) * sizeof(float), ctx.stream),
+                "gated zero", ctx.device)) return false;
+    }
+    ggml_allspark_tensor_layout activation, gate, state, all_states;
+    activation.append(1, steps * heads * dim); activation.append(steps, heads * dim);
+    activation.append(heads, dim); activation.append(dim, 1);
+    gate.append(1, steps * heads); gate.append(steps, heads); gate.append(heads, 1);
+    state.append(1, heads * dim * dim); state.append(heads, dim * dim); state.append(dim, dim); state.append(dim, 1);
+    all_states.append(steps, heads * dim * dim); all_states.append(heads, dim * dim);
+    all_states.append(dim, dim); all_states.append(dim, 1);
+    const auto dtype = allspark::aclib::DataType::kFloat32;
+    for (int64_t batch = 0; batch < batches; ++batch) {
+        void * packed[3] = { packed_query.data(), packed_key.data(), packed_value.data() };
+        for (int index = 0; index < 3; ++index) {
+            const auto * src = dst->src[index];
+            const int64_t src_batch = batch / (batches / src->ne[3]);
+            for (int64_t step = 0; step < steps; ++step) {
+                for (int64_t head = 0; head < heads; ++head) {
+                    const size_t offset = size_t(src_batch) * src->nb[3] + size_t(step) * src->nb[2] + size_t(head % src->ne[1]) * src->nb[1];
+                    void * target = (char *) packed[index] + (step * heads + head) * row_bytes;
+                    if (!ggml_allspark_check(ctx.memcpy_async(target, (char *) src->data + offset, row_bytes,
+                            rtMemcpyDeviceToDevice, ctx.stream), "gated input copy", ctx.device)) return false;
+                }
+            }
+        }
+        if (vector_gate) {
+            ggml_allspark_tensor_layout single_activation, single_gate, vector_layout, matrix_layout;
+            single_activation.append(1, heads * dim); single_activation.append(1, heads * dim);
+            single_activation.append(heads, dim); single_activation.append(dim, 1);
+            single_gate.append(1, heads); single_gate.append(1, heads); single_gate.append(heads, 1);
+            vector_layout.append(heads, dim); vector_layout.append(1, dim); vector_layout.append(dim, 1);
+            matrix_layout.append(heads, dim * dim); matrix_layout.append(dim, dim); matrix_layout.append(dim, 1);
+            for (int64_t step = 0; step < steps; ++step) {
+                const size_t gate_offset = size_t(batch * steps + step) * heads * row_bytes;
+                auto exp_op = std::make_unique<ggml_allspark_inflight_op>();
+                exp_op->inputs = {ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->src[3]->data + gate_offset, vector_layout)};
+                exp_op->outputs = {ggml_allspark_bind_aclib_tensor(dtype, gate_exp.data(), vector_layout)};
+                exp_op->op = std::make_unique<allspark::aclib::ExpOp>(exp_op->inputs, exp_op->outputs, allspark::aclib::ExpAttrs{}, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(exp_op))) return false;
+                void * previous = step ? (char *) states.data() + (step - 1) * state_bytes : (char *) dst->src[5]->data + batch * state_bytes;
+                auto mul_op = std::make_unique<ggml_allspark_inflight_op>();
+                mul_op->inputs = {ggml_allspark_bind_aclib_tensor(dtype, previous, matrix_layout),
+                                  ggml_allspark_bind_aclib_tensor(dtype, gate_exp.data(), vector_layout)};
+                mul_op->outputs = {ggml_allspark_bind_aclib_tensor(dtype, decayed.data(), matrix_layout)};
+                mul_op->op = std::make_unique<allspark::aclib::MulOp>(mul_op->inputs, mul_op->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(mul_op))) return false;
+                auto fused = std::make_unique<ggml_allspark_inflight_op>();
+                fused->inputs = {
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) packed_query.data() + step * heads * row_bytes, single_activation),
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) packed_key.data() + step * heads * row_bytes, single_activation),
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) packed_value.data() + step * heads * row_bytes, single_activation),
+                    ggml_allspark_bind_aclib_tensor(dtype, zero_gate.data(), single_gate),
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->src[4]->data + (batch * steps + step) * heads * sizeof(float), single_gate),
+                    ggml_allspark_bind_aclib_tensor(dtype, decayed.data(), state),
+                };
+                fused->outputs = {
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->data + (batch * steps + step) * heads * row_bytes, single_activation),
+                    ggml_allspark_bind_aclib_tensor(dtype, (char *) states.data() + step * state_bytes, state),
+                };
+                fused->op = std::make_unique<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>(fused->inputs, fused->outputs,
+                    allspark::aclib::FusedRecurrentGatedDeltaRuleAttrs(0.0f, false, false), ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(fused))) return false;
+            }
+        } else {
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {
+            ggml_allspark_bind_aclib_tensor(dtype, packed_query.data(), activation),
+            ggml_allspark_bind_aclib_tensor(dtype, packed_key.data(), activation),
+            ggml_allspark_bind_aclib_tensor(dtype, packed_value.data(), activation),
+            ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->src[3]->data + batch * steps * heads * sizeof(float), gate),
+            ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->src[4]->data + batch * steps * heads * sizeof(float), gate),
+            ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->src[5]->data + batch * state_bytes, state),
+        };
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, (char *) dst->data + batch * activation_bytes, activation),
+                            ggml_allspark_bind_aclib_tensor(dtype, states.data(), all_states)};
+        pending->op = std::make_unique<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>(pending->inputs, pending->outputs,
+            allspark::aclib::FusedRecurrentGatedDeltaRuleAttrs(0.0f, false, false), ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+        }
+        for (int64_t slot = 0; slot < std::min(slots, steps); ++slot) {
+            void * target = (char *) dst->data + batches * activation_bytes + (slot * batches + batch) * state_bytes;
+            const void * source = (char *) states.data() + (steps - 1 - slot) * state_bytes;
+            if (!ggml_allspark_check(ctx.memcpy_async(target, source, state_bytes, rtMemcpyDeviceToDevice, ctx.stream),
+                    "gated snapshot copy", ctx.device)) return false;
+        }
+    }
+    packed_query.allow_release(); packed_key.allow_release(); packed_value.allow_release(); states.allow_release();
+    if (vector_gate) { gate_exp.allow_release(); decayed.allow_release(); zero_gate.allow_release(); }
+    return true;
 }
 
 /**
