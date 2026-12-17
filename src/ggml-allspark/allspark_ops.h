@@ -193,6 +193,22 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Submits F32 row layer normalization without affine inputs.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Normalization node and input.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits F32 row RMS normalization without weights.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Normalization node and input.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,
