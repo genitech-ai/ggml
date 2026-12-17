@@ -49,6 +49,41 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 #include "op_tensor.h"
 
 /**
+ * @brief Checks GET_ROWS metadata without requiring allocated device buffers.
+ *
+ * @param dst A dense I32 result for I32 tables, or F32 for F32, F16, BF16,
+ * F8_E4M3, Q4_0 and Q8_0 tables. Indices must be I32.
+ * @return True if the table, indices and result have compatible layouts.
+ */
+bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues batched GET_ROWS with optional conversion to F32.
+ *
+ * @param ctx Backend context owning the stream and temporary storage.
+ * @param dst Supported node with a result separate from both inputs.
+ * @return True if all operations were submitted successfully.
+ *
+ * @note Row indices may repeat and must be in [0, src0->ne[1]).
+ */
+bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks SET_ROWS scalar tensor metadata for ACLIB submission.
+ * @param dst The output node and its update, index and destination sources.
+ * @return True when the scalar path can be represented.
+ */
+bool ggml_allspark_supports_set_rows(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues in-place row updates and needed conversions.
+ * @param ctx The backend context owning the stream and temporary pool.
+ * @param dst The SET_ROWS node and its sources.
+ * @return True when all operations are submitted.
+ */
+bool ggml_allspark_set_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether an ARANGE node has a representable ACLIB sequence.
  * @param dst The F32 sequence output and its scalar parameters.
  * @return True when its length and scalar parameters can be submitted.
