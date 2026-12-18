@@ -63,14 +63,14 @@ bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
 bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks the currently implemented F32 matrix multiplication path.
+ * @brief Checks floating-point dot types, batch ratios and matrix layouts.
  * @param dst Matrix multiplication node.
- * @return True for representable nonempty F32 matrices and batches.
+ * @return True for supported matrix pairs with a contiguous F32 result.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues batched F32 matrix multiplication using Mm.
+ * @brief Enqueues batched Mm with stream-local operand conversion.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported matrix multiplication node.
  * @return True if every batch was submitted.
@@ -78,14 +78,14 @@ bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
 bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks the currently implemented byte copies and scalar conversions.
+ * @brief Checks logical copies, scalar casts and Q4_0/Q8_0 decoding.
  * @param dst Copy node and source tensor.
  * @return True for representable nonempty copies.
  */
 bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues a logical byte copy or conversion through a temporary buffer.
+ * @brief Copies into the destination view, staging overlapping reads.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported copy node.
  * @return True if all copy operations were submitted.
