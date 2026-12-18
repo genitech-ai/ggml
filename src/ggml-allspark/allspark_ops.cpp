@@ -879,6 +879,268 @@ static bool ggml_allspark_cast(ggml_backend_allspark_context & ctx, const ggml_t
 }
 
 /**
+ * @brief Checks the same node metadata used for RoPE submission.
+ *
+ * @param dst Forward RoPE node.
+ * @return True if no unsupported layout or parameter is known.
+ */
+bool ggml_allspark_supports_rope(const ggml_tensor * dst) {
+    ggml_allspark_rope_plan plan;
+    return ggml_allspark_prepare_rope(dst, plan);
+}
+
+/**
+ * @brief Builds one F32 cosine and sine plane shared across heads and batches.
+ *
+ * @param dst RoPE node containing the YaRN parameters.
+ * @param plan Validated pairing mode, window and section lengths.
+ * @param positions One or four consecutive planes of token positions.
+ * @param factors Optional frequency divisors for the rotated pairs.
+ * @param table Cosines followed by sines, in token-major order.
+ */
+static void ggml_allspark_rope_coefficients(const ggml_tensor * dst, const ggml_allspark_rope_plan & plan,
+        const int32_t * positions, const float * factors, float * table) {
+    const int64_t tokens = dst->ne[2];
+    const int pairs = plan.rotary_dim / 2;
+    const int axes = plan.mode == GGML_ROPE_TYPE_IMROPE ? 4 : 1;
+    float params[6];
+    memcpy(params, dst->op_params + 5, sizeof(params));
+    const auto & [base, scale, ext, attn, beta_fast, beta_slow] = params;
+    float gain = attn;
+    const float step = powf(base, -2.0f / plan.rotary_dim);
+    float corr[2] = {};
+    if (ext != 0.0f) {
+        ggml_rope_yarn_corr_dims(plan.rotary_dim, ggml_get_op_params_i32(dst, 4), base,
+                beta_fast, beta_slow, ggml_rope_get_truncate(dst), corr);
+        gain *= 1.0f + 0.1f * logf(1.0f / scale);
+    }
+
+    for (int64_t t = 0; t < tokens; ++t) {
+        float theta[4];
+        for (int axis = 0; axis < axes; ++axis) {
+            theta[axis] = (float) positions[axis * tokens + t];
+        }
+        for (int j = 0; j < pairs; ++j) {
+            int axis = 0;
+            if (axes == 4) {
+                const int sector = j % plan.period;
+                axis = sector % 3;
+                if (sector >= 3 * plan.sections[axis]) {
+                    axis = 3;
+                }
+            }
+            const float angle = theta[axis] / (factors ? factors[j] : 1.0f);
+            float scaled = scale * angle;
+            if (ext != 0.0f) {
+                const float ramp = (j - corr[0]) / std::max(0.001f, corr[1] - corr[0]);
+                const float mix = (1.0f - std::clamp(ramp, 0.0f, 1.0f)) * ext;
+                scaled = scaled * (1.0f - mix) + angle * mix;
+            }
+            table[t * pairs + j] = cosf(scaled) * gain;
+            table[(tokens + t) * pairs + j] = sinf(scaled) * gain;
+            // Only coordinate selection repeats. All frequencies keep advancing.
+            for (int i = 0; i < axes; ++i) {
+                theta[i] *= step;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Reads dynamic positions and factors in stream order and uploads RoPE tables.
+ *
+ * @param ctx Backend retaining transfers even on partial submission failure.
+ * @param dst Forward node with device-resident inputs.
+ * @param plan Validated metadata and byte spans.
+ * @param device Pool allocation for both coefficient planes.
+ * @return True once the upload has been queued.
+ */
+static bool ggml_allspark_rope_upload(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        const ggml_allspark_rope_plan & plan, void * device) {
+    struct host_inputs {
+        std::vector<int32_t> positions;
+        std::vector<float> factors;
+    };
+    auto inputs = std::make_shared<host_inputs>();
+    inputs->positions.resize(dst->src[1]->ne[0]);
+    if (dst->src[2]) {
+        inputs->factors.resize(plan.rotary_dim / 2);
+    }
+
+    auto read = std::make_unique<ggml_allspark_inflight_op>();
+    read->host_buffer = inputs;
+    ctx.inflight.push_back(std::move(read));
+    if (!ggml_allspark_check(ctx.memcpy_async(inputs->positions.data(), dst->src[1]->data, plan.spans[1],
+                rtMemcpyDeviceToHost, ctx.stream), "RoPE positions D2H", ctx.device) ||
+        (dst->src[2] && !ggml_allspark_check(ctx.memcpy_async(inputs->factors.data(), dst->src[2]->data,
+                inputs->factors.size() * sizeof(float), rtMemcpyDeviceToHost, ctx.stream), "RoPE factors D2H", ctx.device)) ||
+        !ggml_allspark_wait(ctx)) {
+        return false;
+    }
+
+    auto table = std::make_shared<std::vector<float>>(dst->ne[2] * plan.rotary_dim);
+    ggml_allspark_rope_coefficients(dst, plan, inputs->positions.data(),
+            dst->src[2] ? inputs->factors.data() : nullptr, table->data());
+    auto upload = std::make_unique<ggml_allspark_inflight_op>();
+    upload->host_buffer = table;
+    ctx.inflight.push_back(std::move(upload));
+    return ggml_allspark_check(ctx.memcpy_async(device, table->data(), table->size() * sizeof(float),
+            rtMemcpyHostToDevice, ctx.stream), "RoPE coefficients H2D", ctx.device);
+}
+
+/**
+ * @brief Writes a packed rotation back while preserving untouched channels.
+ *
+ * @param ctx Stream owning the packed result.
+ * @param dst Destination with disjoint, possibly padded rows.
+ * @param plan Rotation window in channels.
+ * @param result Dense device rows in the original storage type.
+ * @return True if all device copies were submitted.
+ */
+static bool ggml_allspark_rope_store(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const ggml_allspark_rope_plan & plan, const void * result) {
+    const auto * x = dst->src[0];
+    const size_t bytes = ggml_type_size(dst->type);
+    const size_t start = plan.offset * bytes;
+    const size_t width = plan.width * bytes;
+    const size_t row = dst->ne[0] * bytes;
+    const auto copy = [&](void * to, const void * from, size_t size) {
+        return ggml_allspark_check(ctx.memcpy_async(to, from, size, rtMemcpyDeviceToDevice, ctx.stream),
+                                   "RoPE result D2D", ctx.device);
+    };
+    const bool dense = ggml_is_contiguous(dst);
+    if (dense && width == row) {
+        return copy(dst->data, result, plan.spans[3]);
+    }
+    const bool preserve = width != row && x->data != dst->data;
+    const bool bulk = preserve && dense && ggml_is_contiguous(x);
+    if (bulk && !copy(dst->data, x->data, plan.spans[3])) {
+        return false;
+    }
+    const char * packed = static_cast<const char *>(result);
+    for (int64_t b = 0; b < dst->ne[3]; ++b) {
+        for (int64_t t = 0; t < dst->ne[2]; ++t) {
+            for (int64_t h = 0; h < dst->ne[1]; ++h) {
+                char * out = static_cast<char *>(dst->data) + b * dst->nb[3] + t * dst->nb[2] + h * dst->nb[1];
+                if (preserve && !bulk) {
+                    const char * in = static_cast<const char *>(x->data) + b * x->nb[3] + t * x->nb[2] + h * x->nb[1];
+                    if (!copy(out, in, row)) {
+                        return false;
+                    }
+                }
+                if (!copy(out + start, packed, width)) {
+                    return false;
+                }
+                packed += width;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Submits a single F32 RoPE rotation for all batches and heads.
+ *
+ * @param ctx Stream and temporary pool for casts, packing and rotation.
+ * @param dst Output node. Exact input aliases use independent ACLIB storage.
+ * @return True after all operations have been queued on the same stream.
+ */
+bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    ggml_allspark_rope_plan plan;
+    if (!ggml_allspark_prepare_rope(dst, plan) || !ggml_allspark_tensor_storage(dst, ctx.device, plan.spans[3])) {
+        return false;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (dst->src[i] && !ggml_allspark_tensor_storage(dst->src[i], ctx.device, plan.spans[i])) {
+            return false;
+        }
+    }
+
+    const auto * x = dst->src[0];
+    const int64_t heads = x->ne[1], tokens = x->ne[2];
+    const size_t bytes = ggml_type_size(x->type);
+    const size_t count = ggml_nrows(x) * plan.width;
+    const size_t table_bytes = tokens * plan.rotary_dim * sizeof(float);
+    const auto dtype = ggml_allspark_dtype(x->type);
+    const bool convert = dst->type != GGML_TYPE_F32;
+    const bool window = plan.width != x->ne[0];
+    const bool pack = window || (heads > 1 && x->nb[1] != bytes * x->ne[0]) || (convert && !ggml_is_contiguous(x));
+    const bool scatter = window || !ggml_is_contiguous(dst) || (!convert && x->data == dst->data);
+
+    ggml_allspark_pool_alloc table(ctx), packed(ctx), expanded(ctx), rotated(ctx);
+    if (!table.alloc(table_bytes, GGML_ALLSPARK_ALIGNMENT) ||
+        ((pack || (convert && scatter)) && !packed.alloc(count * bytes, GGML_ALLSPARK_ALIGNMENT)) ||
+        (convert && !expanded.alloc(count * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) ||
+        ((convert || scatter) && !rotated.alloc(count * sizeof(float), GGML_ALLSPARK_ALIGNMENT))) {
+        return false;
+    }
+    table.defer_release();
+    packed.defer_release();
+    expanded.defer_release();
+    rotated.defer_release();
+    if (!ggml_allspark_rope_upload(ctx, dst, plan, table.data())) {
+        return false;
+    }
+
+    auto layout = plan.dense;
+    void * input = x->data;
+    if (pack) {
+        auto view = ggml_allspark_descriptor_layout(x, bytes);
+        view.shape[3] = plan.width;
+        auto * start = static_cast<char *>(x->data) + plan.offset * bytes;
+        auto op = std::make_unique<ggml_allspark_inflight_op>();
+        op->inputs = { ggml_allspark_bind_aclib_tensor(dtype, start, view) };
+        op->outputs = { ggml_allspark_bind_aclib_tensor(dtype, packed.data(), layout) };
+        op->op = std::make_unique<ContiguousOp>(op->inputs, op->outputs, ContiguousAttrs{}, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(op))) {
+            return false;
+        }
+        input = packed.data();
+    } else if (!convert) {
+        layout.strides[0] = x->nb[3] / bytes;
+        layout.strides[1] = x->nb[2] / bytes;
+    }
+
+    auto source = ggml_allspark_bind_aclib_tensor(dtype, input, layout);
+    if (convert) {
+        auto fp32 = ggml_allspark_bind_aclib_tensor(DataType::kFloat32, expanded.data(), plan.dense);
+        if (!ggml_allspark_cast(ctx, dst, source, fp32)) {
+            return false;
+        }
+        source = fp32;
+    }
+
+    auto rope = std::make_unique<ggml_allspark_inflight_op>();
+    auto * sine = static_cast<char *>(table.data()) + table_bytes / 2;
+    rope->inputs = { source, ggml_allspark_bind_aclib_tensor(DataType::kFloat32, table.data(), plan.coefficients),
+                             ggml_allspark_bind_aclib_tensor(DataType::kFloat32, sine, plan.coefficients) };
+    void * result = rotated.data() ? rotated.data() : dst->data;
+    auto output = ggml_allspark_bind_aclib_tensor(DataType::kFloat32, result, plan.dense);
+    rope->outputs = { output };
+    rope->op = std::make_unique<RopeOp>(rope->inputs, rope->outputs,
+            RopeAttrs(plan.mode == GGML_ROPE_TYPE_NORMAL, heads, plan.rotary_dim), ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(rope))) {
+        return false;
+    }
+
+    if (convert) {
+        result = scatter ? packed.data() : dst->data;
+        if (!ggml_allspark_cast(ctx, dst, output, ggml_allspark_bind_aclib_tensor(dtype, result, plan.dense))) {
+            return false;
+        }
+    }
+    if (scatter && !ggml_allspark_rope_store(ctx, dst, plan, result)) {
+        return false;
+    }
+    rotated.allow_release();
+    expanded.allow_release();
+    packed.allow_release();
+    table.allow_release();
+    return true;
+}
+
+/**
  * @brief Decodes one Q4_0 or Q8_0 table slice into a dense F32 buffer.
  *
  * Contiguous rows share one block grid. Padded rows reuse the same scratch

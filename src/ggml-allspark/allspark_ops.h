@@ -3,6 +3,23 @@
 #include "common.h"
 
 /**
+ * @brief Checks forward RoPE metadata before buffer allocation.
+ *
+ * @param dst The NORMAL, NEOX or IMROPE node.
+ * @return True if its parameters and layouts can be submitted.
+ */
+bool ggml_allspark_supports_rope(const ggml_tensor * dst);
+
+/**
+ * @brief Rotates one Q or K tensor using token-specific coefficients.
+ *
+ * @param ctx Backend owning the stream, transfers and temporary storage.
+ * @param dst Forward node with F32, F16 or BF16 input and matching output.
+ * @return True on submission. Completion requires stream synchronization.
+ */
+bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks a row-wise cumulative sum node for ACLIB submission.
  * @param dst The F32 cumulative sum node.
  * @return True for nonempty row-contiguous input and output.

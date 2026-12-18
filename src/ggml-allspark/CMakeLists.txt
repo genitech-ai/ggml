@@ -99,6 +99,8 @@ function(ggml_allspark_check_sdk)
             DivTrueOp div_true({}, {}, DivTrueAttrs{}, context);
             AbsOp abs({}, {}, AbsAttrs{}, context);
             ClampOp clamp({}, {}, ClampAttrs(-1.0, 1.0), context);
+            RopeOp rope({}, {}, RopeAttrs(false, 1, 2), context);
+            check_op(rope);
             check_op(add);
             check_op(inplace);
             check_op(div);
@@ -109,7 +111,7 @@ function(ggml_allspark_check_sdk)
         }
     ]] GGML_ALLSPARK_SDK_LINKS)
     if (NOT GGML_ALLSPARK_SDK_LINKS)
-        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_, DivOp/DivTrueOp, AbsOp and ClampOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
+        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_, DivOp/DivTrueOp, AbsOp, ClampOp and RopeOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
     endif()
 endfunction()
 

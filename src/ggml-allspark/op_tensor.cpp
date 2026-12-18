@@ -180,6 +180,84 @@ static bool ggml_allspark_is_float(ggml_type type) {
 }
 
 /**
+ * @brief Checks the rotation window and the four position planes of IMROPE.
+ *
+ * @param dst Node with ggml byte strides and an optional frequency vector.
+ * @param plan Receives checked spans and the compact ACLIB layouts.
+ * @return False for invalid parameters, views or unsafe output aliases.
+ */
+bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan & plan) {
+    if (!dst || dst->op != GGML_OP_ROPE || !ggml_allspark_is_float(dst->type) ||
+        !dst->src[0] || !dst->src[1] || dst->src[3]) {
+        return false;
+    }
+
+    const auto * x = dst->src[0];
+    const auto * pos = dst->src[1];
+    const auto * freq = dst->src[2];
+    const size_t bytes = ggml_type_size(dst->type);
+    if (x->type != dst->type || !ggml_are_same_shape(x, dst) || x->nb[0] != bytes || dst->nb[0] != bytes ||
+        !ggml_allspark_storage_layout(x, false, plan.spans[0]) ||
+        !ggml_allspark_storage_layout(dst, true, plan.spans[3])) {
+        return false;
+    }
+
+    const int64_t dim = x->ne[0], heads = x->ne[1], tokens = x->ne[2], batches = x->ne[3];
+    plan.rotary_dim = ggml_get_op_params_i32(dst, 1);
+    plan.mode       = ggml_get_op_params_i32(dst, 2);
+    plan.offset     = ggml_get_op_params_i32(dst, 15);
+    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE;
+    if ((!multi && plan.mode != GGML_ROPE_TYPE_NORMAL && plan.mode != GGML_ROPE_TYPE_NEOX) ||
+        dim % 2 || plan.rotary_dim <= 0 || plan.rotary_dim % 2 || plan.offset < 0 || plan.offset % 2 ||
+        plan.offset > dim - plan.rotary_dim || ggml_nelements(x) > INT64_MAX / (int64_t) sizeof(float)) {
+        return false;
+    }
+
+    const int64_t pairs = plan.rotary_dim / 2;
+    if (pos->type != GGML_TYPE_I32 || !ggml_is_vector(pos) || pos->nb[0] != sizeof(int32_t) ||
+        pos->ne[0] != tokens * (multi ? 4 : 1) || !ggml_allspark_storage_layout(pos, false, plan.spans[1]) ||
+        (freq && (freq->type != GGML_TYPE_F32 || freq->nb[0] != sizeof(float) || freq->ne[0] < pairs ||
+                  !ggml_allspark_storage_layout(freq, false, plan.spans[2])))) {
+        return false;
+    }
+    if (multi) {
+        plan.period = 0;
+        for (int i = 0; i < GGML_MROPE_SECTIONS; ++i) {
+            const int length = ggml_get_op_params_i32(dst, 11 + i);
+            if (length < 0 || (i < 3 && length > INT32_MAX / 3)) {
+                return false;
+            }
+            plan.sections[i] = length;
+            plan.period += length;
+        }
+        if (plan.period <= plan.sections[3] || plan.period > dim || plan.period > INT32_MAX) {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        const auto * src = dst->src[i];
+        if (src && dst->data && src->data &&
+            ggml_allspark_ranges_overlap(dst->data, plan.spans[3], src->data, plan.spans[i]) &&
+            !(i == 0 && dst->data == x->data && ggml_are_same_stride(x, dst))) {
+            return false;
+        }
+    }
+
+    // Keep untouched low-precision channels out of both casts.
+    plan.width = plan.offset == 0 && dst->type == GGML_TYPE_F32 ? dim : plan.rotary_dim;
+    plan.dense = {};
+    plan.dense.append(batches, tokens * heads * plan.width);
+    plan.dense.append(tokens, heads * plan.width);
+    plan.dense.append(heads * plan.width, 1);
+    plan.coefficients = {};
+    plan.coefficients.append(batches, 0);
+    plan.coefficients.append(tokens, pairs);
+    plan.coefficients.append(pairs, 1);
+    return true;
+}
+
+/**
  * @brief Plans a logical copy without relying on allocated data pointers.
  *
  * @param dst CPY node, including the self-reference used by ggml_cast.

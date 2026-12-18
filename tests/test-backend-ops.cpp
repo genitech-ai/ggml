@@ -7872,7 +7872,8 @@ struct test_rope : public test_case {
 
         ggml_tensor * freq = nullptr;
         if (ff) {
-            freq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_dims/2);
+            // The CPU cache generator visits the whole head even for partial rotations.
+            freq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne_a[0]/2);
             ggml_set_name(freq, "freq");
         }
 
@@ -7934,7 +7935,7 @@ struct test_rope : public test_case {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, num_pos_ids * sizeof(int));
             } else {
-                if (t->ne[0] == n_dims/2) {
+                if (strcmp(t->name, "freq") == 0) {
                     // frequency factors in the range [0.9f, 1.1f]
                     init_tensor_uniform(t, 0.9f, 1.1f);
                 } else {
