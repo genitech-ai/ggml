@@ -155,6 +155,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_diag(ctx, dst);
         case GGML_OP_SOLVE_TRI:
             return ggml_allspark_solve_tri(ctx, dst);
+        case GGML_OP_MUL_MAT:
+            return ggml_allspark_mul_mat(ctx, dst);
+        case GGML_OP_CPY:
+            return ggml_allspark_cpy(ctx, dst);
         case GGML_OP_ADD:
             return ggml_allspark_binary_op<ggml_allspark_add>(ctx, dst);
         case GGML_OP_MUL:
@@ -1066,6 +1070,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_PERMUTE:
             return true;
 
+        case GGML_OP_MUL_MAT:
+            return ggml_allspark_supports_mul_mat(op);
+        case GGML_OP_CPY:
+            return ggml_allspark_supports_cpy(op);
         case GGML_OP_ADD:
             return true;
 

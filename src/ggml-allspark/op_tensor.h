@@ -67,6 +67,45 @@ struct ggml_allspark_unary_plan {
 };
 
 /**
+ * @brief Describes a logical copy in destination storage units.
+ */
+struct ggml_allspark_cpy_plan {
+    bool raw;
+    bool decode;
+    bool clamp;
+    bool overlap;
+    int64_t count;
+    size_t bytes;
+};
+
+/**
+ * @brief Checks CPY storage and selects a copy or conversion path.
+ *
+ * @param dst Destination node with input metadata.
+ * @param plan Output plan, valid only on success.
+ * @return True if the operation is supported.
+ */
+bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan & plan);
+
+/**
+ * @brief Describes the grouped batches and conversion tiles of a matrix product.
+ */
+struct ggml_allspark_mm_plan {
+    int64_t r2, r3;
+    int64_t tile_m, tile_n;
+    bool round_bf16;
+};
+
+/**
+ * @brief Validates matrix inputs and prepares bounded conversion tiles.
+ *
+ * @param dst Destination node with input metadata.
+ * @param plan Output plan, valid only on success.
+ * @return True if the operation is supported.
+ */
+bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & plan);
+
+/**
  * @brief Computes the byte span of a ggml tensor.
  *
  * The span includes gaps between strided elements and matches ggml_nbytes for
