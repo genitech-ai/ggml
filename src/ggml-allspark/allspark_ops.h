@@ -3,6 +3,51 @@
 #include "common.h"
 
 /**
+ * @brief Checks a row-wise cumulative sum node for ACLIB submission.
+ * @param dst The F32 cumulative sum node.
+ * @return True for nonempty row-contiguous input and output.
+ */
+bool ggml_allspark_supports_cumsum(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a cumulative sum for each logical input row.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported cumulative sum node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks an unmasked, unscaled F32 softmax node.
+ * @param dst The softmax node and input.
+ * @return True when the node can be represented by ACLIB.
+ */
+bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues an unmasked F32 row-wise softmax.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported softmax node.
+ * @return True if the operation was submitted.
+ */
+bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks a single-input, non-swapped SwiGLU node.
+ * @param dst The GLU node and packed input.
+ * @return True for representable nonempty floating point rows.
+ */
+bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues single-input SwiGLU for each logical row.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks a TOP_K node for the release-note contract.
  * @param dst The index output and F32 input.
  * @return True if the metadata is representable.

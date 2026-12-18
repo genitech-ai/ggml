@@ -197,6 +197,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::TriuOp>, std::unique_ptr<allspark::aclib::TrilOp>,
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
                  std::unique_ptr<allspark::aclib::MmOp>, std::unique_ptr<allspark::aclib::MatmulOp>,
+                 std::unique_ptr<allspark::aclib::CumsumOp>, std::unique_ptr<allspark::aclib::SoftmaxOp>,
+                 std::unique_ptr<allspark::aclib::ActAndMulOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
                  std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
 };

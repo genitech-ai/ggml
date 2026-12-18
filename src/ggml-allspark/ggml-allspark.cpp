@@ -124,6 +124,17 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_CUMSUM:
+            return ggml_allspark_cumsum(ctx, dst);
+        case GGML_OP_SOFT_MAX:
+            return ggml_allspark_soft_max(ctx, dst);
+        case GGML_OP_GLU:
+            switch (ggml_get_glu_op(dst)) {
+                case GGML_GLU_OP_SWIGLU:
+                    return ggml_allspark_swiglu(ctx, dst);
+                default:
+                    return false;
+            }
         case GGML_OP_GET_ROWS:
             return ggml_allspark_get_rows(ctx, dst);
         case GGML_OP_SET_ROWS:
@@ -1023,6 +1034,17 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_CUMSUM:
+            return ggml_allspark_supports_cumsum(op);
+        case GGML_OP_SOFT_MAX:
+            return ggml_allspark_supports_soft_max(op);
+        case GGML_OP_GLU:
+            switch (ggml_get_glu_op(op)) {
+                case GGML_GLU_OP_SWIGLU:
+                    return ggml_allspark_supports_swiglu(op);
+                default:
+                    return false;
+            }
         case GGML_OP_GET_ROWS:
             return ggml_allspark_supports_get_rows(op);
         case GGML_OP_SET_ROWS:

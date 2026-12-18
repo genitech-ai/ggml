@@ -15,6 +15,141 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
         std::unique_ptr<ggml_allspark_inflight_op> pending);
 
 /**
+ * @brief Checks a row-wise cumulative sum node for ACLIB submission.
+ * @param dst The F32 cumulative sum node.
+ * @return True for nonempty row-contiguous input and output.
+ */
+bool ggml_allspark_supports_cumsum(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        dst->view_src || dst->src[0]->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != dst->src[0]->ne[axis]) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues a cumulative sum for each logical input row.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported cumulative sum node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    ggml_allspark_tensor_layout layout;
+    layout.append(src->ne[0], 1);
+    for (int64_t index3 = 0; index3 < src->ne[3]; ++index3) {
+        for (int64_t index2 = 0; index2 < src->ne[2]; ++index2) {
+            for (int64_t index1 = 0; index1 < src->ne[1]; ++index1) {
+                auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                auto * input = static_cast<char *>(src->data) + index1*src->nb[1] + index2*src->nb[2] + index3*src->nb[3];
+                auto * output = static_cast<char *>(dst->data) + index1*dst->nb[1] + index2*dst->nb[2] + index3*dst->nb[3];
+                pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, input, layout)};
+                pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, output, layout)};
+                pending->op = std::make_unique<allspark::aclib::CumsumOp>(pending->inputs, pending->outputs,
+                    allspark::aclib::CumsumAttrs(-1), ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * @brief Checks an unmasked, unscaled F32 softmax node.
+ * @param dst The softmax node and input.
+ * @return True when the node can be represented by ACLIB.
+ */
+bool ggml_allspark_supports_soft_max(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->src[2] || dst->view_src ||
+        dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        ggml_get_op_params_f32(dst, 0) != 1.0f || ggml_get_op_params_f32(dst, 1) != 0.0f ||
+        !ggml_is_contiguous(dst->src[0]) || !ggml_is_contiguous(dst)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != dst->src[0]->ne[axis]) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues an unmasked F32 row-wise softmax.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported softmax node.
+ * @return True if the operation was submitted.
+ */
+bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    ggml_allspark_tensor_layout layout;
+    layout.append(ggml_nrows(dst), dst->ne[0]);
+    layout.append(dst->ne[0], 1);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->src[0]->data, layout)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->data, layout)};
+    pending->op = std::make_unique<allspark::aclib::SoftmaxOp>(pending->inputs, pending->outputs,
+        allspark::aclib::SoftmaxAttrs(-1), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks a single-input, non-swapped SwiGLU node.
+ * @param dst The GLU node and packed input.
+ * @return True for representable nonempty floating point rows.
+ */
+bool ggml_allspark_supports_swiglu(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->view_src || ggml_get_glu_op(dst) != GGML_GLU_OP_SWIGLU ||
+        ggml_get_op_params_i32(dst, 1) != 0 || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_is_contiguous_1(dst->src[0]) || !ggml_is_contiguous(dst)) return false;
+    if (dst->ne[0] <= 0 || dst->ne[0] != dst->src[0]->ne[0] / 2) return false;
+    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != dst->src[0]->ne[axis]) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues single-input SwiGLU for each logical row.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    ggml_allspark_tensor_layout input_layout, output_layout;
+    const size_t unit = ggml_type_size(src->type);
+    if (src->nb[1] % unit == 0 && src->nb[1] / unit <= INT64_MAX &&
+        src->nb[1] / unit >= size_t(2 * dst->ne[0])) {
+        input_layout.append(ggml_nrows(src), src->nb[1] / unit);
+        input_layout.append(2 * dst->ne[0], 1);
+        output_layout.append(ggml_nrows(dst), dst->ne[0]);
+        output_layout.append(dst->ne[0], 1);
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input_layout)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output_layout)};
+        pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs,
+            allspark::aclib::ActAndMulAttrs(), ctx.aclib);
+        return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    }
+    input_layout.append(2 * dst->ne[0], 1);
+    output_layout.append(dst->ne[0], 1);
+    for (int64_t index3 = 0; index3 < src->ne[3]; ++index3) {
+        for (int64_t index2 = 0; index2 < src->ne[2]; ++index2) {
+            for (int64_t index1 = 0; index1 < src->ne[1]; ++index1) {
+                auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                auto * input = static_cast<char *>(src->data) + index1*src->nb[1] + index2*src->nb[2] + index3*src->nb[3];
+                auto * output = static_cast<char *>(dst->data) + index1*dst->nb[1] + index2*dst->nb[2] + index3*dst->nb[3];
+                pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, input, input_layout)};
+                pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, output, output_layout)};
+                pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs,
+                    allspark::aclib::ActAndMulAttrs(), ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
  * @brief Checks a TOP_K node for the release-note contract.
  * @param dst The index output and F32 input.
  * @return True if the metadata is representable.
