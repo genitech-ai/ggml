@@ -3,44 +3,21 @@
 #include "common.h"
 
 /**
- * @brief Enqueues a RoPE operation with precomputed direct coefficients.
+ * @brief Checks forward RoPE metadata before buffer allocation.
  *
- * The input and output descriptors must be independent and the coefficient
- * tensors must use the input dtype. Storage must outlive stream completion.
- * @param ctx Backend context owning the stream and in-flight descriptors.
- * @param dst Graph node used for diagnostics.
- * @param input ACLIB input descriptor.
- * @param cosine Direct cosine coefficient descriptor.
- * @param sine Direct sine coefficient descriptor.
- * @param output Independent ACLIB output descriptor.
- * @param interleaved Whether to rotate adjacent channels.
- * @param heads Number of heads in the flattened input.
- * @param rotary_dim Even number of channels to rotate per head.
- * @return True if submission succeeds.
+ * @param dst The NORMAL, NEOX or IMROPE node.
+ * @return True if its parameters and layouts can be submitted.
  */
-bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        const std::shared_ptr<allspark::aclib::Tensor> & input,
-        const std::shared_ptr<allspark::aclib::Tensor> & cosine,
-        const std::shared_ptr<allspark::aclib::Tensor> & sine,
-        const std::shared_ptr<allspark::aclib::Tensor> & output,
-        bool interleaved, int64_t heads, int64_t rotary_dim);
+bool ggml_allspark_supports_rope(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues a paired multimodal RoPE operation with a coefficient table.
+ * @brief Rotates one Q or K tensor using token-specific coefficients.
  *
- * Inputs are query, key, coefficient table and positions, in that order.
- * Outputs must be independent of each other and of the inputs. All storage
- * must outlive stream completion; position indices must be in table range.
- * @param ctx Backend context owning the stream and in-flight descriptors.
- * @param dst Graph node used for diagnostics.
- * @param inputs ACLIB query, key, coefficient table and position descriptors.
- * @param outputs Independent ACLIB query and key output descriptors.
- * @param attrs Validated Mrope attributes.
- * @return True if submission succeeds.
+ * @param ctx Backend owning the stream, transfers and temporary storage.
+ * @param dst Forward node with F32, F16 or BF16 input and matching output.
+ * @return True on submission. Completion requires stream synchronization.
  */
-bool ggml_allspark_mrope(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        const allspark::aclib::Tensors_ptr & inputs, const allspark::aclib::Tensors_ptr & outputs,
-        const allspark::aclib::MropeAttrs & attrs);
+bool ggml_allspark_rope(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a row-wise cumulative sum node for ACLIB submission.

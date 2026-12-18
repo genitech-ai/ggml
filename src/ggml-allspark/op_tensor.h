@@ -40,6 +40,30 @@ struct ggml_allspark_tensor_layout {
 };
 
 /**
+ * @brief Window and storage bounds shared by RoPE scheduling and dispatch.
+ */
+struct ggml_allspark_rope_plan {
+    int mode;
+    int offset;
+    int rotary_dim;
+    int64_t period = 0;
+    std::array<int, GGML_MROPE_SECTIONS> sections{};
+    std::array<size_t, 4> spans{}; // X, positions, optional factors, Y
+    int64_t width; // channels per head passed to RopeOp
+    ggml_allspark_tensor_layout dense;
+    ggml_allspark_tensor_layout coefficients;
+};
+
+/**
+ * @brief Validates RoPE parameters and prepares layouts in element units.
+ *
+ * @param dst Forward node, possibly without allocated buffers.
+ * @param plan Output metadata for one submission.
+ * @return True for supported shapes, storage and pairing modes.
+ */
+bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan & plan);
+
+/**
  * @brief Holds layout information prepared for a binary element-wise operation.
  *
  * Layouts, types, element sizes and spans are ordered as src0, src1, dst.
