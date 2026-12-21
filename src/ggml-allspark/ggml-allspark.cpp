@@ -124,6 +124,10 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_ACC:
+            return ggml_allspark_acc(ctx, dst);
+        case GGML_OP_OUT_PROD:
+            return ggml_allspark_out_prod(ctx, dst);
         case GGML_OP_COS:
             return ggml_allspark_cos(ctx, dst);
         case GGML_OP_ROLL:
@@ -1070,6 +1074,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_ACC:
+            return ggml_allspark_supports_acc(op);
+        case GGML_OP_OUT_PROD:
+            return ggml_allspark_supports_out_prod(op);
         case GGML_OP_COS:
             return ggml_allspark_supports_cos(op);
         case GGML_OP_ROLL:
