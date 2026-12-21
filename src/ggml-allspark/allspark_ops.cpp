@@ -2931,6 +2931,11 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
         case GGML_OP_SQRT:
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
                 ggml_are_same_shape(dst, src);
+        case GGML_OP_SQR:
+        case GGML_OP_SIN:
+            return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
+                ggml_are_same_shape(dst, src) && src->nb[0] == element_size &&
+                (dst->view_src || ggml_is_contiguous(dst));
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
@@ -3022,6 +3027,46 @@ bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
+ * @brief Checks an F32 row mean, including an empty reduction axis.
+ * @param dst Mean output and source.
+ * @return True for representable source and output metadata.
+ */
+bool ggml_allspark_supports_mean(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
+        dst->ne[0] != 1 || dst->src[0]->ne[0] < 0 || !ggml_is_contiguous(dst)) return false;
+    const auto * src = dst->src[0];
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if ((axis && (src->ne[axis] <= 0 || dst->ne[axis] != src->ne[axis])) ||
+            src->nb[axis] % sizeof(float) || src->nb[axis] / sizeof(float) > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Submits a row mean or fills NaNs for an empty reduction axis.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Supported mean output and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_mean(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_mean(dst)) return false;
+    using namespace allspark::aclib;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, dst->data,
+        ggml_allspark_descriptor_layout(dst, sizeof(float)))};
+    if (dst->src[0]->ne[0] == 0) {
+        pending->scalars.emplace_back(std::numeric_limits<double>::quiet_NaN());
+        pending->op = std::make_unique<FullOp>(pending->scalars, pending->outputs, FullAttrs{}, ctx.aclib);
+    } else {
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, dst->src[0]->data,
+            ggml_allspark_descriptor_layout(dst->src[0], sizeof(float)))};
+        pending->op = std::make_unique<MeanOp>(pending->inputs, pending->outputs,
+            MeanAttrs(int64_t(-1), true, DataType::kFloat32), ctx.aclib);
+    }
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Submits a same-type logical tensor copy.
  *
  * @param ctx Backend context owning the stream and pool.
@@ -3042,6 +3087,50 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SqrtOp>(
         ctx, dst, allspark::aclib::SqrtAttrs{});
+}
+
+/**
+ * @brief Submits an elementwise unary operator with its in-place variant.
+ * @tparam Op Out-of-place ACLIB operator.
+ * @tparam InplaceOp In-place ACLIB operator.
+ * @tparam Attrs ACLIB attribute type.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @param attrs Attributes passed to the selected operator.
+ * @return True when queued successfully.
+ */
+template<class Op, class InplaceOp, class Attrs>
+static bool ggml_allspark_direct_unary_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    if (!ggml_allspark_supports_single(dst)) return false;
+    const auto * src = dst->src[0];
+    const size_t unit = ggml_type_size(src->type);
+    const auto dtype = ggml_allspark_dtype(src->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, ggml_allspark_descriptor_layout(src, unit))};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, ggml_allspark_descriptor_layout(dst, unit))};
+    if (dst->view_src) pending->op = std::make_unique<InplaceOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    else pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Submits elementwise square, including in-place views.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported square node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::SquareOp, allspark::aclib::SquareOp_>(ctx, dst, allspark::aclib::SquareAttrs{});
+}
+
+/**
+ * @brief Submits elementwise sine, including in-place views.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported sine node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::SinOp, allspark::aclib::SinOp_>(ctx, dst, allspark::aclib::SinAttrs{});
 }
 
 /**

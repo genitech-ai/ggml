@@ -141,6 +141,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
                 default:
                     return false;
             }
+        case GGML_OP_MEAN:
+            return ggml_allspark_mean(ctx, dst);
         case GGML_OP_GET_ROWS:
             return ggml_allspark_get_rows(ctx, dst);
         case GGML_OP_SET_ROWS:
@@ -197,6 +199,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_dup(ctx, dst);
         case GGML_OP_SQRT:
             return ggml_allspark_sqrt(ctx, dst);
+        case GGML_OP_SQR:
+            return ggml_allspark_sqr(ctx, dst);
+        case GGML_OP_SIN:
+            return ggml_allspark_sin(ctx, dst);
         case GGML_OP_NORM:
             return ggml_allspark_norm(ctx, dst);
         case GGML_OP_RMS_NORM:
@@ -1048,6 +1054,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_cos(op);
         case GGML_OP_ROLL:
             return ggml_allspark_supports_roll(op);
+        case GGML_OP_MEAN:
+            return ggml_allspark_supports_mean(op);
         case GGML_OP_ROPE:
             return ggml_allspark_supports_rope(op);
         case GGML_OP_CUMSUM:
@@ -1115,6 +1123,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_SUM_ROWS:
         case GGML_OP_DUP:
         case GGML_OP_SQRT:
+        case GGML_OP_SQR:
+        case GGML_OP_SIN:
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
         case GGML_OP_TRI:
