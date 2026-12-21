@@ -15,6 +15,117 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
         std::unique_ptr<ggml_allspark_inflight_op> pending);
 
 /**
+ * @brief Submits an elementwise unary operation with optional row decomposition.
+ * In-place descriptors preserve strides; row decomposition handles strided inputs
+ * for operators whose non-in-place interface requires contiguous tensors.
+ * @tparam Op Out-of-place ACLIB operator.
+ * @tparam InplaceOp In-place ACLIB operator.
+ * @tparam Attrs ACLIB attributes.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported unary destination and input.
+ * @param attrs Attributes for the chosen operator.
+ * @param rows Whether out-of-place inputs require contiguous pieces.
+ * @param stage_inplace Whether to implement in-place writes using a temporary.
+ * @return True when all pieces were queued.
+ */
+template <class Op, class InplaceOp, class Attrs>
+static bool ggml_allspark_unary_submit(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const Attrs & attrs, bool rows, bool stage_inplace = false) {
+    const ggml_tensor * src = dst->src[0];
+    const size_t unit = ggml_type_size(dst->type);
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    if ((dst->view_src && !stage_inplace) || !rows) {
+        ggml_allspark_tensor_layout input, output;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            input.append(src->ne[axis], src->nb[axis] / unit);
+            output.append(dst->ne[axis], dst->nb[axis] / unit);
+        }
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output)};
+        if (dst->view_src) {
+            pending->op = std::make_unique<InplaceOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        } else {
+            pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        }
+        return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    }
+    const int64_t width = src->nb[0] == unit ? src->ne[0] : 1;
+    ggml_allspark_tensor_layout layout;
+    layout.append(width, 1);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (dst->view_src && stage_inplace) {
+        if (!temporary.alloc(width * unit, GGML_ALLSPARK_ALIGNMENT)) return false;
+        temporary.defer_release();
+    }
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < src->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < src->ne[0]; i0 += width) {
+                    auto * input = static_cast<char *>(src->data) + i0*src->nb[0] + i1*src->nb[1] + i2*src->nb[2] + i3*src->nb[3];
+                    auto * output = static_cast<char *>(dst->data) + i0*dst->nb[0] + i1*dst->nb[1] + i2*dst->nb[2] + i3*dst->nb[3];
+                    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, input, layout)};
+                    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->view_src && stage_inplace ? temporary.data() : output, layout)};
+                    pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+                    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+                    if (dst->view_src && stage_inplace &&
+                        !ggml_allspark_check(ctx.memcpy_async(output, temporary.data(), width * unit,
+                            rtMemcpyDeviceToDevice, ctx.stream), "unary output copyback", ctx.device)) return false;
+                }
+            }
+        }
+    }
+    temporary.allow_release();
+    return true;
+}
+
+/** @brief Submits TANH using the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_tanh(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::TanhOp, allspark::aclib::TanhOp_>(ctx, dst, allspark::aclib::TanhAttrs{}, false);
+}
+
+/** @brief Submits ELU with unit attributes.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_elu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::EluOp, allspark::aclib::EluOp_>(ctx, dst, allspark::aclib::EluAttrs{1.0, 1.0, 1.0}, true);
+}
+
+/** @brief Submits HARDSWISH, staging in-place writes.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_hardswish(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::HardswishOp, allspark::aclib::HardswishOp>(ctx, dst, allspark::aclib::HardswishAttrs{}, true, true);
+}
+
+/** @brief Submits exact GELU using the erf mode.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_gelu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::GeluOp, allspark::aclib::GeluOp_>(ctx, dst, allspark::aclib::GeluAttrs{"none"}, true);
+}
+
+/** @brief Submits FLOOR using the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_floor(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::FloorOp, allspark::aclib::FloorOp_>(ctx, dst, allspark::aclib::FloorAttrs{}, false);
+}
+
+/**
  * @brief Checks COS metadata for a floating-point input and matching output.
  * @param dst COS node, including its input and optional in-place view.
  * @return True if the descriptors can be submitted.
