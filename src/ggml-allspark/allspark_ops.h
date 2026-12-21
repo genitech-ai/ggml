@@ -650,6 +650,41 @@ bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * d
  */
 bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
+/** @brief Submits TANH using the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_tanh(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits ELU with unit attributes.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_elu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits HARDSWISH, staging in-place writes.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_hardswish(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits exact GELU using the erf mode.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_gelu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits FLOOR using the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_floor(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
 /**
  * @brief Submits an exponential node with a floating-point input.
  * @param ctx Backend context owning the stream and temporary pool.

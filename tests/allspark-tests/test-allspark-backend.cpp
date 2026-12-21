@@ -32,7 +32,7 @@ struct test_graph {
     ggml_tensor * y;
     ggml_cgraph * graph;
 
-    explicit test_graph(ggml_backend_t backend) {
+    explicit test_graph(ggml_backend_t backend, bool with_silu_back = false) {
         ctx.reset(ggml_init({ 1024 * 1024, nullptr, true }));
         GGML_ASSERT(ctx);
         a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 4, 2);
@@ -42,7 +42,7 @@ struct test_graph {
         ggml_set_name(b, "input-b");
         ggml_set_name(y, "allspark-add");
         graph = ggml_new_graph(ctx.get());
-        ggml_build_forward_expand(graph, y);
+        ggml_build_forward_expand(graph, with_silu_back ? ggml_silu_back(ctx.get(), y, a) : y);
         buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
     }
 };
@@ -72,7 +72,8 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
         !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), strided, strided)) ||
         !ggml_backend_dev_supports_op(dev, ggml_add_inplace(ctx.get(), a, b)) ||
         !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), transposed, transposed)) ||
-        ggml_backend_dev_supports_op(dev, ggml_sqr(ctx.get(), a))) {
+        !ggml_backend_dev_supports_op(dev, ggml_sqr(ctx.get(), a)) ||
+        ggml_backend_dev_supports_op(dev, ggml_silu_back(ctx.get(), a, b))) {
         return false;
     }
     for (auto * tensor : { transposed, view, reshaped, permuted }) {
@@ -620,7 +621,8 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     if (!backend) {
         return EXIT_FAILURE;
     }
-    test_graph graph(backend.get());
+    const bool unsupported = strcmp(name, "unsupported") == 0;
+    test_graph graph(backend.get(), unsupported);
     if (!graph.buffer) {
         return EXIT_FAILURE;
     }
@@ -643,10 +645,8 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     } else if (strcmp(name, "storage") == 0) {
         graph.a->data = nullptr;
         expected_error = "invalid storage for src0";
-    } else if (strcmp(name, "unsupported") == 0) {
-        auto * sqr = ggml_sqr(graph.ctx.get(), graph.y);
-        ggml_build_forward_expand(graph.graph, sqr);
-        expected_error = "unsupported operation SQR";
+    } else if (unsupported) {
+        expected_error = "unsupported operation SILU_BACK";
         expected_inflight = 1;
     } else if (strcmp(name, "overlap") == 0) {
         graph.y->data = graph.b->data;
