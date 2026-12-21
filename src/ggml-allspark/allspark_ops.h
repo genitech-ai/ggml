@@ -3,6 +3,36 @@
 #include "common.h"
 
 /**
+ * @brief Checks COS metadata for a floating-point input and matching output.
+ * @param dst COS node, including its input and optional in-place view.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_cos(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues COS with the matching out-of-place or in-place ACLIB class.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported COS node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_cos(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks ROLL metadata for a nonempty F32 tensor.
+ * @param dst ROLL node and its input.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_roll(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues a four-axis ROLL using reversed ggml shifts.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported ROLL node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_roll(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks forward RoPE metadata before buffer allocation.
  *
  * @param dst The NORMAL, NEOX or IMROPE node.
