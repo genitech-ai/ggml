@@ -3323,6 +3323,20 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
             return ggml_is_contiguous(dst) && (!src->data || !dst->data ||
                 !ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span));
         }
+        case GGML_OP_L2_NORM: {
+            size_t in_span, out_span;
+            if (dst->src[1] || dst->type != GGML_TYPE_F32 || !ggml_are_same_shape(src, dst) ||
+                !(ggml_get_op_params_f32(dst, 0) >= 0.0f) ||
+                !ggml_allspark_storage_layout(src, false, in_span) || !ggml_allspark_storage_layout(dst, true, out_span)) {
+                return false;
+            }
+            if (dst->view_src) {
+                return ggml_are_same_stride(src, dst) && dst->view_src == (src->view_src ? src->view_src : src) &&
+                    dst->view_offs == src->view_offs && (!src->data || !dst->data || src->data == dst->data);
+            }
+            return ggml_is_contiguous(dst) && (!src->data || !dst->data ||
+                !ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span));
+        }
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
@@ -3616,6 +3630,25 @@ bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * d
     memcpy(&eps, dst->op_params, sizeof(eps));
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::RmsNormOp>(
         ctx, dst, allspark::aclib::RmsNormAttrs({dst->ne[0]}, eps));
+}
+
+/**
+ * @brief Normalizes F32 rows using the node's epsilon as the norm floor.
+ *
+ * L2NormOp_ requires a contiguous last dimension. For a strided in-place
+ * row, finish the reduction into dense storage before writing the view.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst L2 normalization node and input.
+ * @return True when normalization and any writeback were queued.
+ */
+bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    const L2NormAttrs attrs(ggml_get_op_params_f32(dst, 0));
+    if (dst->view_src && dst->ne[0] > 1 && dst->nb[0] != sizeof(float)) {
+        return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<L2NormOp>(ctx, dst, attrs);
+    }
+    return ggml_allspark_direct_unary_op<L2NormOp, L2NormOp_>(ctx, dst, attrs);
 }
 
 /**

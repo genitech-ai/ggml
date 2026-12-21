@@ -215,6 +215,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_norm(ctx, dst);
         case GGML_OP_RMS_NORM:
             return ggml_allspark_rms_norm(ctx, dst);
+        case GGML_OP_L2_NORM:
+            return ggml_allspark_l2_norm(ctx, dst);
         case GGML_OP_TRI:
             return ggml_allspark_tri(ctx, dst);
         case GGML_OP_GROUP_NORM:
@@ -1162,6 +1164,7 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_LEAKY_RELU:
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
         case GGML_OP_TRI:
         case GGML_OP_GROUP_NORM:
             return ggml_allspark_supports_single(op);
