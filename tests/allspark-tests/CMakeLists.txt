@@ -16,7 +16,7 @@ if (GGML_CPU)
         string(REGEX REPLACE "\\.cpp$" "" test_target "${test_source}")
         add_executable(${test_target} "${test_source}")
         target_link_libraries(${test_target} PRIVATE ggml ggml-allspark)
-        if (test_target MATCHES "^test-allspark-(add|backend|div|abs|neg|sgn|clamp|sigmoid|silu|softplus|gelu|exp|rope|cos|sqr|sin|leaky-relu|tanh|elu|hardswish|gelu-erf|floor|ceil|trunc|expm1|relu|hardsigmoid)$")
+        if (test_target MATCHES "^test-allspark-(add|backend|div|abs|neg|sgn|clamp|sigmoid|silu|softplus|gelu|exp|rope|cos|sqr|sin|leaky-relu|tanh|elu|hardswish|gelu-erf|floor|ceil|trunc|expm1|relu|l2-norm|hardsigmoid)$")
             target_include_directories(${test_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../src")
             target_include_directories(${test_target} SYSTEM PRIVATE
                 "${ALLSPARK_ACLIB_ROOT}/include"

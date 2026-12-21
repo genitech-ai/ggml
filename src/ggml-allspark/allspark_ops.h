@@ -619,6 +619,15 @@ bool ggml_allspark_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Queues row-wise F32 L2 normalization with optional in-place writeback.
+ *
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported L2 normalization node with a nonnegative epsilon.
+ * @return True when all work was queued.
+ */
+bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
  * Supports the same storage type for both inputs and the output: F32, F16,

@@ -201,6 +201,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::DequantizeOp>,
                  std::unique_ptr<allspark::aclib::DiagEmbedOp>, std::unique_ptr<allspark::aclib::SolveTriangularOp>,
                  std::unique_ptr<allspark::aclib::LayerNormOp>, std::unique_ptr<allspark::aclib::RmsNormOp>,
+                 std::unique_ptr<allspark::aclib::L2NormOp>, std::unique_ptr<allspark::aclib::L2NormOp_>,
                  std::unique_ptr<allspark::aclib::TriuOp>, std::unique_ptr<allspark::aclib::TrilOp>,
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
                  std::unique_ptr<allspark::aclib::MmOp>, std::unique_ptr<allspark::aclib::MatmulOp>,
