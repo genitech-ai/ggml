@@ -451,6 +451,23 @@ bool ggml_allspark_supports_pad(const ggml_tensor * dst);
 bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks contiguous F32 reflection padding and disjoint output storage.
+ *
+ * @param dst Padding output and source.
+ * @return True when the shapes and padding are representable.
+ */
+bool ggml_allspark_supports_pad_reflect_1d(const ggml_tensor * dst);
+
+/**
+ * @brief Submits all rows in one non-in-place reflection padding operation.
+ *
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Supported padding node and source.
+ * @return True if all rows were queued.
+ */
+bool ggml_allspark_pad_reflect_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks a row-wise ARGMAX node against the batch contract.
  * @param dst The I32 index output and F32 matrix source.
  * @return True for supported nonempty metadata.
@@ -500,6 +517,15 @@ bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
  * @return True when queued successfully.
  */
 bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits leaky ReLU on disjoint tensors or an exact in-place view.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported activation node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Submits F32 row layer normalization without affine inputs.
