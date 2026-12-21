@@ -3086,6 +3086,16 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
     }
     if ((uint64_t) elements > SIZE_MAX / element_size) return false;
     switch (dst->op) {
+        case GGML_OP_UNARY:
+            switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_CEIL:
+                case GGML_UNARY_OP_TRUNC:
+                case GGML_UNARY_OP_EXPM1:
+                    return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
+                        ggml_are_same_shape(dst, src) && (dst->view_src || ggml_is_contiguous(dst));
+                default:
+                    return false;
+            }
         case GGML_OP_SUM_ROWS:
             return dst->type == GGML_TYPE_F32 && dst->ne[0] == 1 &&
                 dst->ne[1] == src->ne[1] && dst->ne[2] == src->ne[2] && dst->ne[3] == src->ne[3];
@@ -3321,6 +3331,42 @@ bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_direct_unary_op<allspark::aclib::LeakyReluOp, allspark::aclib::LeakyReluOp_>(
         ctx, dst, allspark::aclib::LeakyReluAttrs(ggml_get_op_params_f32(dst, 0)));
+}
+
+/**
+ * @brief Submits CEIL, including its in-place variant.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_ceil(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::CeilOp, allspark::aclib::CeilOp_>(
+        ctx, dst, allspark::aclib::CeilAttrs{});
+}
+
+/**
+ * @brief Submits TRUNC, including its in-place variant.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_trunc(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::TruncOp, allspark::aclib::TruncOp_>(
+        ctx, dst, allspark::aclib::TruncAttrs{});
+}
+
+/**
+ * @brief Submits EXPM1, including its in-place variant.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_expm1(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::Expm1Op, allspark::aclib::Expm1Op_>(
+        ctx, dst, allspark::aclib::Expm1Attrs{});
 }
 
 /**

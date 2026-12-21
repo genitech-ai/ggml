@@ -243,6 +243,12 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
                     return ggml_allspark_floor(ctx, dst);
                 case GGML_UNARY_OP_EXP:
                     return ggml_allspark_exp(ctx, dst);
+                case GGML_UNARY_OP_CEIL:
+                    return ggml_allspark_ceil(ctx, dst);
+                case GGML_UNARY_OP_TRUNC:
+                    return ggml_allspark_trunc(ctx, dst);
+                case GGML_UNARY_OP_EXPM1:
+                    return ggml_allspark_expm1(ctx, dst);
                 default:
                     GGML_LOG_ERROR("AllSpark: unsupported unary operation %s\n", ggml_op_desc(dst));
                     return false;
@@ -1156,6 +1162,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_HARDSWISH:
                     return ggml_allspark_supports_cos(op);
+                case GGML_UNARY_OP_CEIL:
+                case GGML_UNARY_OP_TRUNC:
+                case GGML_UNARY_OP_EXPM1:
+                    return ggml_allspark_supports_single(op);
                 default:
                     break;
             }
