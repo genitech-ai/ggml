@@ -402,6 +402,21 @@ bool ggml_allspark_group_norm(ggml_backend_allspark_context & ctx, ggml_tensor *
 bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks an F32 row mean, including an empty reduction axis.
+ * @param dst Mean output and source.
+ * @return True for representable source and output metadata.
+ */
+bool ggml_allspark_supports_mean(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a row mean or fills NaNs for an empty reduction axis.
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Supported mean output and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_mean(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks whether a full SUM node is representable by ACLIB.
  * @param dst The scalar sum output and source tensor.
  * @return True for supported metadata.
@@ -469,6 +484,30 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
  * @return True when queued successfully.
  */
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits elementwise square, including in-place views.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported square node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits elementwise sine, including in-place views.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported sine node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Submits leaky ReLU with a finite slope, including in-place views.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported activation node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Submits F32 row layer normalization without affine inputs.
