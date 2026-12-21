@@ -3,6 +3,36 @@
 #include "common.h"
 
 /**
+ * @brief Checks ACC metadata for F32 accumulation into a subview.
+ * @param dst The accumulation node and its two inputs.
+ * @return True when the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_acc(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues the optional base copy and in-place subview addition.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported ACC node.
+ * @return True if all operations were submitted.
+ */
+bool ggml_allspark_acc(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks outer-product types, batches and matrix descriptors.
+ * @param dst Outer-product node and its inputs.
+ * @return True when the specified ACLIB paths can represent the node.
+ */
+bool ggml_allspark_supports_out_prod(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues batchwise matrix products and required input conversions.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported outer-product node.
+ * @return True if all operations were submitted.
+ */
+bool ggml_allspark_out_prod(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks COS metadata for a floating-point input and matching output.
  * @param dst COS node, including its input and optional in-place view.
  * @return True if the descriptors can be submitted.
