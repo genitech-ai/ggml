@@ -2933,12 +2933,9 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
                 ggml_are_same_shape(dst, src);
         case GGML_OP_SQR:
         case GGML_OP_SIN:
-        case GGML_OP_LEAKY_RELU:
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
                 ggml_are_same_shape(dst, src) && src->nb[0] == element_size &&
-                (dst->op != GGML_OP_LEAKY_RELU || ggml_is_contiguous_1(src)) &&
-                (dst->view_src || ggml_is_contiguous(dst)) &&
-                (dst->op != GGML_OP_LEAKY_RELU || std::isfinite(ggml_get_op_params_f32(dst, 0)));
+                (dst->view_src || ggml_is_contiguous(dst));
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
@@ -3134,17 +3131,6 @@ bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  */
 bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_direct_unary_op<allspark::aclib::SinOp, allspark::aclib::SinOp_>(ctx, dst, allspark::aclib::SinAttrs{});
-}
-
-/**
- * @brief Submits leaky ReLU with a finite slope, including in-place views.
- * @param ctx Backend context owning the stream.
- * @param dst Supported activation node and source.
- * @return True when queued successfully.
- */
-bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
-    return ggml_allspark_direct_unary_op<allspark::aclib::LeakyReluOp, allspark::aclib::LeakyReluOp_>(
-        ctx, dst, allspark::aclib::LeakyReluAttrs(ggml_get_op_params_f32(dst, 0)));
 }
 
 /**

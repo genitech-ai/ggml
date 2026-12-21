@@ -502,14 +502,6 @@ bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Submits leaky ReLU with a finite slope, including in-place views.
- * @param ctx Backend context owning the stream.
- * @param dst Supported activation node and source.
- * @return True when queued successfully.
- */
-bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/**
  * @brief Submits F32 row layer normalization without affine inputs.
  * @param ctx Backend context owning the stream and pool.
  * @param dst Normalization node and input.

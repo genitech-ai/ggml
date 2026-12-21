@@ -203,8 +203,6 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_sqr(ctx, dst);
         case GGML_OP_SIN:
             return ggml_allspark_sin(ctx, dst);
-        case GGML_OP_LEAKY_RELU:
-            return ggml_allspark_leaky_relu(ctx, dst);
         case GGML_OP_NORM:
             return ggml_allspark_norm(ctx, dst);
         case GGML_OP_RMS_NORM:
@@ -1127,7 +1125,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_SQRT:
         case GGML_OP_SQR:
         case GGML_OP_SIN:
-        case GGML_OP_LEAKY_RELU:
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
         case GGML_OP_TRI:
