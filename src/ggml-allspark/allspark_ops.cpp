@@ -15,6 +15,88 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
         std::unique_ptr<ggml_allspark_inflight_op> pending);
 
 /**
+ * @brief Checks COS metadata for a floating-point input and matching output.
+ * @param dst COS node, including its input and optional in-place view.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_cos(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_are_same_shape(dst, dst->src[0]) || (!dst->view_src && !ggml_is_contiguous(dst))) return false;
+    const size_t size = ggml_type_size(dst->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->nb[axis] % size || dst->src[0]->nb[axis] % size ||
+            dst->nb[axis] / size > INT64_MAX || dst->src[0]->nb[axis] / size > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues COS with the matching out-of-place or in-place ACLIB class.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported COS node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_cos(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    const size_t size = ggml_type_size(dst->type);
+    ggml_allspark_tensor_layout input, output;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input.append(src->ne[axis], src->nb[axis] / size);
+        output.append(dst->ne[axis], dst->nb[axis] / size);
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output)};
+    if (dst->view_src) {
+        pending->op = std::make_unique<allspark::aclib::CosOp_>(pending->inputs, pending->outputs, allspark::aclib::CosAttrs{}, ctx.aclib);
+    } else {
+        pending->op = std::make_unique<allspark::aclib::CosOp>(pending->inputs, pending->outputs, allspark::aclib::CosAttrs{}, ctx.aclib);
+    }
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks ROLL metadata for a nonempty F32 tensor.
+ * @param dst ROLL node and its input.
+ * @return True if the descriptors can be submitted.
+ */
+bool ggml_allspark_supports_roll(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->type != GGML_TYPE_F32 ||
+        dst->src[0]->type != GGML_TYPE_F32 || !ggml_are_same_shape(dst, dst->src[0]) ||
+        !ggml_is_contiguous(dst)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->src[0]->nb[axis] % sizeof(float) ||
+            dst->src[0]->nb[axis] / sizeof(float) > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues a four-axis ROLL using reversed ggml shifts.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported ROLL node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_roll(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    ggml_allspark_tensor_layout input, output;
+    std::vector<int64_t> shifts;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input.append(src->ne[axis], src->nb[axis] / sizeof(float));
+        output.append(dst->ne[axis], dst->nb[axis] / sizeof(float));
+        shifts.push_back(ggml_get_op_params_i32(dst, axis));
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->data, output)};
+    pending->op = std::make_unique<allspark::aclib::RollOp>(pending->inputs, pending->outputs,
+        allspark::aclib::RollAttrs(shifts, std::vector<int64_t>{0, 1, 2, 3}), ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Checks a row-wise cumulative sum node for ACLIB submission.
  * @param dst The F32 cumulative sum node.
  * @return True for nonempty row-contiguous input and output.
