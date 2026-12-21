@@ -71,6 +71,38 @@ static ggml_tensor * padded_input(ggml_context * ctx, ggml_type type, int64_t co
     return ggml_view_2d(ctx, root, cols, rows, root->nb[1], ggml_type_size(type));
 }
 
+// Check backend-specific values exactly, including NaNs and the sign of zero.
+static inline bool check_unary_values(ggml_backend_t backend, ggml_unary_op op, ggml_type type,
+        bool inplace, bool padded, const std::vector<float> & values, const std::vector<float> & reference) {
+    GGML_ASSERT(!values.empty() && values.size() == reference.size());
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * input = padded ? padded_input(ctx.get(), type, 17, 3) : ggml_new_tensor_2d(ctx.get(), type, 17, 3);
+    auto * output = inplace ? ggml_unary_inplace(ctx.get(), input, op) : ggml_unary(ctx.get(), input, op);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return false;
+    }
+    set_values(input, values);
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+    auto actual = read_values(output);
+    std::vector<float> expected(actual.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected[i] = reference[i % reference.size()];
+    }
+    const auto result = allspark_compare(actual, expected);
+    if (!result.passed(0.0)) {
+        std::fprintf(stderr, "%s %s %s inplace=%d padded=%d at %zu: got %g, expected %g\n",
+                ggml_backend_name(backend), ggml_op_desc(output), ggml_type_name(type), inplace, padded,
+                result.index, result.actual, result.expected);
+        return false;
+    }
+    return true;
+}
+
 // Copy the graph before execution so the CPU sees the same rounded inputs,
 // even when the device output overlaps a source.
 template <class Op>

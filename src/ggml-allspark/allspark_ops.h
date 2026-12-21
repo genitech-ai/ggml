@@ -585,6 +585,24 @@ bool ggml_allspark_trunc(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
 bool ggml_allspark_expm1(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Queues RELU on disjoint tensors or an exact in-place view.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Queues HARDSIGMOID on disjoint tensors or an exact in-place view.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_hardsigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Submits F32 row layer normalization without affine inputs.
  * @param ctx Backend context owning the stream and pool.
  * @param dst Normalization node and input.

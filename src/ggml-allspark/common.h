@@ -211,6 +211,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::LeakyReluOp>, std::unique_ptr<allspark::aclib::LeakyReluOp_>,
                  std::unique_ptr<allspark::aclib::CeilOp>, std::unique_ptr<allspark::aclib::CeilOp_>,
                  std::unique_ptr<allspark::aclib::TruncOp>, std::unique_ptr<allspark::aclib::TruncOp_>,
+                 std::unique_ptr<allspark::aclib::ReluOp>, std::unique_ptr<allspark::aclib::ReluOp_>,
+                 std::unique_ptr<allspark::aclib::HardsigmoidOp>, std::unique_ptr<allspark::aclib::HardsigmoidOp_>,
                  std::unique_ptr<allspark::aclib::Expm1Op>, std::unique_ptr<allspark::aclib::Expm1Op_>,
                  std::unique_ptr<allspark::aclib::ActAndMulOp>, std::unique_ptr<allspark::aclib::RopeOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,

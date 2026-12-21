@@ -3272,6 +3272,21 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_RELU:
+                case GGML_UNARY_OP_HARDSIGMOID: {
+                    size_t in_span, out_span;
+                    if (dst->src[1] || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+                        !ggml_are_same_shape(dst, src) || !ggml_allspark_storage_layout(src, false, in_span) ||
+                        !ggml_allspark_storage_layout(dst, true, out_span)) {
+                        return false;
+                    }
+                    if (dst->view_src) {
+                        return ggml_are_same_stride(src, dst) && dst->view_src == (src->view_src ? src->view_src : src) &&
+                            dst->view_offs == src->view_offs && (!src->data || !dst->data || src->data == dst->data);
+                    }
+                    return ggml_is_contiguous(dst) && (!src->data || !dst->data ||
+                        !ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span));
+                }
                 case GGML_UNARY_OP_CEIL:
                 case GGML_UNARY_OP_TRUNC:
                 case GGML_UNARY_OP_EXPM1:
@@ -3551,6 +3566,30 @@ bool ggml_allspark_trunc(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
 bool ggml_allspark_expm1(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_direct_unary_op<allspark::aclib::Expm1Op, allspark::aclib::Expm1Op_>(
         ctx, dst, allspark::aclib::Expm1Attrs{});
+}
+
+/**
+ * @brief Submits RELU using the matching ACLIB in-place or out-of-place operator.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::ReluOp, allspark::aclib::ReluOp_>(
+        ctx, dst, allspark::aclib::ReluAttrs{});
+}
+
+/**
+ * @brief Submits HARDSIGMOID using the matching ACLIB in-place or out-of-place operator.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_hardsigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::HardsigmoidOp, allspark::aclib::HardsigmoidOp_>(
+        ctx, dst, allspark::aclib::HardsigmoidAttrs{});
 }
 
 /**
