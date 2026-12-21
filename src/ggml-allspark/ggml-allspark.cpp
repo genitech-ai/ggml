@@ -185,6 +185,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_sum(ctx, dst);
         case GGML_OP_PAD:
             return ggml_allspark_pad(ctx, dst);
+        case GGML_OP_PAD_REFLECT_1D:
+            return ggml_allspark_pad_reflect_1d(ctx, dst);
         case GGML_OP_ARGMAX:
             return ggml_allspark_argmax(ctx, dst);
         case GGML_OP_TOP_K:
@@ -203,6 +205,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_sqr(ctx, dst);
         case GGML_OP_SIN:
             return ggml_allspark_sin(ctx, dst);
+        case GGML_OP_LEAKY_RELU:
+            return ggml_allspark_leaky_relu(ctx, dst);
         case GGML_OP_NORM:
             return ggml_allspark_norm(ctx, dst);
         case GGML_OP_RMS_NORM:
@@ -1112,6 +1116,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_sum(op);
         case GGML_OP_PAD:
             return ggml_allspark_supports_pad(op);
+        case GGML_OP_PAD_REFLECT_1D:
+            return ggml_allspark_supports_pad_reflect_1d(op);
         case GGML_OP_ARGMAX:
             return ggml_allspark_supports_argmax(op);
         case GGML_OP_TOP_K:
@@ -1125,6 +1131,7 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_SQRT:
         case GGML_OP_SQR:
         case GGML_OP_SIN:
+        case GGML_OP_LEAKY_RELU:
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
         case GGML_OP_TRI:

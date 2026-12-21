@@ -2708,6 +2708,58 @@ bool ggml_allspark_pad(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 }
 
 /**
+ * @brief Checks the row widths and storage bounds before flattening the outer axes.
+ *
+ * @param dst Reflection padding node.
+ * @return True for contiguous F32 rows and an independent output.
+ */
+bool ggml_allspark_supports_pad_reflect_1d(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->view_src ||
+        dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const auto * src = dst->src[0];
+    const int64_t left = ggml_get_op_params_i32(dst, 0);
+    const int64_t right = ggml_get_op_params_i32(dst, 1);
+    if (left < 0 || right < 0 || left >= src->ne[0] || right >= src->ne[0] ||
+        src->ne[0] > INT64_MAX - left - right || dst->ne[0] != src->ne[0] + left + right ||
+        dst->ne[1] != src->ne[1] || dst->ne[2] != src->ne[2] || dst->ne[3] != src->ne[3]) {
+        return false;
+    }
+    size_t in_span, out_span;
+    return ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
+        ggml_allspark_storage_layout(src, false, in_span) && ggml_allspark_storage_layout(dst, true, out_span) &&
+        (!src->data || !dst->data || !ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span));
+}
+
+/**
+ * @brief Binds all rows as a matrix for one reflect-mode Pad submission.
+ *
+ * @param ctx Backend context owning the stream and workspace pool.
+ * @param dst Output with unchanged outer dimensions.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_pad_reflect_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_pad_reflect_1d(dst)) {
+        return false;
+    }
+    using namespace allspark::aclib;
+    const auto * src = dst->src[0];
+    const int64_t rows = ggml_nrows(src);
+    ggml_allspark_tensor_layout input, output;
+    input.append(rows, src->ne[0]);
+    input.append(src->ne[0], 1);
+    output.append(rows, dst->ne[0]);
+    output.append(dst->ne[0], 1);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, dst->data, output)};
+    const PadAttrs attrs({ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1)}, "reflect", 0.0);
+    pending->op = std::make_unique<PadOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Checks a row-wise ARGMAX node against the batch contract.
  * @param dst The I32 index output and F32 matrix source.
  * @return True for supported nonempty metadata.
@@ -2936,6 +2988,21 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
                 ggml_are_same_shape(dst, src) && src->nb[0] == element_size &&
                 (dst->view_src || ggml_is_contiguous(dst));
+        case GGML_OP_LEAKY_RELU: {
+            size_t in_span, out_span;
+            if (dst->src[1] || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+                !std::isfinite(ggml_get_op_params_f32(dst, 0)) || !ggml_are_same_shape(src, dst) ||
+                src->nb[0] != element_size || !ggml_is_contiguous_1(src) ||
+                !ggml_allspark_storage_layout(src, true, in_span) || !ggml_allspark_storage_layout(dst, true, out_span)) {
+                return false;
+            }
+            if (dst->view_src) {
+                return ggml_are_same_stride(src, dst) && dst->view_src == (src->view_src ? src->view_src : src) &&
+                    dst->view_offs == src->view_offs && (!src->data || !dst->data || src->data == dst->data);
+            }
+            return ggml_is_contiguous(dst) && (!src->data || !dst->data ||
+                !ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span));
+        }
         case GGML_OP_NORM:
         case GGML_OP_RMS_NORM:
             return dst->type == GGML_TYPE_F32 && ggml_are_same_shape(dst, src);
@@ -3131,6 +3198,18 @@ bool ggml_allspark_sqr(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  */
 bool ggml_allspark_sin(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_direct_unary_op<allspark::aclib::SinOp, allspark::aclib::SinOp_>(ctx, dst, allspark::aclib::SinAttrs{});
+}
+
+/**
+ * @brief Submits leaky ReLU with a finite slope, including in-place views.
+ *
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported activation node and source.
+ * @return True when queued successfully.
+ */
+bool ggml_allspark_leaky_relu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_direct_unary_op<allspark::aclib::LeakyReluOp, allspark::aclib::LeakyReluOp_>(
+        ctx, dst, allspark::aclib::LeakyReluAttrs(ggml_get_op_params_f32(dst, 0)));
 }
 
 /**

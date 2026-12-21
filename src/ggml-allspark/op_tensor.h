@@ -143,6 +143,16 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
 bool ggml_allspark_nbytes(const ggml_tensor * tensor, size_t & size);
 
 /**
+ * @brief Validates element strides, byte bounds and view offsets.
+ *
+ * @param tensor Tensor to validate before binding a descriptor.
+ * @param write Require non-overlapping elements.
+ * @param span Addressed bytes, including any gaps.
+ * @return True for a nonempty, representable layout.
+ */
+bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t & span);
+
+/**
  * @brief Prepares ACLIB layouts and byte spans for a binary element-wise node.
  *
  * Maps each representable scalar operand type independently.

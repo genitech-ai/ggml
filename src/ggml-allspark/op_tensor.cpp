@@ -137,7 +137,7 @@ static bool ggml_allspark_valid_tensor(const ggml_tensor * tensor, size_t elemen
  * @param span Byte span used for alias checks.
  * @return False on overflow, incomplete blocks or invalid view bounds.
  */
-static bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t & span) {
+bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t & span) {
     if (!tensor || tensor->type < 0 || tensor->type >= GGML_TYPE_COUNT) {
         return false;
     }
