@@ -2270,16 +2270,16 @@ bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
- * @brief Checks an in-place SET node's destination view and input metadata.
+ * @brief Checks SET destination and input metadata.
  * @param dst The SET output and its sources.
  * @return True when the requested rows are valid and nonoverlapping.
  */
 bool ggml_allspark_supports_set(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[1] || !dst->view_src ||
-        ggml_get_op_params_i32(dst, 4) != 1 || dst->type != dst->src[0]->type ||
+    if (!dst || !dst->src[0] || !dst->src[1] ||
+        (ggml_get_op_params_i32(dst, 4) != 0 && ggml_get_op_params_i32(dst, 4) != 1) || dst->type != dst->src[0]->type ||
         dst->type != dst->src[1]->type || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_I32) ||
         !ggml_are_same_shape(dst, dst->src[0]) || !ggml_is_contiguous(dst->src[0]) ||
-        ggml_is_empty(dst->src[0]) || ggml_is_empty(dst->src[1]) ||
+        ggml_is_empty(dst->src[0]) ||
         dst->src[1]->nb[0] != sizeof(int32_t) || ggml_nelements(dst->src[0]) < ggml_nelements(dst->src[1])) return false;
     const auto * src = dst->src[1];
     int32_t strides[3];
@@ -2290,6 +2290,7 @@ bool ggml_allspark_supports_set(const ggml_tensor * dst) {
     }
     const int32_t offset = ggml_get_op_params_i32(dst, 3);
     if (offset < 0 || offset >= (1 << 30) || offset % int(sizeof(int32_t))) return false;
+    if (ggml_is_empty(src)) return uint64_t(offset) <= ggml_nbytes(dst->src[0]);
     const uint64_t row_bytes = uint64_t(src->ne[0]) * sizeof(int32_t);
     const uint64_t capacity = ggml_nbytes(dst->src[0]);
     uint64_t last = uint64_t(offset);
@@ -2314,7 +2315,7 @@ bool ggml_allspark_supports_set(const ggml_tensor * dst) {
 }
 
 /**
- * @brief Enqueues an in-place SET using a staged input and row copies.
+ * @brief Enqueues SET using a staged input and row copies.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
@@ -2323,6 +2324,16 @@ bool ggml_allspark_set(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     if (!ggml_allspark_supports_set(dst)) return false;
     const auto * src = dst->src[1];
     const auto dtype = ggml_allspark_dtype(dst->type);
+    if (ggml_get_op_params_i32(dst, 4) == 0) {
+        ggml_allspark_tensor_layout layout;
+        layout.append(ggml_nelements(dst), 1);
+        auto copy = std::make_unique<ggml_allspark_inflight_op>();
+        copy->inputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->src[0]->data, layout)};
+        copy->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, layout)};
+        copy->op = std::make_unique<allspark::aclib::CopyOp>(copy->inputs, copy->outputs, allspark::aclib::CopyAttrs{}, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(copy))) return false;
+    }
+    if (ggml_is_empty(src)) return true;
     const size_t row_bytes = size_t(src->ne[0]) * sizeof(int32_t);
     ggml_allspark_pool_alloc temporary(ctx);
     if (!temporary.alloc(size_t(ggml_nelements(src)) * sizeof(int32_t), GGML_ALLSPARK_ALIGNMENT)) return false;
