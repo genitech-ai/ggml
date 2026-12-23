@@ -229,7 +229,7 @@ int main() {
             return 1;
         }
     }
-    for (auto type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+    for (auto type : { GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {
         for (bool raw : { false, true }) {
             for (bool padded : { false, true }) {
                 if (!check_blocks(device.get(), cpu.get(), type, raw, padded)) {
