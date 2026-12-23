@@ -20,7 +20,7 @@ RUNTIME_AARCH64_ADK_SHA256=""
 #          <base>/release/<version>/aclib-ggml-<version>-<product>-ubuntu24.04-<arch>.tar.gz
 # Product names use lowercase chip IDs: gx819x, gx819u, gx819c, gx815p, gx815e.
 ACLIB_BASE_URL="https://artifactory.nioint.com/artifactory/b2-allspark-release-generic-local/Components/aclib"
-ACLIB_VERSION="0.1.1"
+ACLIB_VERSION="develop"
 ACLIB_GX815P_X86_RELEASE_SHA256=""
 ACLIB_GX815P_X86_DEBUG_SHA256=""
 
