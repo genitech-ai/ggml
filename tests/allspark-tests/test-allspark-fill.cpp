@@ -8,13 +8,16 @@
 #include <cstring>
 #include <vector>
 
-static bool check_fill(ggml_backend_t device, ggml_backend_t cpu, ggml_type type, float value) {
+static bool check_fill(ggml_backend_t device, ggml_backend_t cpu, ggml_type type, float value, bool inplace) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     if (!ctx) return false;
     auto * input = ggml_new_tensor_2d(ctx.get(), type, 17, 3);
-    auto * output = ggml_fill(ctx.get(), input, value);
-    auto * inplace = ggml_fill_inplace(ctx.get(), input, value);
-    if (!ggml_backend_supports_op(device, output) || ggml_backend_supports_op(device, inplace)) return false;
+    auto * output = inplace ? ggml_fill_inplace(ctx.get(), input, value) : ggml_fill(ctx.get(), input, value);
+    if (!ggml_backend_supports_op(device, output)) return false;
+    output->type = GGML_TYPE_I32;
+    const bool rejects = !ggml_backend_supports_op(device, output);
+    output->type = type;
+    if (!rejects) return false;
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
@@ -55,8 +58,10 @@ int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
     if (!device || !cpu) return 1;
-    const bool f32 = check_fill(device.get(), cpu.get(), GGML_TYPE_F32, 1.125f);
-    const bool f16 = check_fill(device.get(), cpu.get(), GGML_TYPE_F16, 1.2345f);
+    const bool f32 = check_fill(device.get(), cpu.get(), GGML_TYPE_F32, 1.125f, false) &&
+                     check_fill(device.get(), cpu.get(), GGML_TYPE_F32, 1.125f, true);
+    const bool f16 = check_fill(device.get(), cpu.get(), GGML_TYPE_F16, 1.2345f, false) &&
+                     check_fill(device.get(), cpu.get(), GGML_TYPE_F16, 1.2345f, true);
     std::printf("FILL F32: %s, F16: %s\n", f32 ? "PASS" : "FAIL", f16 ? "PASS" : "FAIL");
     return f32 && f16 ? 0 : 1;
 }

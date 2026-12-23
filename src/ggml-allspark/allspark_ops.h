@@ -311,19 +311,34 @@ bool ggml_allspark_supports_scale(const ggml_tensor * dst);
 bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks whether a non-inplace FILL node matches FullLike.
+ * @brief Checks whether a FILL node matches the Fill contract.
  * @param dst The fill output and its source tensor.
  * @return True for supported nonempty F32 and F16 tensors.
  */
 bool ggml_allspark_supports_fill(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues a non-inplace constant fill on the backend stream.
+ * @brief Enqueues a constant fill, including in-place views, on the backend stream.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported FILL output and its source tensor.
  * @return True if submission succeeded, false otherwise.
  */
 bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks an indexer node against ACLIB's input and layout contract.
+ * @param dst The score output and four input tensors.
+ * @return True when the node can be represented by the ACLIB operator.
+ */
+bool ggml_allspark_supports_lightning_indexer(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues indexer scores with native or packed key tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The supported score output and four input tensors.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_lightning_indexer(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether an SSM_CONV node matches the sliding-window contract.
