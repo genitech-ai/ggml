@@ -182,6 +182,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::SumOp>, std::unique_ptr<allspark::aclib::RepeatOp>,
                  std::unique_ptr<allspark::aclib::ContiguousOp>, std::unique_ptr<allspark::aclib::SqrtOp>,
                  std::unique_ptr<allspark::aclib::SigmoidOp>, std::unique_ptr<allspark::aclib::SiluOp>,
+                 std::unique_ptr<allspark::aclib::SigmoidOp_>, std::unique_ptr<allspark::aclib::SiluOp_>,
+                 std::unique_ptr<allspark::aclib::SoftplusOp_>,
                  std::unique_ptr<allspark::aclib::SoftplusOp>, std::unique_ptr<allspark::aclib::GeluOp>,
                  std::unique_ptr<allspark::aclib::GeluOp_>, std::unique_ptr<allspark::aclib::EluOp>,
                  std::unique_ptr<allspark::aclib::EluOp_>, std::unique_ptr<allspark::aclib::HardswishOp>,

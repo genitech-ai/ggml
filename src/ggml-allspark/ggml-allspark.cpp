@@ -1171,6 +1171,14 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_SIGMOID:
+                case GGML_UNARY_OP_SILU:
+                case GGML_UNARY_OP_SOFTPLUS:
+                case GGML_UNARY_OP_GELU: {
+                    if (op->view_src) return ggml_allspark_supports_unary_inplace(op);
+                    ggml_allspark_unary_plan plan;
+                    return ggml_allspark_prepare_unary(op, plan);
+                }
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:

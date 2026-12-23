@@ -2231,8 +2231,8 @@ bool ggml_allspark_supports_ssm_conv(const ggml_tensor * dst) {
         src->ne[0] <= 0 || src->ne[1] <= 0 || src->ne[2] <= 0 || src->ne[3] != 1 ||
         weights->ne[0] <= 0 || weights->ne[1] != src->ne[1] || weights->ne[2] != 1 || weights->ne[3] != 1 ||
         dst->ne[0] != src->ne[1] || dst->ne[1] != src->ne[0] - weights->ne[0] + 1 ||
-        dst->ne[1] < 0 || dst->ne[2] != src->ne[2] || dst->ne[3] != 1 ||
-        src->nb[0] != sizeof(float) || src->nb[1] != size_t(src->ne[0]) * sizeof(float) ||
+        dst->ne[1] <= 0 || dst->ne[2] != src->ne[2] || dst->ne[3] != 1 ||
+        src->nb[0] != sizeof(float) || src->nb[1] % sizeof(float) || src->nb[1] / sizeof(float) > INT64_MAX ||
         weights->nb[0] != sizeof(float) || !ggml_is_contiguous(dst)) return false;
     return src->nb[2] % sizeof(float) == 0 && src->nb[2] / sizeof(float) <= INT64_MAX &&
            weights->nb[1] % sizeof(float) == 0 && weights->nb[1] / sizeof(float) <= INT64_MAX;
@@ -2246,7 +2246,6 @@ bool ggml_allspark_supports_ssm_conv(const ggml_tensor * dst) {
  */
 bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     if (!ggml_allspark_supports_ssm_conv(dst)) return false;
-    if (dst->ne[1] == 0) return true;
     const auto * src = dst->src[0];
     const auto * weights = dst->src[1];
     ggml_allspark_tensor_layout windows, kernel, output;
@@ -3171,12 +3170,53 @@ bool ggml_allspark_sgn(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 }
 
 /**
+ * @brief Checks unary in-place metadata for a nonempty representable view.
+ * @param dst Unary node and its source.
+ * @return True when the view can be described to ACLIB.
+ */
+bool ggml_allspark_supports_unary_inplace(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || !dst->view_src ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        dst->type != dst->src[0]->type || !ggml_are_same_shape(dst, dst->src[0]) ||
+        !ggml_are_same_stride(dst, dst->src[0])) return false;
+    const size_t unit = ggml_type_size(dst->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->nb[axis] % unit || dst->nb[axis] / unit > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Submits a unary operation directly on its in-place view.
+ * @tparam Op The ACLIB in-place operator.
+ * @tparam Attrs The corresponding attribute type.
+ * @param ctx Backend context owning the stream.
+ * @param dst Supported unary node and source.
+ * @param attrs Attributes passed to ACLIB.
+ * @return True if the operation was queued.
+ * @pre The node has a representable in-place view.
+ */
+template<class Op, class Attrs>
+static bool ggml_allspark_unary_inplace_op(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    if (!ggml_allspark_supports_unary_inplace(dst)) return false;
+    const auto * src = dst->src[0];
+    const size_t unit = ggml_type_size(src->type);
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(src->type), src->data,
+        ggml_allspark_descriptor_layout(src, unit))};
+    pending->outputs = pending->inputs;
+    pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Submits a sigmoid node with a floating-point input.
  * @param ctx Backend context owning the stream and temporary pool.
  * @param dst Unary destination and source.
  * @return True if the operation was queued.
  */
 bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) return ggml_allspark_unary_inplace_op<allspark::aclib::SigmoidOp_>(ctx, dst, allspark::aclib::SigmoidAttrs{});
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::SigmoidOp>(ctx, dst, plan, allspark::aclib::SigmoidAttrs{});
@@ -3189,6 +3229,7 @@ bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * ds
  * @return True if the operation was queued.
  */
 bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) return ggml_allspark_unary_inplace_op<allspark::aclib::SiluOp_>(ctx, dst, allspark::aclib::SiluAttrs{});
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::SiluOp>(ctx, dst, plan, allspark::aclib::SiluAttrs{});
@@ -3201,6 +3242,7 @@ bool ggml_allspark_silu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
  * @return True if the operation was queued.
  */
 bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) return ggml_allspark_unary_inplace_op<allspark::aclib::SoftplusOp_>(ctx, dst, allspark::aclib::SoftplusAttrs{1.0, 20.0});
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::SoftplusOp>(ctx, dst, plan, allspark::aclib::SoftplusAttrs{1.0, 20.0});
@@ -3213,6 +3255,7 @@ bool ggml_allspark_softplus(ggml_backend_allspark_context & ctx, ggml_tensor * d
  * @return True if the operation was queued.
  */
 bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) return ggml_allspark_unary_inplace_op<allspark::aclib::GeluOp_>(ctx, dst, allspark::aclib::GeluAttrs{"tanh"});
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::GeluOp>(ctx, dst, plan, allspark::aclib::GeluAttrs{"tanh"});

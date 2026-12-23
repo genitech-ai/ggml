@@ -711,6 +711,13 @@ bool ggml_allspark_sgn(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 bool ggml_allspark_sigmoid(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
+ * @brief Checks unary in-place metadata for a nonempty representable view.
+ * @param dst Unary node and its source.
+ * @return True when the view can be described to ACLIB.
+ */
+bool ggml_allspark_supports_unary_inplace(const ggml_tensor * dst);
+
+/**
  * @brief Submits a SiLU node with a floating-point input.
  * @param ctx Backend context owning the stream and temporary pool.
  * @param dst Unary destination and source.
