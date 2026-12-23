@@ -142,6 +142,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_swiglu(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_swiglu_oai(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_swiglu_clamp(ctx, dst);
                 default:
                     return false;
             }
@@ -223,6 +227,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_step(ctx, dst);
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
                 case GGML_UNARY_OP_NEG:
@@ -1100,6 +1106,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_supports_swiglu(op);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_supports_glu(op, true);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_supports_glu(op, false);
                 default:
                     return false;
             }
@@ -1171,6 +1181,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_supports_step(op);
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:
