@@ -1205,10 +1205,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             if (!ggml_allspark_prepare_binary(op, plan)) {
                 return false;
             }
-            if (op->op == GGML_OP_MUL &&
-                (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op))) {
-                return false;
-            }
             const ggml_type left = op->src[0]->type;
             const ggml_type right = op->src[1]->type;
             ggml_type common = left;
@@ -1225,7 +1221,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                     common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
                 }
             }
-            return common == op->type;
+            return common == op->type || (op->op == GGML_OP_MUL &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) && common == GGML_TYPE_F32);
         }
 
         default:
