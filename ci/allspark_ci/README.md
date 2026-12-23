@@ -37,7 +37,7 @@ bash ci/allspark_ci/run_sim.sh
 bash ci/allspark_ci/run_infer.sh
 ```
 
-脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 由 Host 持卡锁准备本轮容器，容器校验交接清单，Host 使用 `sha256sum` 校验交接包并通过 SSH 完成板端配置检查。通过后在同一容器内复核摘要、解包并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包。推理卡 CI 默认每轮 Build 下载 `release/0.1.1/aclib-ggml-0.1.1-gx815p-ubuntu24.04-x86_64.tar.gz`，下载凭据通过环境变量传入。离线构建可将 `ALLSPARK_ACLIB_TARBALL` 设为已挂载的 SDK 缓存目录内的归档绝对路径，配合 `ALLSPARK_ACLIB_SHA256` 校验。
+脚本在 `out/allspark-infer/` 创建本轮目录。Build 容器只读挂载当前工作区并从中编译，包括尚未提交的源码和测试改动。Test 由 Host 持卡锁准备本轮容器，容器校验交接清单，Host 使用 `sha256sum` 校验交接包并通过 SSH 完成板端配置检查。通过后在同一容器内复核摘要、解包并执行用例。本轮目录包含 `build-console.log`、`test-console.log` 和 `ci-run/results/` 下的报告。可运行 `bash ci/allspark_ci/run_infer.sh --help` 查看镜像、SDK 缓存、设备和 Host IDK 的覆盖参数。缓存默认位于 `~/.cache/ggml/allspark-infer`，其中 `downloads/` 保存 Runtime 包。推理卡 CI 默认每轮 Build 下载 ACLib，下载凭据通过环境变量传入。离线构建可将 `ALLSPARK_ACLIB_TARBALL` 设为已挂载的 SDK 缓存目录内的归档绝对路径，配合 `ALLSPARK_ACLIB_SHA256` 校验。
 
 需要在不同机器分别执行 Build 和 Test 时，从待测提交的干净 checkout 构建，并指定唯一的 run ID。
 
@@ -57,7 +57,7 @@ bash ci/allspark_ci/run_infer.sh test --run-dir "$RUN_DIR"
 
 Build 在 `prepared.json` 中记录 `source_mode`、提交 SHA、run ID、目标、必跑命令、单项超时和归档哈希。在 `worktree` 模式下，提交 SHA 表示构建时的基础 `HEAD`，归档哈希标识实际构建产物。请在构建期间保持工作区内容稳定。Test 核对提交、run ID、目标和测试清单。SIM 随后直接解包执行，Infer 在解包前还会复算 `payload.tgz` 的 SHA-256。通过 `ALLSPARK_CASE_TIMEOUT` 在 Build 时指定单项超时，默认为 600 秒。
 
-推理卡 Build 使用 Mirage SDK 和 Debug ACLib。默认仅记录两份归档的实收 SHA-256，采用发布方提供的 Runtime 和 ACLib 组合直接构建。需要固定制品时，可显式设置 `GX815P_INFER_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256`。上卡 Test 用 `ldd -r` 检查 Host IDK 的库与符号。PCIe 库版本由动态链接器根据依赖选择，报告记录实际加载库的 SHA-256。
+推理卡 Build 使用 Mirage SDK 和 ACLib。默认仅记录两份归档的实收 SHA-256，采用发布方提供的 Runtime 和 ACLib 组合直接构建。需要固定制品时，可显式设置 `GX815P_INFER_RUNTIME_SHA256` 和 `ALLSPARK_ACLIB_SHA256`。上卡 Test 用 `ldd -r` 检查 Host IDK 的库与符号。PCIe 库版本由动态链接器根据依赖选择，报告记录实际加载库的 SHA-256。
 
 ## 推理卡 Device Runtime 配置
 
@@ -107,6 +107,13 @@ ggml 原生 ADD 测试保留为手动诊断入口。
 `script/` 提供 Runtime、SIM 和 ACLib 的安装脚本。Ubuntu 24.04 SIM CI 每轮 Build 从配置的 `newest` URL 下载当前 Runtime，记录实收 SHA-256 并按内容归档。SIM ACLib 和 SIM v21.2 模拟器归档默认仅记录实收摘要。复用已安装的 SIM v21.2 时，安装器会按 `source.tsv` 中已记录的摘要检查 `libjarvis.so`。
 
 依赖安装脚本使用 `GX819X`、`GX819U`、`GX819C`、`GX815P`、`GX815E` 作为芯片参数。默认 SIM 分别配置给 `GX819X`（v20）、`GX815P`（v21.2）和 `GX815E`（v21.3）。CI 的实际测试目标为 `GX815P`。
+
+GX815P 默认使用 `ACLIB_VERSION="develop"`。Release 构建按目标下载以下 ACLib 包，Debug 构建使用 `debug/` 下的 `aclib-debug` 包。
+
+| 目标 | 相对 `ACLIB_BASE_URL` 的路径 |
+|---|---|
+| SIM、Infer | `develop/aclib-dev-gx815p-ubuntu24.04-x86_64.tar.gz` |
+| ASIC | `develop/aclib-dev-gx815p-ubuntu24.04-aarch64.tar.gz` |
 
 安装脚本生成的 `allspark_env.source` 通过 `ALLSPARK_RUNTIME_ROOT` 指向包含 `output/` 的安装目录。存在 GCCL 库时，通过 `ALLSPARK_GCCL_LIB` 记录其路径。
 
