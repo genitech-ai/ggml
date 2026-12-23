@@ -490,7 +490,7 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
         }
         plan.element_size = ggml_type_size(tensor->type);
         plan.dtype = ggml_allspark_dtype(tensor->type);
-        if (!ggml_is_contiguous(tensor) ||
+        if ((!ggml_is_contiguous(tensor) && !(tensor->op == GGML_OP_LOG && tensor->view_src)) ||
             !ggml_allspark_nbytes(src, plan.span_bytes[0]) ||
             !ggml_allspark_nbytes(tensor, plan.span_bytes[1]) ||
             !plan.span_bytes[0] || !plan.span_bytes[1] ||
@@ -506,7 +506,8 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
             }
             stride /= tensor->ne[i];
             plan.layouts[0].append(src->ne[i], src->nb[i] / plan.element_size);
-            plan.layouts[1].append(tensor->ne[i], stride);
+            if (tensor->nb[i] % plan.element_size || tensor->nb[i] / plan.element_size > INT64_MAX) return false;
+            plan.layouts[1].append(tensor->ne[i], tensor->view_src && tensor->op == GGML_OP_LOG ? tensor->nb[i] / plan.element_size : stride);
         }
         return true;
     }

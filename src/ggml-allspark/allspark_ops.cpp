@@ -2775,8 +2775,15 @@ static bool ggml_allspark_unary_op(ggml_backend_allspark_context & ctx, ggml_ten
  */
 bool ggml_allspark_log(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     ggml_allspark_unary_plan plan;
-    return ggml_allspark_prepare_unary(dst, plan) &&
-        ggml_allspark_unary_op<allspark::aclib::LogOp>(ctx, dst, plan, allspark::aclib::LogAttrs{});
+    if (!ggml_allspark_prepare_unary(dst, plan)) return false;
+    if (dst->data == dst->src[0]->data && ggml_are_same_stride(dst, dst->src[0])) {
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = { ggml_allspark_bind_aclib_tensor(plan.dtype, dst->data, plan.layouts[0]) };
+        pending->outputs = pending->inputs;
+        pending->op = std::make_unique<allspark::aclib::LogOp_>(pending->inputs, pending->outputs, allspark::aclib::LogAttrs{}, ctx.aclib);
+        return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    }
+    return ggml_allspark_unary_op<allspark::aclib::LogOp>(ctx, dst, plan, allspark::aclib::LogAttrs{});
 }
 
 /**

@@ -187,7 +187,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::EluOp_>, std::unique_ptr<allspark::aclib::HardswishOp>,
                  std::unique_ptr<allspark::aclib::TanhOp>, std::unique_ptr<allspark::aclib::TanhOp_>,
                  std::unique_ptr<allspark::aclib::FloorOp>, std::unique_ptr<allspark::aclib::FloorOp_>,
-                 std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::LogOp>,
+                 std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::LogOp>, std::unique_ptr<allspark::aclib::LogOp_>,
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
