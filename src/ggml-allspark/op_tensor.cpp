@@ -206,14 +206,17 @@ bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan
     plan.rotary_dim = ggml_get_op_params_i32(dst, 1);
     plan.mode       = ggml_get_op_params_i32(dst, 2);
     plan.offset     = ggml_get_op_params_i32(dst, 15);
-    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE;
+    const bool vision = plan.mode == GGML_ROPE_TYPE_VISION;
+    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE || plan.mode == GGML_ROPE_TYPE_MROPE || vision;
     if ((!multi && plan.mode != GGML_ROPE_TYPE_NORMAL && plan.mode != GGML_ROPE_TYPE_NEOX) ||
+        ((plan.mode == GGML_ROPE_TYPE_MROPE || vision) && dst->type != GGML_TYPE_F32) ||
+        (vision && (plan.offset != 0 || plan.rotary_dim != dim / 2)) ||
         dim % 2 || plan.rotary_dim <= 0 || plan.rotary_dim % 2 || plan.offset < 0 || plan.offset % 2 ||
         plan.offset > dim - plan.rotary_dim || ggml_nelements(x) > INT64_MAX / (int64_t) sizeof(float)) {
         return false;
     }
 
-    const int64_t pairs = plan.rotary_dim / 2;
+    const int64_t pairs = vision ? dim / 2 : plan.rotary_dim / 2;
     if (pos->type != GGML_TYPE_I32 || !ggml_is_vector(pos) || pos->nb[0] != sizeof(int32_t) ||
         pos->ne[0] != tokens * (multi ? 4 : 1) || !ggml_allspark_storage_layout(pos, false, plan.spans[1]) ||
         (freq && (freq->type != GGML_TYPE_F32 || freq->nb[0] != sizeof(float) || freq->ne[0] < pairs ||
