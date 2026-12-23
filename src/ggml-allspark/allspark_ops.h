@@ -816,7 +816,12 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
             return false;
         }
     }
-    if (dst->op != GGML_OP_ADD &&
+    const bool sub_inplace = dst->op == GGML_OP_SUB && dst->data == dst->src[0]->data &&
+        ggml_are_same_stride(dst, dst->src[0]) &&
+        (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
+         (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
+          ggml_are_same_stride(dst, dst->src[1])));
+    if (dst->op != GGML_OP_ADD && !sub_inplace &&
         (ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]) ||
          ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]))) {
         ggml_allspark_pool_alloc temporary(ctx);

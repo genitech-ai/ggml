@@ -175,7 +175,7 @@ struct ggml_allspark_inflight_op {
     allspark::aclib::MixedInputs mixed_inputs;
     allspark::aclib::Scalars scalars;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
-                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
+                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>, std::unique_ptr<allspark::aclib::SubOp_>,
                  std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
                  std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
                  std::unique_ptr<allspark::aclib::NegOp>, std::unique_ptr<allspark::aclib::SignOp>,
