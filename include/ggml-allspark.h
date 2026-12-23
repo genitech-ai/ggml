@@ -18,6 +18,11 @@ extern "C" {
  * @return The initialized backend, or NULL on failure.
  *
  * @note Use ggml_backend_dev_init to supply custom backend parameters.
+ * With GGML_ALLSPARK_USE_GRAPH, graph=on enables single-stream replay for
+ * compatible device operations. graph=off overrides GGML_ALLSPARK_GRAPH=on.
+ * graph_cache_capacity limits the number of cached graphs (default 4).
+ * Set it to zero to disable replay. Cached and in-flight graphs retain their
+ * workspace addresses even when the pool trims idle blocks.
  * @note After ggml_backend_graph_compute_async, synchronize the backend before
  * directly reading, overwriting or freeing buffers used by the graph.
  */

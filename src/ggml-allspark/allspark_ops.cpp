@@ -5,7 +5,7 @@
 #include <limits>
 
 /**
- * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
+ * @brief Collects an ACLIB task for capture or enqueues it for eager execution.
  * @param ctx Backend context owning the stream and pool.
  * @param dst Graph node used for diagnostics.
  * @param pending Operator and descriptors transferred to the backend.
@@ -609,21 +609,18 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
         const int64_t output_size = dst->ne[axis];
         float scale = float(output_size) / float(input_size);
         if (aligned && axis < 2 && input_size > 1 && output_size > 1) scale = float(output_size - 1) / float(input_size - 1);
-        auto host = std::make_unique<ggml_allspark_inflight_op>();
-        host->host_indices.resize(output_size);
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->host_indices.resize(output_size);
         for (int64_t index = 0; index < output_size; ++index) {
-            host->host_indices[index] = int64_t(float(index) / scale);
-            if (host->host_indices[index] >= input_size) return false;
+            pending->host_indices[index] = int64_t(float(index) / scale);
+            if (pending->host_indices[index] >= input_size) return false;
         }
         auto index_memory = std::make_unique<ggml_allspark_pool_alloc>(ctx);
         if (!index_memory->alloc(size_t(output_size) * sizeof(int64_t), GGML_ALLSPARK_ALIGNMENT)) return false;
         void * indices = index_memory->data();
         index_memory->defer_release();
         temporaries.push_back(std::move(index_memory));
-        const void * host_data = host->host_indices.data();
-        ctx.inflight.push_back(std::move(host));
-        if (!ggml_allspark_check(ctx.memcpy_async(indices, host_data, size_t(output_size) * sizeof(int64_t),
-                rtMemcpyHostToDevice, ctx.stream), "UPSCALE index copy", ctx.device)) return false;
+        pending->device_indices = indices;
         ggml_allspark_tensor_layout input_layout, output_layout, index_layout;
         for (int dim = GGML_MAX_DIMS - 1; dim >= 0; --dim) input_layout.append(shape[dim], strides[dim]);
         shape[axis] = output_size;
@@ -641,7 +638,6 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
         output = temporary->data();
         temporary->defer_release();
         temporaries.push_back(std::move(temporary));
-        auto pending = std::make_unique<ggml_allspark_inflight_op>();
         pending->inputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, current, input_layout),
                            ggml_allspark_bind_aclib_tensor(DataType::kInt64, indices, index_layout)};
         pending->outputs = {ggml_allspark_bind_aclib_tensor(DataType::kFloat32, output, output_layout)};
@@ -838,18 +834,29 @@ bool ggml_allspark_solve_tri(ggml_backend_allspark_context & ctx, ggml_tensor * 
  * @param alignment The required power-of-two address alignment.
  * @param ctx The owning backend context, used to wait before an allocation
  * retry.
- * @return The borrowed block, or nullptr on a reported allocation failure.
+ * @param use Keep multi-task intermediates separate from operator workspaces.
+ * @return A borrowed block, or nullptr on failure.
  */
-ggml_allspark_allocation * ggml_allspark_pool::alloc(size_t size, size_t alignment, ggml_backend_allspark_context & ctx) {
+ggml_allspark_allocation * ggml_allspark_pool::alloc(size_t size, size_t alignment,
+        ggml_backend_allspark_context & ctx, ggml_allspark_pool_use use) {
     GGML_ASSERT(&ctx.pool == this && ctx.device == device && ctx.stream == stream);
     GGML_ASSERT(alignment && (alignment & (alignment - 1)) == 0);
     if (!size || size > SIZE_MAX - (alignment - 1)) {
         return nullptr;
     }
-    // Prefer the smallest adequate block, then the least strict adequate alignment.
     ggml_allspark_allocation * best = nullptr;
     for (auto & block : blocks) {
         if (block->used || block->capacity < size || block->alignment < alignment) {
+            continue;
+        }
+        if (block->graph_refs && block->graph_temporary != (use == GGML_ALLSPARK_POOL_TEMPORARY)) {
+            continue;
+        }
+        // Prefer reusing a graph binding over pinning another pool block.
+        if (use == GGML_ALLSPARK_POOL_GRAPH && best && bool(best->graph_refs) != bool(block->graph_refs)) {
+            if (block->graph_refs) {
+                best = block.get();
+            }
             continue;
         }
         if (!best || block->capacity < best->capacity ||
@@ -865,15 +872,15 @@ ggml_allspark_allocation * ggml_allspark_pool::alloc(size_t size, size_t alignme
     }
 
     const size_t raw_bytes = size + alignment - 1;
-    if (raw_bytes > SIZE_MAX - stats.reserved_bytes ||
-        !ggml_allspark_check(rtSetDevice(device), "rtSetDevice", device)) {
+    if (raw_bytes > SIZE_MAX - stats.reserved_bytes || !ggml_allspark_check(rtSetDevice(device), "rtSetDevice", device)) {
         return nullptr;
     }
     auto block = std::make_unique<ggml_allspark_allocation>();
     void * raw = nullptr;
     rtError_t status = malloc_device(&raw, raw_bytes);
     bool retried = false;
-    if (status == rtErrorMemoryAllocation && std::any_of(blocks.begin(), blocks.end(), [](const auto & item) { return !item->used; })) {
+    if (status == rtErrorMemoryAllocation && std::any_of(blocks.begin(), blocks.end(),
+            [](const auto & item) { return item->reclaimable(); })) {
         // Previously returned blocks may still be in use on the stream. Keep current borrows intact.
         GGML_LOG_DEBUG("AllSpark: pool[%d]: allocation of %zu bytes failed, trimming cached blocks and retrying\n", device, raw_bytes);
         if (!ggml_allspark_wait(ctx)) {
@@ -971,7 +978,7 @@ void ggml_allspark_pool::free_raw(void * raw) {
  */
 void ggml_allspark_pool::free_last() {
     const auto & block = blocks.back();
-    GGML_ASSERT(!block->used);
+    GGML_ASSERT(block->reclaimable());
     free_raw(block->raw);
     GGML_ASSERT(stats.reserved_bytes >= block->raw_bytes);
     stats.reserved_bytes -= block->raw_bytes;
@@ -981,9 +988,9 @@ void ggml_allspark_pool::free_last() {
 /**
  * @brief Releases cached blocks to meet a reserved memory budget.
  *
- * Keeps outstanding borrows first, followed by recently used and smaller
+ * Keeps borrows and graph bindings first, followed by recently used and smaller
  * blocks. Releases cached blocks from the end until the budget is met or only
- * borrowed blocks remain.
+ * protected blocks remain.
  *
  * @param limit The target reserved memory size in bytes.
  *
@@ -994,15 +1001,15 @@ void ggml_allspark_pool::trim(size_t limit) {
         return;
     }
     std::sort(blocks.begin(), blocks.end(), [](const auto & a, const auto & b) {
-        if (a->used != b->used) {
-            return a->used;
+        if (a->reclaimable() != b->reclaimable()) {
+            return !a->reclaimable();
         }
         if (a->last_used != b->last_used) {
             return a->last_used > b->last_used;
         }
         return a->raw_bytes < b->raw_bytes;
     });
-    while (stats.reserved_bytes > limit && !blocks.empty() && !blocks.back()->used) {
+    while (stats.reserved_bytes > limit && !blocks.empty() && blocks.back()->reclaimable()) {
         const size_t bytes = blocks.back()->raw_bytes;
         free_last();
         stats.trimmed_bytes += bytes;
@@ -1042,7 +1049,47 @@ static bool ggml_allspark_aclib_check(allspark::aclib::Status status, const char
 }
 
 /**
- * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
+ * @brief Restores UPSCALE indices before each gather on a reusable pool block.
+ *
+ * @param ctx Backend owning the stream used for execution or capture.
+ * @return True if the transfer succeeded or no upload was needed.
+ */
+bool ggml_allspark_inflight_op::upload_indices(ggml_backend_allspark_context & ctx) const {
+    return !device_indices || ggml_allspark_check(ctx.memcpy_async(device_indices, host_indices.data(),
+            host_indices.size() * sizeof(int64_t), rtMemcpyHostToDevice, ctx.stream), "UPSCALE index copy", ctx.device);
+}
+
+/**
+ * @brief Queries the workspace required by the selected ACLIB implementation.
+ *
+ * @param bytes Required device bytes on success.
+ * @return The operator's query status.
+ */
+allspark::aclib::Status ggml_allspark_inflight_op::workspace_size(int64_t & bytes) const {
+    return std::visit([&](const auto & impl) { return impl->GetWorkspaceSize(bytes); }, op);
+}
+
+/**
+ * @brief Binds storage supplied by the eager pool or the captured graph.
+ *
+ * @param data Aligned device workspace.
+ * @return The operator's binding status.
+ */
+allspark::aclib::Status ggml_allspark_inflight_op::set_workspace(void * data) const {
+    return std::visit([&](const auto & impl) { return impl->SetWorkspace(data); }, op);
+}
+
+/**
+ * @brief Submits the bound operator without allocating backend resources.
+ *
+ * @return The operator's asynchronous submission status.
+ */
+allspark::aclib::Status ggml_allspark_inflight_op::execute_async() const {
+    return std::visit([](const auto & impl) { return impl->ExecutorASync(); }, op);
+}
+
+/**
+ * @brief Collects an ACLIB task for capture or enqueues it for eager execution.
  *
  * Workspace can be reused by later operations on this stream after submission.
  * The in-flight record owns the operator and its descriptors until completion.
@@ -1058,34 +1105,38 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
         std::unique_ptr<ggml_allspark_inflight_op> pending) {
     GGML_ASSERT(ctx.aclib.stream == ctx.stream && ctx.pool.stream == ctx.stream && ctx.pool.device == ctx.device);
 
-    ggml_allspark_pool_alloc workspace(ctx);
-    const bool submitted = std::visit([&](const auto & op) {
-        int64_t bytes = 0;
-        if (!ggml_allspark_aclib_check(op->GetWorkspaceSize(bytes), "GetWorkspaceSize", dst, ctx)) {
-            return false;
-        }
-        if (bytes < 0 || (uint64_t) bytes > SIZE_MAX) {
-            GGML_LOG_ERROR("AllSpark: invalid workspace size %lld for %s on device %d, stream %p\n",
-                           (long long) bytes, dst->name, ctx.device, ctx.stream);
-            return false;
-        }
-        if (bytes > 0) {
-            if (!workspace.alloc((size_t) bytes, GGML_ALLSPARK_WORKSPACE_ALIGNMENT)) {
-                GGML_LOG_ERROR("AllSpark: workspace allocation failed for %s (%lld bytes) on device %d, stream %p\n",
-                               dst->name, (long long) bytes, ctx.device, ctx.stream);
-                return false;
-            }
-            if (!ggml_allspark_aclib_check(op->SetWorkspace(workspace.data()), "SetWorkspace", dst, ctx)) {
-                return false;
-            }
-        }
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (ctx.graph_cache && ctx.graph_cache->preparing) {
+        ctx.graph_cache->preparing->ops.push_back(std::move(pending));
+        return true;
+    }
+#endif
 
-        // The in-flight record keeps the operator alive when ownership moves.
-        ctx.inflight.push_back(std::move(pending));
-        workspace.defer_release();
-        return ggml_allspark_aclib_check(op->ExecutorASync(), "ExecutorASync", dst, ctx);
-    }, pending->op);
-    if (!submitted) {
+    ggml_allspark_pool_alloc workspace(ctx);
+    int64_t bytes = 0;
+    if (!ggml_allspark_aclib_check(pending->workspace_size(bytes), "GetWorkspaceSize", dst, ctx)) {
+        return false;
+    }
+    if (bytes < 0 || (uint64_t) bytes > SIZE_MAX) {
+        GGML_LOG_ERROR("AllSpark: invalid workspace size %lld for %s on device %d, stream %p\n",
+                       (long long) bytes, dst->name, ctx.device, ctx.stream);
+        return false;
+    }
+    if (bytes > 0) {
+        if (!workspace.alloc((size_t) bytes, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, GGML_ALLSPARK_POOL_WORKSPACE)) {
+            GGML_LOG_ERROR("AllSpark: workspace allocation failed for %s (%lld bytes) on device %d, stream %p\n",
+                           dst->name, (long long) bytes, ctx.device, ctx.stream);
+            return false;
+        }
+        if (!ggml_allspark_aclib_check(pending->set_workspace(workspace.data()), "SetWorkspace", dst, ctx)) {
+            return false;
+        }
+    }
+
+    ctx.inflight.push_back(std::move(pending));
+    workspace.defer_release();
+    if (!ctx.inflight.back()->upload_indices(ctx) ||
+        !ggml_allspark_aclib_check(ctx.inflight.back()->execute_async(), "ExecutorASync", dst, ctx)) {
         return false;
     }
     workspace.allow_release();
@@ -1628,6 +1679,11 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
  * @return True if more work can be enqueued without reclaiming live borrows.
  */
 static bool ggml_allspark_batch_ready(ggml_backend_allspark_context & ctx) {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (ctx.graph_cache && ctx.graph_cache->preparing) {
+        return true;
+    }
+#endif
     return ctx.inflight.size() < 1024 || ggml_allspark_wait(ctx);
 }
 
@@ -2583,53 +2639,16 @@ bool ggml_allspark_concat(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 }
 
 /**
- * @brief Binds prepared binary operands to a new in-flight record.
- * @param dst Destination node and its sources.
- * @param plan Prepared operand descriptors.
- * @return A record owning the descriptors until stream completion.
- */
-static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
-
-/**
- * @brief Enqueues ACLIB addition directly into the destination tensor.
+ * @brief Submits addition with the selected direct or in-place bindings.
  *
- * Supports the same storage type for both inputs and the output: F32, F16,
- * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
- * with disjoint src1 storage uses the explicit in-place operator.
- * Both paths bind the prepared layouts, including any broadcast axes.
- *
- * @param ctx The backend context owning the stream and temporary memory pool.
- * @param dst The ADD destination tensor with its two sources.
- * @param plan The validated layouts, types and spans in src0, src1, dst order.
+ * @param ctx Backend owning the stream and temporary memory pool.
+ * @param dst ADD destination with its original sources.
+ * @param plan Validated operand layouts and output route.
  * @return True if the addition was queued successfully.
- *
- * @note On submission failure, deferred borrows remain valid until stream
- * completion because earlier work may already have been queued.
  */
 bool ggml_allspark_add(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
     GGML_ASSERT(dst->op == GGML_OP_ADD);
-
-    const ggml_tensor * src0 = dst->src[0];
-    const ggml_tensor * src1 = dst->src[1];
-    const bool overlaps_src0 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src0->data, plan.span_bytes[0]);
-    const bool overlaps_src1 = ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], src1->data, plan.span_bytes[1]);
-
-    // Layout preparation has already checked that dst and src0 have the same shape.
-    const bool inplace = dst->data == src0->data && !overlaps_src1 && ggml_are_same_stride(dst, src0);
-    if ((overlaps_src0 || overlaps_src1) && !inplace) {
-        GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, ctx.device);
-        return false;
-    }
-
-    auto pending = ggml_allspark_bind_binary(dst, plan);
-    if (inplace) {
-        pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
-            allspark::aclib::AddAttrs(1.0), ctx.aclib);
-    } else {
-        pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
-            allspark::aclib::AddAttrs(1.0), ctx.aclib);
-    }
-    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    return ggml_allspark_submit_aclib(ctx, dst, ggml_allspark_make_binary(ctx, dst, plan));
 }
 
 /**
@@ -2649,6 +2668,39 @@ static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml
 }
 
 /**
+ * @brief Shares descriptor and operator construction between eager and graph execution.
+ *
+ * @param ctx Backend owning the ACLIB stream.
+ * @param dst ADD or MUL destination.
+ * @param plan Validated input and output layouts.
+ * @return An unsubmitted operator with non-owning tensor bindings.
+ */
+std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_make_binary(ggml_backend_allspark_context & ctx,
+        ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
+    GGML_ASSERT(plan.route != GGML_ALLSPARK_BINARY_STAGED);
+    auto pending = ggml_allspark_bind_binary(dst, plan);
+    if (plan.route == GGML_ALLSPARK_BINARY_SELF_1) {
+        // ACLIB updates input zero. Keep the ggml graph and cache key in original order.
+        std::swap(pending->inputs[0], pending->inputs[1]);
+    }
+    const bool inplace = plan.route != GGML_ALLSPARK_BINARY_DIRECT;
+    if (dst->op == GGML_OP_MUL && inplace) {
+        pending->op = std::make_unique<allspark::aclib::MulOp_>(pending->inputs, pending->outputs,
+            allspark::aclib::MulAttrs{}, ctx.aclib);
+    } else if (dst->op == GGML_OP_MUL) {
+        pending->op = std::make_unique<allspark::aclib::MulOp>(pending->inputs, pending->outputs,
+            allspark::aclib::MulAttrs{}, ctx.aclib);
+    } else if (inplace) {
+        pending->op = std::make_unique<allspark::aclib::AddOp_>(pending->inputs, pending->outputs,
+            allspark::aclib::AddAttrs(1.0), ctx.aclib);
+    } else {
+        pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs,
+            allspark::aclib::AddAttrs(1.0), ctx.aclib);
+    }
+    return pending;
+}
+
+/**
  * @brief Submits element-wise multiplication with ACLIB broadcasting.
  * @param ctx Backend context owning the stream.
  * @param dst Multiplication destination and sources.
@@ -2657,9 +2709,7 @@ static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml
  * @pre The binary wrapper prepared the operand layouts.
  */
 bool ggml_allspark_mul(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
-    auto pending = ggml_allspark_bind_binary(dst, plan);
-    pending->op = std::make_unique<allspark::aclib::MulOp>(pending->inputs, pending->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
-    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    return ggml_allspark_submit_aclib(ctx, dst, ggml_allspark_make_binary(ctx, dst, plan));
 }
 
 /**

@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-allspark/allspark_ops.h"
+#include "test-allspark-elementwise.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 #include <spawn.h>
@@ -84,7 +86,8 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
     view->view_offs = 32;
     // Metadata-only nodes are always supported.
     return ggml_backend_dev_supports_op(dev, view) &&
-        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a));
+        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a)) &&
+        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, half));
 }
 
 static bool test_roundtrip(ggml_backend_dev_t dev, ggml_tensor * tensor, const std::array<float, 8> & input) {
@@ -617,12 +620,12 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
         return EXIT_FAILURE;
     }
 
-    ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+    // These fatal cases check eager diagnostics and the ordinary in-flight list.
+    ggml_backend_ptr backend(ggml_backend_dev_init(dev, "graph=off"));
     if (!backend) {
         return EXIT_FAILURE;
     }
-    const bool unsupported = strcmp(name, "unsupported") == 0;
-    test_graph graph(backend.get(), unsupported);
+    test_graph graph(backend.get());
     if (!graph.buffer) {
         return EXIT_FAILURE;
     }
@@ -633,25 +636,13 @@ static int run_fatal_case(const char * name, ggml_backend_dev_t dev) {
     ggml_backend_tensor_set(graph.b, input.data(), 0, sizeof(input));
 
     static const char * expected_error;
-    static const char * expected_abort = "GGML_ASSERT(ok)";
+    static const char * expected_abort;
     static bool saw_error = false;
     static size_t expected_inflight = 0;
     static const auto * observed_ctx = &ctx;
     const auto synchronize_stream = ctx.synchronize_stream;
     const bool async_copy = strcmp(name, "async-copy") == 0;
-    if (strcmp(name, "layout") == 0) {
-        graph.b->ne[0] = 3;
-        expected_error = "invalid operand layout or type";
-    } else if (strcmp(name, "storage") == 0) {
-        graph.a->data = nullptr;
-        expected_error = "invalid storage for src0";
-    } else if (unsupported) {
-        expected_error = "unsupported operation SILU_BACK";
-        expected_inflight = 1;
-    } else if (strcmp(name, "overlap") == 0) {
-        graph.y->data = graph.b->data;
-        expected_error = "unsupported ADD output overlap";
-    } else if (strcmp(name, "synchronize") == 0) {
+    if (strcmp(name, "synchronize") == 0) {
         ctx.synchronize_stream = +[](rtStream_t) { return rtErrorInvalidValue; };
         expected_error = "rtStreamSynchronize failed";
         expected_abort = "cannot confirm completion";
@@ -751,9 +742,9 @@ static bool test_async_graphs(ggml_backend_t backend) {
     ggml_backend_tensor_set_async(backend, a, zero.data(), 0, sizeof(zero));
 
     const bool enqueued = ggml_backend_graph_compute_async(backend, first) == GGML_STATUS_SUCCESS &&
-        waits == 0 && backend_ctx.inflight.size() == 1 &&
+        waits == 0 && submitted_ops(backend_ctx).size() == 1 &&
         ggml_backend_graph_compute_async(backend, second) == GGML_STATUS_SUCCESS &&
-        waits == 0 && backend_ctx.inflight.size() == 2;
+        waits == 0 && submitted_ops(backend_ctx).size() == (backend_ctx.graph_cache ? 1 : 2);
     std::array<float, 8> result, expected;
     expected.fill(2.0f);
     ggml_backend_tensor_copy_async(backend, backend, output, copied);
@@ -943,7 +934,7 @@ static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_param
     const auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     void * output = graph.y->data;
     // Reuse the same graph across independently allocated and aliased outputs.
-    const std::array<void *, 3> addresses = { output, graph.a->data, output };
+    const std::array<void *, 4> addresses = { output, graph.a->data, graph.b->data, output };
     for (size_t round = 0; round < addresses.size(); ++round) {
         graph.y->data = addresses[round];
         std::array<float, 8> a, b, expected, result;
@@ -954,10 +945,13 @@ static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_param
         }
         ggml_backend_tensor_set(graph.a, a.data(), 0, sizeof(a));
         ggml_backend_tensor_set(graph.b, b.data(), 0, sizeof(b));
-        const bool inplace = graph.y->data == graph.a->data;
-        const bool submitted = ggml_backend_graph_compute_async(backend.get(), graph.graph) == GGML_STATUS_SUCCESS &&
-            backend_ctx.inflight.size() == 1 && backend_ctx.inflight.front()->op.index() == size_t(inplace) &&
-            backend_ctx.inflight.front()->outputs.front()->ptr.get() == graph.y->data;
+        const bool inplace = graph.y->data != output;
+        const auto status = ggml_backend_graph_compute_async(backend.get(), graph.graph);
+        const auto & ops = submitted_ops(backend_ctx);
+        const bool submitted = status == GGML_STATUS_SUCCESS && ops.size() == 1 &&
+            (inplace ? std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp_>>(ops.front()->op) :
+                       std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp>>(ops.front()->op)) &&
+            ops.front()->outputs.front()->ptr.get() == graph.y->data;
         ggml_backend_synchronize(backend.get());
         ggml_backend_tensor_get(graph.y, result.data(), 0, sizeof(result));
         size_t output_blocks = 0;
@@ -971,16 +965,883 @@ static bool test_graph_rebind(ggml_backend_dev_t dev, const char * backend_param
     return true;
 }
 
+namespace graph_tests {
+
+using values = std::array<float, 256>;
+
+struct test_graph {
+    ggml_context_ptr ctx;
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor * a;
+    ggml_tensor * b;
+    ggml_tensor * sum;
+    ggml_tensor * output;
+    ggml_cgraph * graph;
+
+    explicit test_graph(ggml_backend_t backend, bool inplace = false, bool multiply_a = false) {
+        ctx.reset(ggml_init({ 1024 * 1024, nullptr, true }));
+        GGML_ASSERT(ctx);
+        a = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 256);
+        b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 256);
+        sum = inplace ? ggml_add_inplace(ctx.get(), a, b) : ggml_add(ctx.get(), a, b);
+        output = ggml_mul(ctx.get(), sum, multiply_a ? a : b);
+        graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, output);
+        if (backend) {
+            buffer.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+            GGML_ASSERT(buffer);
+        }
+    }
+
+    values compute(ggml_backend_t backend, const values & x, const values & y) {
+        ggml_backend_tensor_set(a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set(b, y.data(), 0, sizeof(y));
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        values result;
+        ggml_backend_tensor_get(output, result.data(), 0, sizeof(result));
+        return result;
+    }
+};
+
+static ggml_backend_allspark_context & context(ggml_backend_t backend) {
+    return *static_cast<ggml_backend_allspark_context *>(backend->context);
+}
+
+static void test_invalid_bindings(ggml_backend_t backend) {
+    test_graph g(backend, true);
+    auto & ctx = context(backend);
+    values input{}, result{};
+    input.fill(3);
+    ggml_backend_tensor_set(g.a, input.data(), 0, sizeof(input));
+    ggml_backend_tensor_set(g.b, input.data(), 0, sizeof(input));
+    const auto reject = [&]() {
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+        GGML_ASSERT(ctx.inflight.empty());
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(g.a, result.data(), 0, sizeof(result));
+        GGML_ASSERT(result == input);
+    };
+    g.b->ne[0] = 3;
+    reject();
+    g.b->ne[0] = 256;
+    void * saved = g.a->data;
+    g.a->data = nullptr;
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+    g.a->data = saved;
+    void * output = g.output->data;
+    g.output->data = nullptr;
+    reject();
+    g.output->data = output;
+    // SUB forces the eager path. It must not overwrite a before MUL validation.
+    g.sum->op = GGML_OP_SUB;
+    g.output->data = (char *) output + 1;
+    reject();
+    g.sum->op = GGML_OP_ADD;
+    g.output->op = GGML_OP_SUB;
+    reject();
+    g.output->op = GGML_OP_MUL;
+    g.output->data = output;
+    g.sum->view_src = nullptr;
+    g.sum->data = (char *) g.a->data + sizeof(float);
+    reject();
+}
+
+static void test_natural_reuse(ggml_backend_t backend, ggml_backend_t cpu, bool multiply_a) {
+    test_graph g(nullptr, false, multiply_a);
+    test_graph reference(cpu, false, multiply_a);
+    ggml_backend_t backends[] = { backend, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+    GGML_ASSERT(sched);
+    for (auto * t : { g.a, g.b, g.sum, g.output }) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), t, backend);
+    }
+    ggml_set_input(g.a);
+    ggml_set_input(g.b);
+    ggml_set_output(g.output);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g.graph));
+    const size_t bytes = ggml_backend_sched_get_buffer_size(sched.get(), backend);
+    GGML_ASSERT(bytes == 2 * sizeof(values));
+    GGML_ASSERT(g.sum->data == (multiply_a ? g.b : g.a)->data && g.output->data == g.sum->data);
+
+    auto & ctx = context(backend);
+    const auto before = ctx.pool.stats;
+    static int copies;
+    copies = 0;
+    static decltype(ctx.memcpy_async) memcpy_async;
+    memcpy_async = ctx.memcpy_async;
+    ctx.memcpy_async = [](void * dst, const void * src, size_t size, rtMemcpyKind kind, rtStream_t stream) {
+        copies += kind == rtMemcpyDeviceToDevice;
+        return memcpy_async(dst, src, size, kind, stream);
+    };
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    const auto & cache = ctx.graph_cache;
+    const size_t captures = cache ? cache->captures : 0;
+    const size_t hits = cache ? cache->hits : 0;
+    const size_t launches = cache ? cache->launches : 0;
+    const size_t bypasses = cache ? cache->bypasses : 0;
+#endif
+    for (int k = 0; k < 3; ++k) {
+        values x{}, y{}, result{};
+        for (int i = 0; i < 256; ++i) {
+            x[i] = float(i % 13 - 7 * k);
+            y[i] = float(k + 1 + i % 5);
+        }
+        const auto expected = reference.compute(cpu, x, y);
+        ggml_backend_tensor_set(g.a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set(g.b, y.data(), 0, sizeof(y));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), g.graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(g.output, result.data(), 0, sizeof(result));
+        GGML_ASSERT(result == expected && g.sum->src[0] == g.a && g.sum->src[1] == g.b);
+    }
+    ctx.memcpy_async = memcpy_async;
+    GGML_ASSERT(copies == 0 && before.new_allocations == ctx.pool.stats.new_allocations &&
+        before.reuse_hits == ctx.pool.stats.reuse_hits);
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (cache) {
+        GGML_ASSERT(cache->captures == captures + 1 && cache->hits == hits + 2 &&
+            cache->launches == launches + 3 && cache->bypasses == bypasses);
+        GGML_ASSERT(!cache->lru.front().resources->workspace);
+    }
+#endif
+    std::printf("AllSpark graph: %s (A+B)*%s bytes=%zu D2D=%d CPU comparison passed\n",
+        ctx.graph_cache ? "graph" : "eager", multiply_a ? "A" : "B", bytes, copies);
+}
+
+#ifdef GGML_ALLSPARK_USE_GRAPH
+static void test_workspace(ggml_backend_t backend) {
+    auto & ctx = context(backend);
+    auto & pool = ctx.pool;
+    constexpr size_t alignment = GGML_ALLSPARK_WORKSPACE_ALIGNMENT;
+    {
+        ggml_allspark_graph_resources entry(pool);
+        ggml_allspark_pool_alloc borrow(ctx);
+        GGML_ASSERT(!entry.allocate_workspace(SIZE_MAX, borrow));
+        GGML_ASSERT(!entry.workspace && !borrow.data() && pool.blocks.empty());
+        GGML_ASSERT(entry.allocate_workspace(alignment + 1, borrow));
+        GGML_ASSERT(entry.workspace == borrow.get() && pool.stats.graph_bytes == 2 * alignment);
+        GGML_ASSERT((uintptr_t) borrow.data() % alignment == 0 && entry.workspace->capacity >= alignment + 1);
+        GGML_ASSERT(entry.workspace->raw_bytes == 2 * alignment && entry.workspace->graph_refs == 1);
+    }
+    GGML_ASSERT(!pool.stats.graph_bytes && pool.blocks.front()->reclaimable());
+    // Reuse a larger idle block and count the full allocation once.
+    {
+        ggml_allspark_graph_resources entry(pool);
+        ggml_allspark_pool_alloc borrow(ctx);
+        GGML_ASSERT(entry.allocate_workspace(1, borrow));
+        GGML_ASSERT(pool.blocks.size() == 1 && pool.stats.graph_bytes == 2 * alignment);
+    }
+    ggml_backend_synchronize(backend);
+    pool.trim(0);
+    GGML_ASSERT(pool.blocks.empty());
+}
+
+/**
+ * @brief Checks that only the entry count limits the graph LRU.
+ *
+ * @param device Device providing the capture stream and workspace pool.
+ */
+static void test_workspace_lru(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=3,pool_cache_limit_mib=0"));
+    GGML_ASSERT(backend);
+    auto & ctx = context(backend.get());
+    auto & cache = *ctx.graph_cache;
+    const auto & stats = ctx.pool.stats;
+    constexpr size_t mib = 1024 * 1024;
+    static int64_t request;
+    cache.workspace_size = [](const auto &, int64_t & bytes) {
+        bytes = request;
+        return allspark::aclib::Status::kLibSuccess;
+    };
+
+    test_graph a(backend.get()), b(backend.get()), c(backend.get()), d(backend.get());
+    values x{}, y{}, expected{};
+    x.fill(3);
+    y.fill(2);
+    expected.fill(10);
+    auto run = [&](test_graph & g, size_t size) {
+        request = size;
+        GGML_ASSERT(g.compute(backend.get(), x, y) == expected);
+    };
+
+    // The shared block and C together exceed 64 MiB. All three entries fit.
+    run(a, 8 * mib);
+    run(b, 8 * mib);
+    run(c, 60 * mib);
+    GGML_ASSERT(cache.captures == 3 && cache.lru.size() == 3 && !cache.evictions);
+    GGML_ASSERT(stats.graph_bytes > 64 * mib && stats.new_allocations == 2);
+    run(b, 8 * mib);
+    auto * shared = cache.lru.front().resources->workspace;
+    GGML_ASSERT(shared == cache.lru.back().resources->workspace && shared->graph_refs == 2);
+
+    // Allocation failure must leave the existing entries and their bindings intact.
+    const auto allocate = ctx.pool.malloc_device;
+    ctx.pool.malloc_device = [](void **, size_t) -> rtError_t { return rtErrorMemoryAllocation; };
+    request = 66 * mib;
+    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), d.graph) == GGML_STATUS_ALLOC_FAILED);
+    ctx.pool.malloc_device = allocate;
+    GGML_ASSERT(cache.lru.size() == 3 && !cache.evictions && !cache.bypasses && shared->graph_refs == 2);
+
+    // D alone exceeds 64 MiB. Only A leaves the LRU, and B keeps its address.
+    run(d, 66 * mib);
+    GGML_ASSERT(cache.captures == 4 && cache.evictions == 1 && cache.lru.size() == 3);
+    GGML_ASSERT(shared->graph_refs == 1 && stats.new_allocations == 3);
+    run(b, 8 * mib);
+    GGML_ASSERT(cache.lru.front().resources->workspace == shared);
+    run(c, 60 * mib);
+    run(d, 66 * mib);
+    GGML_ASSERT(cache.hits == 4 && !cache.bypasses && stats.graph_bytes == stats.reserved_bytes);
+
+    b.buffer.reset();
+    c.buffer.reset();
+    d.buffer.reset();
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(cache.lru.empty() && !stats.graph_bytes && ctx.pool.blocks.empty());
+    std::puts("AllSpark graph: large workspaces, shared bindings and entry LRU passed");
+}
+
+static void test_shared_workspace(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=1"));
+    GGML_ASSERT(backend);
+    auto & ctx = context(backend.get());
+    auto & cache = *ctx.graph_cache;
+    test_graph g(backend.get());
+    ggml_graph_add_node(g.graph, g.output);
+    ggml_graph_add_node(g.graph, g.sum);
+
+    // Native ADD/MUL currently request zero bytes. Inject four requests and
+    // record device writes into the shared allocation on the capture stream.
+    static int64_t requests[] = { 123, 0, 2097153, 1 };
+    static std::array<const ggml_allspark_inflight_op *, 4> tasks;
+    static std::array<void *, 4> bindings;
+    static size_t queries, records;
+    static ggml_backend_allspark_context * owner;
+    owner = &ctx;
+    cache.workspace_size = [](const auto & op, int64_t & bytes) {
+        const size_t i = queries++ % tasks.size();
+        tasks[i] = &op;
+        bindings[i] = nullptr;
+        bytes = requests[i];
+        return allspark::aclib::Status::kLibSuccess;
+    };
+    static bool fail_binding;
+    cache.set_workspace = [](const auto & op, void * data) {
+        const size_t i = std::find(tasks.begin(), tasks.end(), &op) - tasks.begin();
+        GGML_ASSERT(i < tasks.size() && requests[i] && data && !bindings[i]);
+        bindings[i] = data;
+        return fail_binding && i == 2 ? allspark::aclib::Status::kLibError : op.set_workspace(data);
+    };
+    cache.record = [](const auto & op) {
+        const size_t i = records++ % tasks.size();
+        GGML_ASSERT(tasks[i] == &op);
+        const auto status = op.execute_async();
+        if (i == 0 || i == 2) {
+            // Use the last complete float to exercise the full workspace request.
+            GGML_ASSERT(requests[i] >= (int64_t) sizeof(float));
+            auto * scratch = static_cast<float *>(bindings[i]) + requests[i] / sizeof(float) - 1;
+            void * dst = op.outputs[0]->ptr.get();
+            auto copy = [](void * to, const void * from) {
+                GGML_ASSERT(owner->memcpy_async(to, from, sizeof(float), rtMemcpyDeviceToDevice, owner->stream) == rtSuccess);
+            };
+            copy(scratch, dst);
+            copy(dst, op.inputs[0]->ptr.get());
+            copy(dst, scratch);
+        }
+        return status;
+    };
+
+    auto & pool = ctx.pool;
+    const auto & stats = pool.stats;
+    const size_t bytes = 4 * 1024 * 1024;
+    fail_binding = true;
+    GGML_ASSERT(ggml_backend_graph_compute(backend.get(), g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(cache.lru.empty() && !stats.graph_bytes && !records && queries == 4);
+    fail_binding = false;
+    queries = 0;
+    GGML_ASSERT(stats.new_allocations == 1 && stats.reserved_bytes == bytes && pool.blocks.front()->reclaimable());
+    pool.cache_limit = 0;
+    std::array<values, 3> inputs, results;
+    values y{};
+    y.fill(2);
+    ggml_backend_tensor_set(g.b, y.data(), 0, sizeof(y));
+    for (size_t k = 0; k < inputs.size(); ++k) {
+        inputs[k].fill(float(k + 1));
+        ggml_backend_tensor_set_async(backend.get(), g.a, inputs[k].data(), 0, sizeof(values));
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(queries == 4 && records == 4 && stats.graph_bytes == bytes);
+        GGML_ASSERT(bindings[0] && !bindings[1] && bindings[0] == bindings[2] && bindings[0] == bindings[3]);
+        GGML_ASSERT((uintptr_t) bindings[0] % GGML_ALLSPARK_WORKSPACE_ALIGNMENT == 0);
+        ggml_backend_tensor_get_async(backend.get(), g.output, results[k].data(), 0, sizeof(values));
+    }
+    ggml_backend_synchronize(backend.get());
+    for (size_t k = 0; k < results.size(); ++k) {
+        values expected;
+        expected.fill(float((k + 3) * 2));
+        GGML_ASSERT(results[k] == expected);
+    }
+    GGML_ASSERT(cache.captures == 1 && cache.hits == 2 && stats.new_allocations == 1 && stats.reuse_hits == 1);
+    auto * block = cache.lru.front().resources->workspace;
+    GGML_ASSERT(!block->used && block->graph_refs == 1 && block->data == bindings[0]);
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    {
+        ggml_allspark_pool_alloc workspace(ctx);
+        GGML_ASSERT(workspace.alloc(1, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, GGML_ALLSPARK_POOL_WORKSPACE));
+        GGML_ASSERT(workspace.get() == block);
+        GGML_ASSERT(ctx.memcpy_async(workspace.data(), g.a->data, sizeof(float),
+                                    rtMemcpyDeviceToDevice, ctx.stream) == rtSuccess);
+    }
+    g.sum->op_params[0] = 1;
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(ctx.inflight_graphs.size() == 2 && cache.lru.size() == 1 && cache.evictions == 1);
+    GGML_ASSERT(block->graph_refs == 2 && bindings[0] == block->data && stats.graph_bytes == bytes);
+    GGML_ASSERT(stats.new_allocations == 1 && stats.reuse_hits == 3 && stats.peak_graph_bytes == bytes);
+    const auto wait = ctx.synchronize_stream;
+    ctx.synchronize_stream = [](rtStream_t) { return rtErrorInvalidValue; };
+    GGML_ASSERT(!ggml_allspark_wait(ctx) && block->graph_refs == 2 && ctx.inflight_graphs.size() == 2);
+    ctx.synchronize_stream = wait;
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(ctx.inflight_graphs.empty() && block->graph_refs == 1 && stats.graph_bytes == bytes);
+    GGML_ASSERT(g.compute(backend.get(), inputs[0], y) == results[0] && cache.hits == 4);
+
+    // A generic temporary cannot alias W. Reclaim it on OOM without moving W.
+    {
+        ggml_allspark_pool_alloc temp(ctx);
+        GGML_ASSERT(temp.alloc(32, GGML_ALLSPARK_ALIGNMENT) && temp.get() != block);
+    }
+    static decltype(pool.malloc_device) allocate;
+    allocate = pool.malloc_device;
+    static int attempts;
+    pool.malloc_device = [](void ** ptr, size_t size) {
+        return ++attempts == 1 ? rtErrorMemoryAllocation : allocate(ptr, size);
+    };
+    {
+        ggml_allspark_pool_alloc temp(ctx);
+        GGML_ASSERT(temp.alloc(1024, GGML_ALLSPARK_ALIGNMENT) && temp.get() != block);
+        GGML_ASSERT(attempts == 2 && stats.oom_retry_successes == 1 && block->graph_refs == 1);
+    }
+    pool.malloc_device = allocate;
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(pool.blocks.size() == 1 && pool.blocks.front().get() == block);
+    GGML_ASSERT(g.compute(backend.get(), inputs[1], y) == results[1]);
+
+    // A larger graph cannot move or unpin the pending binding.
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    g.sum->op_params[0] = 2;
+    requests[2] = 64 * 1024 * 1024 + sizeof(float);
+    const size_t large_bytes = requests[2] + GGML_ALLSPARK_WORKSPACE_ALIGNMENT - 1;
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(!cache.bypasses && cache.captures == 3 && cache.evictions == 2);
+    GGML_ASSERT(ctx.inflight_graphs.size() == 2 && block->graph_refs == 1);
+    GGML_ASSERT(cache.lru.front().resources->workspace != block);
+    GGML_ASSERT(stats.graph_bytes == bytes + large_bytes);
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(pool.blocks.size() == 1 && stats.graph_bytes == large_bytes);
+    GGML_ASSERT(g.compute(backend.get(), inputs[0], y) == results[0] && cache.captures == 3);
+    g.buffer.reset();
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(cache.lru.empty() && !stats.graph_bytes && pool.blocks.empty());
+    owner = nullptr;
+    std::puts("AllSpark graph: shared workspace, in-flight eviction, pool trim and OOM retry passed");
+}
+
+/**
+ * @brief Alternates two in-place graphs across one shared workspace.
+ *
+ * @param device Device providing the backend stream.
+ */
+static void test_alternating_replay(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=2,pool_cache_limit_mib=0"));
+    GGML_ASSERT(backend);
+    auto & ctx = context(backend.get());
+    auto & cache = *ctx.graph_cache;
+    test_graph a(backend.get(), true), b(backend.get(), true);
+    values x{}, y{}, result{};
+    x.fill(1);
+    y.fill(2);
+    for (auto * g : { &a, &b }) {
+        ggml_backend_tensor_set(g->a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set(g->b, y.data(), 0, sizeof(y));
+    }
+    cache.workspace_size = [](const auto &, int64_t & bytes) {
+        bytes = 256;
+        return allspark::aclib::Status::kLibSuccess;
+    };
+    // Prewarm the ordinary workspace path before either capture.
+    {
+        ggml_allspark_pool_alloc borrow(ctx);
+        GGML_ASSERT(borrow.alloc(256, GGML_ALLSPARK_WORKSPACE_ALIGNMENT, GGML_ALLSPARK_POOL_WORKSPACE));
+    }
+    for (int i = 0; i < 32; ++i) {
+        auto & g = i % 2 ? b : a;
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g.graph) == GGML_STATUS_SUCCESS);
+    }
+    GGML_ASSERT(cache.hits == 30 && cache.launches == 32 && ctx.inflight_graphs.size() == 2);
+    GGML_ASSERT(ctx.pool.stats.new_allocations == 1 && ctx.pool.stats.reuse_hits == 2);
+    GGML_ASSERT(ctx.pool.blocks.front()->graph_refs == 2 && !ctx.pool.blocks.front()->used);
+    GGML_ASSERT(ctx.pool.stats.graph_bytes == ctx.pool.stats.reserved_bytes);
+    GGML_ASSERT(ctx.inflight_graphs[0]->replay_event && ctx.inflight_graphs[1]->replay_event);
+    ggml_backend_synchronize(backend.get());
+    for (auto * g : { &a, &b }) {
+        ggml_backend_tensor_get(g->output, result.data(), 0, sizeof(result));
+        GGML_ASSERT(std::all_of(result.begin(), result.end(), [](float v) { return v == 66; }));
+    }
+    GGML_ASSERT(ctx.inflight_graphs.empty() && ctx.pool.blocks.front()->graph_refs == 2);
+    std::puts("AllSpark graph: 32 alternating launches, 2 executables and 1 pool block passed");
+}
+
+static void test_replay(ggml_backend_t backend, ggml_backend_t cpu) {
+    auto & cache = *context(backend).graph_cache;
+    test_graph first(backend), second(backend), reference(cpu);
+    std::array<values, 3> x, y, result, expected;
+    for (int k = 0; k < 3; ++k) {
+        for (int i = 0; i < 256; ++i) {
+            x[k][i] = float(i % 13 - 7 * k);
+            y[k][i] = float(k + 1 + i % 5);
+        }
+        expected[k] = reference.compute(cpu, x[k], y[k]);
+    }
+
+    for (int k = 0; k < 3; ++k) {
+        ggml_backend_tensor_set_async(backend, first.a, x[k].data(), 0, sizeof(values));
+        ggml_backend_tensor_set_async(backend, first.b, y[k].data(), 0, sizeof(values));
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, first.graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get_async(backend, first.output, result[k].data(), 0, sizeof(values));
+    }
+    GGML_ASSERT(cache.captures == 1 && cache.launches == 3 && cache.hits == 2);
+    GGML_ASSERT(cache.lru.front().resources->pending && context(backend).inflight.empty());
+    ggml_backend_synchronize(backend);
+    GGML_ASSERT(!cache.lru.front().resources->pending && result == expected);
+
+    GGML_ASSERT(second.compute(backend, x[0], y[0]) == expected[0]);
+    GGML_ASSERT(first.compute(backend, x[1], y[1]) == expected[1]);
+    GGML_ASSERT(cache.captures == 2 && cache.hits == 3 && cache.lru.size() == 2);
+    first.sum->op_params[0] = 1;
+    GGML_ASSERT(first.compute(backend, x[2], y[2]) == expected[2]);
+    GGML_ASSERT(cache.captures == 3 && cache.evictions == 1);
+    first.sum->op_params[0] = 0;
+    GGML_ASSERT(first.compute(backend, x[0], y[0]) == expected[0]);
+    GGML_ASSERT(cache.hits == 4);
+
+    first.output->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    first.compute(backend, x[1], y[1]);
+    GGML_ASSERT(cache.captures == 4 && cache.lru.front().resources->ops.size() == 1);
+    first.sum->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    GGML_ASSERT(ggml_backend_graph_compute(backend, first.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(cache.launches == 8);
+    first.buffer.reset();
+    ggml_backend_synchronize(backend);
+    GGML_ASSERT(cache.lru.empty());
+
+    test_graph alias(backend, true);
+    GGML_ASSERT(alias.compute(backend, x[0], y[0]) == expected[0]);
+    GGML_ASSERT(alias.compute(backend, x[1], y[1]) == expected[1]);
+    GGML_ASSERT(cache.bypasses == 0 && cache.launches == 10 && cache.hits == 5);
+}
+
+static void test_bindings(ggml_backend_t backend) {
+    auto & cache = *context(backend).graph_cache;
+    const size_t captures = cache.captures;
+    const size_t hits = cache.hits;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * root = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 512);
+    auto * a = ggml_view_1d(ctx.get(), root, 256, 0);
+    auto * b = ggml_view_1d(ctx.get(), root, 256, sizeof(values));
+    auto * out = ggml_mul(ctx.get(), a, b);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buffer);
+    values x{}, y{}, result{};
+    x.fill(3);
+    y.fill(2);
+    ggml_backend_tensor_set(a, x.data(), 0, sizeof(x));
+    ggml_backend_tensor_set(b, y.data(), 0, sizeof(y));
+    auto check = [&](float expected) {
+        GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(out, result.data(), 0, sizeof(result));
+        for (float value : result) {
+            GGML_ASSERT(value == expected);
+        }
+    };
+    check(6);
+    b->data = root->data;
+    b->view_offs = 0;
+    check(9);
+    b->data = (char *) root->data + sizeof(values);
+    b->view_offs = sizeof(values);
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 2 && cache.hits == hits + 1);
+
+    // Alternate root metadata, same live allocation and effective consumer address.
+    ggml_tensor other_root = *root;
+    other_root.data = b->data;
+    other_root.ne[0] = 256;
+    b->view_src = &other_root;
+    b->view_offs = 0;
+    check(6);
+    b->view_offs = sizeof(float);
+    GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_FAILED);
+    b->view_src = root;
+    b->view_offs = sizeof(values);
+
+    // Removing metadata nodes does not change the recorded multiplication.
+    graph = ggml_new_graph(ctx.get());
+    ggml_graph_add_node(graph, out);
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 2 && cache.hits == hits + 3);
+
+    // Simulate expiration of the previous allocation at the same device address.
+    auto & dependencies = cache.lru.front().dependencies;
+    GGML_ASSERT(dependencies.size() == 1);
+    dependencies.front().reset();
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 3 && cache.hits == hits + 3);
+
+    std::swap(out->src[0], out->src[1]);
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 4 && cache.hits == hits + 3);
+    std::swap(out->src[0], out->src[1]);
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 4 && cache.hits == hits + 4);
+
+    // Even an unused singleton stride is part of the recorded descriptor.
+    out->nb[3] += sizeof(float);
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 5);
+    for (auto * t : { a, b, out }) {
+        t->ne[0] = 128;
+        t->ne[1] = 2;
+        t->nb[1] = 128 * sizeof(float);
+    }
+    check(6);
+    GGML_ASSERT(cache.captures == captures + 6);
+    buffer.reset();
+    ggml_backend_synchronize(backend);
+    GGML_ASSERT(cache.lru.empty());
+}
+
+static void test_retirement(ggml_backend_dev_t device) {
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=1"));
+    GGML_ASSERT(backend);
+    auto & cache = *context(backend.get()).graph_cache;
+    test_graph a(backend.get()), b(backend.get());
+    values x{}, y{}, result{};
+    x.fill(3);
+    y.fill(2);
+    for (auto * g : { &a, &b, &a }) {
+        ggml_backend_tensor_set_async(backend.get(), g->a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set_async(backend.get(), g->b, y.data(), 0, sizeof(y));
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), g->graph) == GGML_STATUS_SUCCESS);
+    }
+    GGML_ASSERT(context(backend.get()).inflight_graphs.size() == 2 && cache.lru.size() == 1 && cache.bypasses == 1);
+    ggml_backend_synchronize(backend.get());
+    GGML_ASSERT(context(backend.get()).inflight_graphs.empty() && cache.captures == 2 && cache.launches == 2);
+    ggml_backend_tensor_get(a.output, result.data(), 0, sizeof(result));
+    for (float value : result) {
+        GGML_ASSERT(value == 10);
+    }
+    GGML_ASSERT(a.compute(backend.get(), x, y) == result && cache.captures == 3);
+}
+
+static void test_failures(ggml_backend_t backend) {
+    auto & cache = *context(backend).graph_cache;
+    test_graph g(backend);
+    const auto record = cache.record;
+    const auto instantiate = cache.instantiate;
+    auto & ctx = context(backend);
+    const auto launch = cache.launch;
+    const auto launched = cache.launches;
+    static int recorded = 0;
+    cache.record = [](const ggml_allspark_inflight_op & op) {
+        if (++recorded == 2) {
+            throw std::runtime_error("injected recording failure");
+        }
+        return op.execute_async();
+    };
+    GGML_ASSERT(ggml_backend_graph_compute(backend, g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(recorded == 2 && cache.lru.empty() && cache.launches == launched);
+    cache.record = record;
+
+    cache.instantiate = [](rtGraphExec_t *, rtGraph_t) { return rtErrorInvalidValue; };
+    GGML_ASSERT(ggml_backend_graph_compute(backend, g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(cache.lru.empty() && cache.launches == launched);
+    cache.instantiate = instantiate;
+
+    values x{}, y{}, sentinel{};
+    x.fill(1);
+    y.fill(2);
+    sentinel.fill(-5);
+    g.compute(backend, x, y);
+    void * saved = g.a->data;
+    g.a->data = nullptr;
+    GGML_ASSERT(ggml_backend_graph_compute(backend, g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(cache.launches == launched + 1 && context(backend).inflight.empty());
+    g.a->data = saved;
+    ggml_backend_tensor_set(g.output, sentinel.data(), 0, sizeof(sentinel));
+    cache.launch = [](rtGraphExec_t, rtStream_t) { return rtErrorInvalidValue; };
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(cache.lru.empty() && ctx.inflight_graphs.size() == 1);
+    cache.launch = launch;
+    const auto wait = ctx.synchronize_stream;
+    ctx.synchronize_stream = [](rtStream_t) { return rtErrorInvalidValue; };
+    GGML_ASSERT(!ggml_allspark_wait(ctx));
+    GGML_ASSERT(ctx.inflight_graphs.size() == 1 && ctx.inflight_graphs.front()->pending);
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+    ctx.synchronize_stream = wait;
+    ggml_backend_synchronize(backend);
+    GGML_ASSERT(ctx.inflight_graphs.empty() && cache.launches == launched + 1);
+    values result;
+    ggml_backend_tensor_get(g.output, result.data(), 0, sizeof(result));
+    GGML_ASSERT(result == sentinel);
+    GGML_ASSERT(g.compute(backend, x, y).front() == 6 && cache.launches == launched + 2);
+
+    // An error after submission must never trigger an eager in-place retry.
+    test_graph inplace(backend, true);
+    ggml_backend_tensor_set(inplace.a, x.data(), 0, sizeof(x));
+    ggml_backend_tensor_set(inplace.b, y.data(), 0, sizeof(y));
+    static decltype(cache.launch) submit;
+    const auto query = cache.workspace_size;
+    cache.workspace_size = [](const auto &, int64_t & bytes) {
+        bytes = 64;
+        return allspark::aclib::Status::kLibSuccess;
+    };
+    submit = launch;
+    cache.launch = [](rtGraphExec_t exec, rtStream_t stream) {
+        GGML_ASSERT(submit(exec, stream) == rtSuccess);
+        return rtErrorInvalidValue;
+    };
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, inplace.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(ctx.inflight.empty() && ctx.inflight_graphs.size() == 1);
+    cache.launch = launch;
+    cache.workspace_size = query;
+    auto * block = ctx.inflight_graphs.front()->workspace;
+    GGML_ASSERT(block && block->used && block->graph_refs == 1);
+    ggml_backend_synchronize(backend);
+    GGML_ASSERT(block->reclaimable() && !ctx.pool.stats.graph_bytes);
+    ggml_backend_tensor_get(inplace.a, result.data(), 0, sizeof(result));
+    GGML_ASSERT(result.front() == 3 && result.back() == 3);
+    ggml_backend_tensor_get(inplace.output, result.data(), 0, sizeof(result));
+    GGML_ASSERT(result.front() == 6 && result.back() == 6);
+}
+
+static void test_eager_fallback(ggml_backend_t backend) {
+    auto & ctx = context(backend);
+    auto & cache = *ctx.graph_cache;
+    const size_t bypasses = cache.bypasses;
+    const size_t launches = cache.launches;
+    test_graph g(backend, false, true);
+    g.sum->op = GGML_OP_SUB;
+    g.output->op = GGML_OP_ADD;
+    g.output->data = g.a->data;
+    values x{}, y{}, expected{};
+    x.fill(5);
+    y.fill(2);
+    expected.fill(8);
+    GGML_ASSERT(g.compute(backend, x, y) == expected);
+    GGML_ASSERT(g.output->src[1] == g.a && cache.bypasses == bypasses && cache.launches == launches + 1);
+    GGML_ASSERT(cache.incompatible_node == -1);
+
+    // Aliasing the SUB output requires staging the middle node.
+    test_graph mixed(nullptr, true);
+    mixed.output->op = GGML_OP_SUB;
+    auto * final = ggml_mul(mixed.ctx.get(), mixed.output, mixed.b);
+    ggml_build_forward_expand(mixed.graph, final);
+    mixed.buffer.reset(ggml_backend_alloc_ctx_tensors(mixed.ctx.get(), backend));
+    GGML_ASSERT(mixed.buffer);
+    mixed.output->data = mixed.sum->data;
+    ggml_backend_tensor_set(mixed.a, x.data(), 0, sizeof(x));
+    ggml_backend_tensor_set(mixed.b, y.data(), 0, sizeof(y));
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, mixed.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(cache.incompatible_node == 1 && cache.bypasses == bypasses + 1 && cache.launches == launches + 1);
+    GGML_ASSERT(ctx.inflight.size() == 3 && ctx.inflight_graphs.empty());
+    ggml_backend_synchronize(backend);
+    values result;
+    ggml_backend_tensor_get(final, result.data(), 0, sizeof(result));
+    expected.fill(10);
+    GGML_ASSERT(result == expected);
+    final->data = nullptr;
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, mixed.graph) == GGML_STATUS_FAILED);
+    GGML_ASSERT(ctx.inflight.empty() && ctx.inflight_graphs.empty());
+}
+
+/**
+ * @brief Checks event reuse and a single stream reference per executable.
+ *
+ * @param backend Graph-enabled backend with a real simulator stream.
+ */
+static void test_pending_replay(ggml_backend_t backend) {
+    auto & ctx = context(backend);
+    auto & cache = *ctx.graph_cache;
+    static decltype(cache.create_event) create;
+    static decltype(cache.record_event) record;
+    static decltype(ctx.synchronize_stream) wait;
+    static int creates, records, waits;
+    create = cache.create_event;
+    record = cache.record_event;
+    wait = ctx.synchronize_stream;
+    cache.create_event = [](rtEvent_t * event) {
+        ++creates;
+        return create(event);
+    };
+    cache.record_event = [](rtEvent_t event, rtStream_t stream) {
+        ++records;
+        return record(event, stream);
+    };
+    ctx.synchronize_stream = [](rtStream_t stream) {
+        ++waits;
+        return wait(stream);
+    };
+    const size_t captures = cache.captures;
+    const size_t hits = cache.hits;
+    test_graph g(backend, true);
+    values x{}, y{}, result{};
+    x.fill(1);
+    y.fill(2);
+    ggml_backend_tensor_set(g.a, x.data(), 0, sizeof(x));
+    ggml_backend_tensor_set(g.b, y.data(), 0, sizeof(y));
+    for (int i = 0; i < 8; ++i) {
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_SUCCESS);
+    }
+    GGML_ASSERT(cache.captures == captures + 1 && cache.hits == hits + 7);
+    GGML_ASSERT(creates == 1 && records == 7 && waits == 0 && ctx.inflight_graphs.size() == 1);
+    ggml_backend_synchronize(backend);
+    ggml_backend_tensor_get(g.output, result.data(), 0, sizeof(result));
+    GGML_ASSERT(std::all_of(result.begin(), result.end(), [](float v) { return v == 34; }));
+    GGML_ASSERT(waits == 1 && ctx.inflight_graphs.empty());
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(records == 7 && waits == 1);
+    cache.create_event = create;
+    cache.record_event = record;
+    ctx.synchronize_stream = wait;
+    ggml_backend_synchronize(backend);
+    std::puts("AllSpark graph: 8 async launches, 1 event, 7 records and 1 final wait passed");
+}
+
+/**
+ * @brief Verifies that a marker failure cannot duplicate an in-place write.
+ *
+ * @param backend Backend with capture enabled.
+ */
+static void test_event_failures(ggml_backend_t backend) {
+    auto & ctx = context(backend);
+    auto & cache = *ctx.graph_cache;
+    const auto create = cache.create_event;
+    const auto record = cache.record_event;
+    for (bool fail_create : { true, false }) {
+        test_graph g(backend, true);
+        values x{}, y{}, result{};
+        x.fill(1);
+        y.fill(2);
+        ggml_backend_tensor_set(g.a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set(g.b, y.data(), 0, sizeof(y));
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_SUCCESS);
+        std::weak_ptr<ggml_allspark_graph_resources> live = cache.lru.front().resources;
+        if (fail_create) {
+            cache.create_event = [](rtEvent_t *) { return rtErrorInvalidValue; };
+        } else {
+            cache.record_event = [](rtEvent_t, rtStream_t) { return rtErrorInvalidValue; };
+        }
+        const size_t launches = cache.launches;
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, g.graph) == GGML_STATUS_FAILED);
+        GGML_ASSERT(cache.launch_failed && cache.lru.empty() && !live.expired());
+        GGML_ASSERT(ctx.inflight_graphs.size() == 1 && ctx.inflight.empty() && cache.launches == launches);
+        ggml_backend_synchronize(backend);
+        GGML_ASSERT(live.expired() && !cache.launch_failed);
+        ggml_backend_tensor_get(g.output, result.data(), 0, sizeof(result));
+        GGML_ASSERT(std::all_of(result.begin(), result.end(), [](float v) { return v == 6; }));
+        cache.create_event = create;
+        cache.record_event = record;
+    }
+}
+
+static void test_scheduler(ggml_backend_t backend, ggml_backend_t cpu) {
+    auto & cache = *context(backend).graph_cache;
+    const size_t launches = cache.launches;
+    test_graph g(nullptr);
+    ggml_backend_t backends[] = { backend, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+    GGML_ASSERT(sched);
+    for (auto * tensor : { g.a, g.b, g.sum, g.output }) {
+        ggml_backend_sched_set_tensor_backend(sched.get(), tensor, backend);
+        ggml_set_output(tensor);
+    }
+    ggml_set_input(g.a);
+    ggml_set_input(g.b);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), g.graph));
+    for (int round = 1; round <= 2; ++round) {
+        values x{}, y{}, result{};
+        x.fill(float(round));
+        y.fill(2);
+        ggml_backend_tensor_set(g.a, x.data(), 0, sizeof(x));
+        ggml_backend_tensor_set(g.b, y.data(), 0, sizeof(y));
+        GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), g.graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_get(g.output, result.data(), 0, sizeof(result));
+        for (float value : result) {
+            GGML_ASSERT(value == (round + 2) * 2);
+        }
+    }
+    GGML_ASSERT(cache.launches == launches + 2);
+}
+#endif
+
+static void run(ggml_backend_dev_t device, ggml_backend_dev_t cpu_device) {
+    for (const char * invalid : { "graph=yes", "graph=on,graph=off", "graph_cache_capacity=-1",
+            "graph_cache_capacity=18446744073709551615", "graph_cache_capacity=1,graph_cache_capacity=2" }) {
+        GGML_ASSERT(!ggml_backend_dev_init(device, invalid));
+    }
+    ggml_backend_ptr eager(ggml_backend_dev_init(device, "graph=off"));
+    ggml_backend_ptr cpu(ggml_backend_dev_init(cpu_device, nullptr));
+    GGML_ASSERT(cpu && eager && !context(eager.get()).graph_cache);
+    test_graph actual(eager.get()), reference(cpu.get());
+    values x{}, y{};
+    x.fill(3);
+    y.fill(2);
+    GGML_ASSERT(actual.compute(eager.get(), x, y) == reference.compute(cpu.get(), x, y));
+    test_invalid_bindings(eager.get());
+    test_natural_reuse(eager.get(), cpu.get(), false);
+    test_natural_reuse(eager.get(), cpu.get(), true);
+
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    {
+        ggml_backend_ptr disabled(ggml_backend_dev_init(device, "graph=on,graph_cache_capacity=0"));
+        GGML_ASSERT(disabled && !context(disabled.get()).graph_cache);
+    }
+    ggml_backend_ptr backend(ggml_backend_dev_init(device, "target=GX815P,graph=on,graph_cache_capacity=2"));
+    GGML_ASSERT(backend && context(backend.get()).graph_cache);
+    test_workspace(backend.get());
+    test_workspace_lru(device);
+    test_shared_workspace(device);
+    test_alternating_replay(device);
+    test_replay(backend.get(), cpu.get());
+    test_bindings(backend.get());
+    test_retirement(device);
+    test_failures(backend.get());
+    test_eager_fallback(backend.get());
+    test_pending_replay(backend.get());
+    test_event_failures(backend.get());
+    test_scheduler(backend.get(), cpu.get());
+    test_invalid_bindings(backend.get());
+    test_natural_reuse(backend.get(), cpu.get(), false);
+    test_natural_reuse(backend.get(), cpu.get(), true);
+    std::puts("AllSpark graph: replay, async copies, LRU, failure handling and scheduler passed");
+#else
+    GGML_ASSERT(!ggml_backend_dev_init(device, "graph=on"));
+    std::puts("AllSpark graph: eager execution and disabled build passed");
+#endif
+}
+
+} // namespace graph_tests
+
 int main(int argc, char ** argv) {
     if (argc == 3 && strcmp(argv[1], "--fatal-case") == 0) {
         auto * dev = ggml_backend_dev_by_name("allspark:0");
         return dev ? run_fatal_case(argv[2], dev) : EXIT_FAILURE;
     }
+    const bool graph_only = argc == 2 && strcmp(argv[1], "--graph-only") == 0;
     const char * backend_params = nullptr;
     if (argc == 3 && strcmp(argv[1], "--backend-params") == 0) {
         backend_params = argv[2];
-    } else if (argc != 1) {
-        fprintf(stderr, "usage: %s [--backend-params target=GX815P[,pool_cache_limit_mib=N]]\n", argv[0]);
+    } else if (argc != 1 && !graph_only) {
+        fprintf(stderr, "usage: %s [--graph-only | --backend-params target=GX815P[,pool_cache_limit_mib=N]]\n", argv[0]);
         return 1;
     }
     ggml_backend_dev_t dev = ggml_backend_dev_by_name("allspark:0");
@@ -989,7 +1850,11 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "AllSpark backend: missing device\n");
         return 1;
     }
-    for (const char * name : { "layout", "storage", "unsupported", "overlap", "synchronize", "async-copy" }) {
+    graph_tests::run(dev, cpu_dev);
+    if (graph_only) {
+        return 0;
+    }
+    for (const char * name : { "synchronize", "async-copy" }) {
         if (!test_fatal_case(argv[0], name)) {
             fprintf(stderr, "AllSpark backend: fatal case %s failed\n", name);
             return 1;
@@ -1009,6 +1874,20 @@ int main(int argc, char ** argv) {
         return 1;
     }
     print_test(dev, "initialization", "passed");
+    // SILU_BACK has no eager implementation. Reject it before writing ADD.
+    {
+        test_graph invalid(backend.get(), true);
+        GGML_ASSERT(invalid.buffer);
+        std::array<float, 8> sentinel{}, actual{};
+        sentinel.fill(-1.0f);
+        ggml_backend_tensor_set(invalid.y, sentinel.data(), 0, sizeof(sentinel));
+        auto & ctx = *static_cast<ggml_backend_allspark_context *>(backend.get()->context);
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), invalid.graph) == GGML_STATUS_FAILED);
+        GGML_ASSERT(ctx.inflight.empty() && ctx.inflight_graphs.empty());
+        ggml_backend_synchronize(backend.get());
+        ggml_backend_tensor_get(invalid.y, actual.data(), 0, sizeof(actual));
+        GGML_ASSERT(actual == sentinel);
+    }
     size_t copy_cases = 0;
     for (auto type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_I32, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
         for (auto layout : { copy_layout::dense, copy_layout::row_gap, copy_layout::transpose, copy_layout::permute }) {

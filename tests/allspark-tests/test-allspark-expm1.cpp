@@ -21,8 +21,9 @@ static bool check_expm1(const test_backends & backends, ggml_context * ctx, ggml
     auto guards = storage ? read_storage(storage) : std::vector<uint8_t>{};
     auto & state = *static_cast<ggml_backend_allspark_context *>(backends.device->context);
     const bool queued = ggml_backend_graph_compute_async(backends.device.get(), graph) == GGML_STATUS_SUCCESS;
-    const bool dispatched = state.inflight.size() == 1 &&
-        std::holds_alternative<std::unique_ptr<Op>>(state.inflight.front()->op);
+    const auto & ops = submitted_ops(state);
+    const bool dispatched = ops.size() == 1 &&
+        std::holds_alternative<std::unique_ptr<Op>>(ops.front()->op);
     ggml_backend_synchronize(backends.device.get());
     if (!queued || !dispatched || !state.inflight.empty()) return false;
     if (storage) {

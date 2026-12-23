@@ -3,6 +3,7 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-allspark/allspark_ops.h"
+#include "test-allspark-elementwise.h"
 
 #include <algorithm>
 #include <array>
@@ -70,7 +71,9 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     const bool overlaps_a = y_offset < a_offset + count && a_offset < y_offset + y_span;
     const bool overlaps_b = y_offset < b_offset + b_count && b_offset < y_offset + y_span;
-    const bool inplace = y_offset == a_offset && y_stride == 1 && !overlaps_b;
+    const bool exact_a = y_offset == a_offset && y_stride == 1;
+    const bool exact_b = y_offset == b_offset && y_stride == 1 && b_count == count;
+    const bool inplace = (exact_a && !overlaps_b) || (exact_b && (!overlaps_a || exact_a));
     const bool supported = inplace || (!overlaps_a && !overlaps_b);
     for (int round = 0; round < 2; ++round) {
         std::vector<float> input(total), result(total);
@@ -85,9 +88,16 @@ static bool test_overlap(ggml_backend_t backend, size_t count, size_t a_offset, 
         }
         ggml_backend_tensor_set(whole, input.data(), 0, total * sizeof(float));
         const bool submitted = ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, y);
-        const bool dispatched = backend_ctx.inflight.size() == size_t(supported) &&
-            (!submitted || (backend_ctx.inflight.front()->op.index() == size_t(inplace) &&
-                           backend_ctx.inflight.front()->outputs.front()->ptr.get() == y->data));
+        bool dispatched = backend_ctx.inflight.size() == size_t(supported);
+        if (submitted && dispatched && supported) {
+            const auto & task = backend_ctx.inflight.front();
+            const bool swap = exact_b && !exact_a;
+            dispatched = (inplace ? std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp_>>(task->op) :
+                                    std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp>>(task->op)) &&
+                task->inputs[0]->ptr.get() == (swap ? b : a)->data &&
+                task->inputs[1]->ptr.get() == (swap ? a : b)->data && task->outputs[0]->ptr.get() == y->data &&
+                y->src[0] == a && y->src[1] == b;
+        }
         ggml_backend_synchronize(backend);
         ggml_backend_tensor_get(whole, result.data(), 0, total * sizeof(float));
         if (submitted != supported || !dispatched || result != expected) {
@@ -106,13 +116,12 @@ static bool test_invalid_add_operands(ggml_backend_t backend) {
     auto * integer_dst = ggml_add(ctx.get(), single, single);
     integer_dst->type = GGML_TYPE_I32;
     auto * half = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 4, 2);
-    auto * mixed = ggml_add(ctx.get(), half, single);
-    mixed->type = GGML_TYPE_BF16;
+    auto * mixed = ggml_add(ctx.get(), single, half);
     ggml_allspark_binary_plan plan;
     using allspark::aclib::DataType;
     if (!ggml_allspark_prepare_binary(mixed, plan) ||
-        plan.dtypes != std::array<DataType, 3>{ DataType::kFloat16, DataType::kFloat32, DataType::kBfloat16 } ||
-        plan.element_sizes != std::array<size_t, 3>{ 2, 4, 2 }) {
+        plan.dtypes != std::array<DataType, 3>{ DataType::kFloat32, DataType::kFloat16, DataType::kFloat32 } ||
+        plan.element_sizes != std::array<size_t, 3>{ 4, 2, 4 }) {
         return false;
     }
 
@@ -121,8 +130,9 @@ static bool test_invalid_add_operands(ggml_backend_t backend) {
         return false;
     }
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
-    for (auto * add : { integer_src0, integer_src1, integer_dst }) {
-        if (!ggml_backend_supports_op(backend, add) ||
+    mixed->type = GGML_TYPE_BF16;
+    for (auto * add : { integer_src0, integer_src1, integer_dst, mixed }) {
+        if (ggml_backend_supports_op(backend, add) ||
             ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, add)) {
             return false;
         }
@@ -289,13 +299,16 @@ static bool test_add_layout(ggml_backend_t backend, ggml_backend_t cpu,
     if (ggml_backend_graph_compute_async(backend, graph) != GGML_STATUS_SUCCESS) {
         return false;
     }
-    bool directly_bound = backend_ctx.inflight.size() == size_t(iterations);
+    const auto & ops = submitted_ops(backend_ctx);
+    bool directly_bound = ops.size() == size_t(iterations);
     for (int i = 0; i < iterations && directly_bound; ++i) {
-        const auto & add = backend_ctx.inflight[i];
+        const auto & add = ops[i];
         const auto * node = ggml_graph_node(graph, ggml_graph_n_nodes(graph) - iterations + i);
         ggml_allspark_binary_plan plan;
         directly_bound = ggml_allspark_prepare_binary(node, plan) &&
-            add->op.index() == size_t(inplace) && add->inputs.size() == 2 && add->outputs.size() == 1 &&
+            (inplace ? std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp_>>(add->op) :
+                       std::holds_alternative<std::unique_ptr<allspark::aclib::AddOp>>(add->op)) &&
+            add->inputs.size() == 2 && add->outputs.size() == 1 &&
             add->inputs[0]->ptr.get() == node->src[0]->data && add->inputs[1]->ptr.get() == b->data &&
             add->outputs[0]->ptr.get() == node->data &&
             add->outputs[0]->shape.size() == plan.layouts[2].rank &&
@@ -428,7 +441,7 @@ int main() {
         printf("run=%lld test=compare round=%d backend=%s reference_backend=%s numerical comparison passed\n", (long long) run, round, ggml_backend_name(backend.get()), ggml_backend_name(cpu.get()));
         fflush(stdout);
     }
-    for (size_t count : { size_t(3), size_t(8), size_t(64) }) {
+    for (size_t count : { 1, 3, 8, 64, 255, 256, 257, 65537 }) {
         const size_t a = 8, b = a + 2 * count + 8;
         for (size_t y : { a, b, a - 1, a + 1, b - 1, b + 1, a + count }) {
             printf("AllSpark ADD: overlap count=%zu a=%zu b=%zu y=%zu\n", count, a, b, y);

@@ -378,6 +378,10 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
+    // ACLIB Add requires the promoted input type for its output.
+    if (tensor->op == GGML_OP_ADD && tensor->type != (a->type == b->type ? a->type : GGML_TYPE_F32)) {
+        return false;
+    }
     const bool div = tensor->op == GGML_OP_DIV;
     if (div && (tensor->src[2] || !ggml_allspark_is_float(a->type) || tensor->type != a->type ||
                 (b->type != a->type && b->type != GGML_TYPE_F32))) {
@@ -417,6 +421,85 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
         }
     }
     return true;
+}
+
+/**
+ * @brief Identifies the layouts supported by both graph and in-place dispatch.
+ *
+ * @param dst Binary destination with two sources.
+ * @return True for contiguous F32 operands of the same shape.
+ */
+bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst) {
+    for (const auto * t : { dst->src[0], dst->src[1] }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_are_same_shape(dst, t) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    return dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst);
+}
+
+/**
+ * @brief Classifies the destination against each validated input range.
+ *
+ * @param dst ADD or MUL node in ggml operand order.
+ * @param device Device owning the three tensors.
+ * @param spans Byte spans including any stride gaps.
+ * @param route Direct, in-place or staged dispatch for this binding.
+ * @return False for invalid storage or unsupported overlap.
+ */
+bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, const std::array<size_t, 3> & spans,
+        ggml_allspark_binary_route & route) {
+    const ggml_tensor * tensors[] = { dst->src[0], dst->src[1], dst };
+    for (size_t i = 0; i < spans.size(); ++i) {
+        const auto * t = tensors[i];
+        if (!ggml_allspark_tensor_storage(t, device, spans[i]) || (uintptr_t) t->data % ggml_type_size(t->type)) {
+            GGML_LOG_ERROR("AllSpark: invalid operand %zu for %s on device %d\n", i, dst->name, device);
+            return false;
+        }
+    }
+
+    const bool overlap0 = ggml_allspark_ranges_overlap(dst->data, spans[2], tensors[0]->data, spans[0]);
+    const bool overlap1 = ggml_allspark_ranges_overlap(dst->data, spans[2], tensors[1]->data, spans[1]);
+    if (!overlap0 && !overlap1) {
+        route = GGML_ALLSPARK_BINARY_DIRECT;
+        return true;
+    }
+
+    const auto exact = [&](size_t i) {
+        const auto * src = tensors[i];
+        return dst->buffer == src->buffer && dst->data == src->data && spans[2] == spans[i] &&
+            ggml_are_same_layout(dst, src);
+    };
+    // Keep the existing left-hand ADD path for strided and broadcast layouts.
+    if (dst->op == GGML_OP_ADD && !overlap1 && exact(0)) {
+        route = GGML_ALLSPARK_BINARY_SELF_0;
+        return true;
+    }
+    if (ggml_allspark_dense_f32_binary(dst) && (!overlap0 || exact(0)) && (!overlap1 || exact(1))) {
+        // If both inputs are the same view, keep the original operand order.
+        route = overlap0 ? GGML_ALLSPARK_BINARY_SELF_0 : GGML_ALLSPARK_BINARY_SELF_1;
+        return true;
+    }
+    if (dst->op == GGML_OP_MUL) {
+        route = GGML_ALLSPARK_BINARY_STAGED;
+        return true;
+    }
+    GGML_LOG_ERROR("AllSpark: unsupported ADD output overlap for %s on device %d\n", dst->name, device);
+    return false;
+}
+
+/**
+ * @brief Preflights binary layouts and storage without building ACLIB descriptors.
+ *
+ * @param dst Allocated ADD or MUL node.
+ * @param device Expected device for this submission.
+ * @param route Selected writeback for the validated operands.
+ * @return True when the original bindings have a valid execution path.
+ */
+bool ggml_allspark_validate_binary_binding(const ggml_tensor * dst, int device, ggml_allspark_binary_route & route) {
+    ggml_allspark_binary_plan plan;
+    return ggml_allspark_validate_binary_layout(dst, plan) &&
+        ggml_allspark_check_binary_storage(dst, device, plan.span_bytes, route);
 }
 
 /**

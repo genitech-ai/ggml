@@ -11,6 +11,8 @@ if (NOT ALLSPARK_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|aarch64|arm64)$")
     message(FATAL_ERROR "AllSpark: unsupported target architecture: ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
 
+option(GGML_ALLSPARK_USE_GRAPH "Enable AllSpark Runtime graph capture and replay" OFF)
+
 set(ALLSPARK_ACLIB_ROOT    "" CACHE PATH     "AllSpark ACLIB SDK root directory")
 set(ALLSPARK_ACLIB_LIBRARY "" CACHE FILEPATH "AllSpark ACLIB libop.so for the target architecture")
 set(ALLSPARK_RUNTIME_ROOT "" CACHE PATH     "AllSpark Runtime SDK or IDK root directory")
@@ -95,6 +97,8 @@ function(ggml_allspark_check_sdk)
             };
             AddOp add({}, {}, AddAttrs(1.0), context);
             AddOp_ inplace({}, {}, AddAttrs(1.0), context);
+            MulOp mul({}, {}, MulAttrs{}, context);
+            MulOp_ mul_inplace({}, {}, MulAttrs{}, context);
             DivOp div(MixedInputs{}, {}, DivAttrs(std::nullopt), context);
             DivTrueOp div_true({}, {}, DivTrueAttrs{}, context);
             AbsOp abs({}, {}, AbsAttrs{}, context);
@@ -103,6 +107,8 @@ function(ggml_allspark_check_sdk)
             check_op(rope);
             check_op(add);
             check_op(inplace);
+            check_op(mul);
+            check_op(mul_inplace);
             check_op(div);
             check_op(div_true);
             check_op(abs);
@@ -111,7 +117,38 @@ function(ggml_allspark_check_sdk)
         }
     ]] GGML_ALLSPARK_SDK_LINKS)
     if (NOT GGML_ALLSPARK_SDK_LINKS)
-        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_, DivOp/DivTrueOp, AbsOp, ClampOp and RopeOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
+        message(FATAL_ERROR "AllSpark: SDK compile/link check failed; check ACLIB AddOp/AddOp_, MulOp/MulOp_, DivOp/DivTrueOp, AbsOp, ClampOp and RopeOp support, target architecture, ABI and Runtime dependencies in the CMake error log")
+    endif()
+
+    if (GGML_ALLSPARK_USE_GRAPH)
+        unset(GGML_ALLSPARK_GRAPH_LINKS CACHE)
+        check_cxx_source_compiles([[
+            #define RT_GET_MEMORY_TYPES
+            #include <rt/interface_memory.h>
+            #define RT_GET_EVENT_INTERFACES
+            #include <rt/interface_event.h>
+            #define RT_GET_GRAPH_INTERFACES
+            #include <rt/interface_graph.h>
+            int main() {
+                rtStream_t stream = nullptr;
+                rtGraph_t graph = nullptr;
+                rtGraphExec_t exec = nullptr;
+                rtStreamBeginCapture(stream);
+                rtStreamEndCapture(stream, &graph);
+                rtGraphInstantiate(&exec, graph);
+                rtEvent_t event = nullptr;
+                rtEventCreate(&event);
+                rtEventRecord(event, stream);
+                rtGraphLaunch(exec, stream);
+                rtEventDestroy(event);
+                rtGraphExecDestroy(exec);
+                rtGraphDestroy(graph);
+                return 0;
+            }
+        ]] GGML_ALLSPARK_GRAPH_LINKS)
+        if (NOT GGML_ALLSPARK_GRAPH_LINKS)
+            message(FATAL_ERROR "AllSpark: GGML_ALLSPARK_USE_GRAPH requires Runtime graph capture, replay and event APIs")
+        endif()
     endif()
 endfunction()
 
@@ -124,6 +161,10 @@ ggml_add_backend_library(ggml-allspark
     allspark_ops.cpp
     allspark_ops.h
     common.h)
+
+if (GGML_ALLSPARK_USE_GRAPH)
+    target_compile_definitions(ggml-allspark PRIVATE GGML_ALLSPARK_USE_GRAPH)
+endif()
 
 target_compile_features(ggml-allspark PRIVATE cxx_std_17)
 target_include_directories(ggml-allspark SYSTEM PRIVATE ${ALLSPARK_INCLUDE_DIRS})

@@ -12,6 +12,18 @@
 #define RT_GET_MEMORY_INTERFACES
 #include <rt/interface_memory.h>
 
+#ifdef GGML_ALLSPARK_USE_GRAPH
+#include "op_tensor.h"
+
+#define RT_GET_EVENT_INTERFACES
+#include <rt/interface_event.h>
+#define RT_GET_GRAPH_INTERFACES
+#include <rt/interface_graph.h>
+
+#include <list>
+#endif
+
+#include <array>
 #include <memory>
 #include <variant>
 #include <vector>
@@ -60,7 +72,22 @@ struct ggml_allspark_allocation {
     size_t capacity = 0;  // usable bytes starting at data
     size_t alignment = 0;
     size_t last_used = 0;
+    size_t graph_refs = 0; // captured addresses survive returns to the stream pool
+    bool graph_temporary = false; // spans multiple tasks, cannot alias their workspace
     bool used = false;    // outstanding borrow, not device execution status
+
+    /**
+     * @brief Checks whether the block can be freed after a stream wait.
+     *
+     * @return True if no borrower or graph retains the allocation.
+     */
+    bool reclaimable() const { return !used && !graph_refs; }
+};
+
+enum ggml_allspark_pool_use {
+    GGML_ALLSPARK_POOL_TEMPORARY,
+    GGML_ALLSPARK_POOL_WORKSPACE,
+    GGML_ALLSPARK_POOL_GRAPH,
 };
 
 /**
@@ -72,6 +99,8 @@ struct ggml_allspark_pool_stats {
     size_t new_allocations = 0;
     size_t reserved_bytes = 0;
     size_t peak_reserved_bytes = 0;
+    size_t graph_bytes = 0; // subset of reserved_bytes, counted once per block
+    size_t peak_graph_bytes = 0;
     size_t trimmed_bytes = 0;
     size_t oom_retries = 0;
     size_t oom_retry_successes = 0;
@@ -107,9 +136,11 @@ struct ggml_allspark_pool {
      * @param size Minimum usable bytes; must be nonzero.
      * @param alignment The required power-of-two address alignment.
      * @param ctx The owning backend context.
-     * @return The borrowed block, or nullptr on a reported allocation failure.
+     * @param use Captured blocks can be reused only for the same purpose.
+     * @return The borrowed block, or nullptr on failure.
      */
-    ggml_allspark_allocation * alloc(size_t size, size_t alignment, ggml_backend_allspark_context & ctx);
+    ggml_allspark_allocation * alloc(size_t size, size_t alignment, ggml_backend_allspark_context & ctx,
+            ggml_allspark_pool_use use = GGML_ALLSPARK_POOL_TEMPORARY);
 
     /**
      * @brief Returns a block for subsequent use on the same stream.
@@ -132,7 +163,7 @@ struct ggml_allspark_pool {
     /**
      * @brief Releases cached blocks to reduce reserved memory.
      *
-     * Outstanding borrows are preserved even if they exceed the requested
+     * Borrowed and graph-bound blocks are preserved even if they exceed the requested
      * budget.
      *
      * @param limit The target reserved memory size in bytes.
@@ -171,6 +202,7 @@ struct ggml_allspark_inflight_op {
     allspark::aclib::Tensors_ptr inputs;
     allspark::aclib::Tensors_ptr outputs;
     std::vector<int64_t> host_indices;
+    void * device_indices = nullptr;
     std::shared_ptr<void> host_buffer;
     allspark::aclib::MixedInputs mixed_inputs;
     allspark::aclib::Scalars scalars;
@@ -218,7 +250,186 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::ActAndMulOp>, std::unique_ptr<allspark::aclib::RopeOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
                  std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
+
+    /**
+     * @brief Uploads optional index data immediately before the consuming task.
+     *
+     * @param ctx Backend owning the stream used for execution or capture.
+     * @return True if the transfer succeeded or no upload was needed.
+     */
+    bool upload_indices(ggml_backend_allspark_context & ctx) const;
+
+    /**
+     * @brief Queries scratch storage before execution or capture.
+     *
+     * @param bytes Workspace size reported by ACLIB.
+     * @return The ACLIB query status.
+     */
+    allspark::aclib::Status workspace_size(int64_t & bytes) const;
+
+    /**
+     * @brief Binds caller-owned device scratch storage.
+     *
+     * @param data Aligned workspace retained through the last use.
+     * @return The ACLIB binding status.
+     */
+    allspark::aclib::Status set_workspace(void * data) const;
+
+    /**
+     * @brief Issues the prepared operator on its bound stream.
+     *
+     * @return Submission or capture status, not device completion.
+     */
+    allspark::aclib::Status execute_async() const;
 };
+
+#ifdef GGML_ALLSPARK_USE_GRAPH
+struct ggml_allspark_pool_alloc;
+
+struct ggml_allspark_graph_binding {
+    ggml_type type;
+    void * data;
+    std::array<int64_t, GGML_MAX_DIMS> ne;
+    std::array<size_t, GGML_MAX_DIMS> nb;
+};
+
+struct ggml_allspark_graph_node {
+    ggml_op op;
+    ggml_allspark_binary_route route;
+    std::array<int32_t, GGML_MAX_OP_PARAMS / sizeof(int32_t)> params;
+    std::array<ggml_allspark_graph_binding, 4> bindings; // dst and up to three sources
+};
+
+// Only the executable node properties survive capture.
+struct ggml_allspark_graph_request_node {
+    ggml_allspark_graph_node key;
+    int index;
+};
+
+// Shared by the LRU and the stream until its last launch completes.
+struct ggml_allspark_graph_resources {
+    ggml_allspark_pool & pool;
+    std::vector<std::unique_ptr<ggml_allspark_inflight_op>> ops;
+    std::vector<ggml_allspark_allocation *> blocks;
+    rtGraph_t graph = nullptr;
+    rtGraphExec_t exec = nullptr;
+    rtEvent_t replay_event = nullptr;
+    ggml_allspark_allocation * workspace = nullptr;
+    bool pending = false;
+
+    /**
+     * @brief Associates the captured tasks with their owning stream pool.
+     *
+     * @param pool Pool that outlives all resources on this stream.
+     */
+    explicit ggml_allspark_graph_resources(ggml_allspark_pool & pool) : pool(pool) {}
+
+    ggml_allspark_graph_resources(const ggml_allspark_graph_resources &) = delete;
+    ggml_allspark_graph_resources & operator=(const ggml_allspark_graph_resources &) = delete;
+
+    /**
+     * @brief Keeps a pool address valid across stream returns and cache trims.
+     *
+     * @param block Borrowed temporary or workspace used by the graph.
+     */
+    void pin(ggml_allspark_allocation * block);
+
+    /**
+     * @brief Borrows the peak workspace and pins its address for replay.
+     *
+     * @param peak Largest nonzero workspace request, in bytes.
+     * @param borrow Short borrow retained through the first launch.
+     * @return True if the workspace was acquired.
+     */
+    bool allocate_workspace(size_t peak, ggml_allspark_pool_alloc & borrow);
+
+    /**
+     * @brief Destroys Runtime handles before dropping the pool bindings.
+     *
+     * @pre The owning device is selected and no launch is in flight.
+     */
+    ~ggml_allspark_graph_resources();
+};
+
+struct ggml_allspark_graph {
+    std::vector<ggml_allspark_graph_node> nodes;
+    std::vector<std::weak_ptr<void>> dependencies;
+    std::shared_ptr<ggml_allspark_graph_resources> resources;
+
+    /**
+     * @brief Compares ordered executable nodes and all bound device addresses.
+     *
+     * @param request Current validated operations in execution order.
+     * @return True when replay would issue the same tasks with the same bindings.
+     */
+    bool matches(const std::vector<ggml_allspark_graph_request_node> & request) const {
+        if (nodes.size() != request.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < request.size(); ++i) {
+            const auto & a = nodes[i];
+            const auto & b = request[i].key;
+            if (a.op != b.op || a.route != b.route || a.params != b.params) {
+                return false;
+            }
+            for (size_t j = 0; j < a.bindings.size(); ++j) {
+                const auto & x = a.bindings[j];
+                const auto & y = b.bindings[j];
+                if (x.type != y.type || x.data != y.data || x.ne != y.ne || x.nb != y.nb) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
+struct ggml_allspark_graph_cache {
+    size_t capacity;
+    int incompatible_node = -1;
+    bool launch_failed = false;
+    ggml_allspark_graph_resources * preparing = nullptr;
+    std::list<ggml_allspark_graph> lru;
+    std::vector<ggml_allspark_graph_request_node> scratch;
+
+    size_t hits = 0;
+    size_t captures = 0;
+    size_t launches = 0;
+    size_t bypasses = 0;
+    size_t evictions = 0;
+
+    // Injectable SDK calls for workspace and submission tests on a real stream.
+    allspark::aclib::Status (*workspace_size)(const ggml_allspark_inflight_op &, int64_t &) =
+        [](const auto & op, int64_t & bytes) { return op.workspace_size(bytes); };
+    allspark::aclib::Status (*set_workspace)(const ggml_allspark_inflight_op &, void *) =
+        [](const auto & op, void * data) { return op.set_workspace(data); };
+    allspark::aclib::Status (*record)(const ggml_allspark_inflight_op &) =
+        [](const auto & op) { return op.execute_async(); };
+    decltype(&rtEventCreate) create_event = rtEventCreate;
+    decltype(&rtEventRecord) record_event = rtEventRecord;
+    decltype(&rtGraphInstantiate) instantiate = rtGraphInstantiate;
+    decltype(&rtGraphLaunch) launch = rtGraphLaunch;
+
+    /**
+     * @brief Collects the key for a compatible task before cache lookup.
+     *
+     * @param dst Validated node with its original source order.
+     * @param index Node position within this submission.
+     * @param route Selected binary writeback implementation.
+     */
+    void inspect(const ggml_tensor * dst, int index, ggml_allspark_binary_route route);
+
+    /**
+     * @brief Drops the stream's graph references after a successful wait.
+     *
+     * @param ctx Backend whose stream has completed.
+     */
+    void complete(ggml_backend_allspark_context & ctx);
+};
+#else
+struct ggml_allspark_graph_cache;
+struct ggml_allspark_graph_resources;
+#endif
 
 /**
  * @brief Holds resources owned by a single AllSpark backend instance.
@@ -231,6 +442,9 @@ struct ggml_backend_allspark_context {
     allspark::aclib::Context aclib;
     ggml_allspark_pool pool;
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
+
+    std::shared_ptr<ggml_allspark_graph_cache> graph_cache;
+    std::vector<std::shared_ptr<ggml_allspark_graph_resources>> inflight_graphs;
 
     // Runtime callbacks also used to test transfer submission and stream waits.
     decltype(&rtMemcpyAsync) memcpy_async = rtMemcpyAsync;
@@ -265,15 +479,28 @@ struct ggml_allspark_pool_alloc {
      *
      * @param size Minimum usable size in bytes.
      * @param alignment Required power-of-two address alignment.
+     * @param use Purpose of the temporary storage.
      * @return True if a block was acquired, false otherwise.
      *
      * @pre The wrapper does not already hold a block.
      */
-    bool alloc(size_t size, size_t alignment) {
+    bool alloc(size_t size, size_t alignment, ggml_allspark_pool_use use = GGML_ALLSPARK_POOL_TEMPORARY) {
         GGML_ASSERT(!block);
-        block = ctx.pool.alloc(size, alignment, ctx);
+        block = ctx.pool.alloc(size, alignment, ctx, use);
+#ifdef GGML_ALLSPARK_USE_GRAPH
+        if (block && use == GGML_ALLSPARK_POOL_TEMPORARY && ctx.graph_cache && ctx.graph_cache->preparing) {
+            ctx.graph_cache->preparing->pin(block);
+        }
+#endif
         return block != nullptr;
     }
+
+    /**
+     * @brief Gets the stable pool record for a captured binding.
+     *
+     * @return The borrowed block, owned by the backend pool.
+     */
+    ggml_allspark_allocation * get() const { return block; }
 
     /**
      * @brief Retrieves the aligned address of the borrowed block.
@@ -288,7 +515,15 @@ struct ggml_allspark_pool_alloc {
      * A failed submission may have queued work. Keep the block until stream
      * synchronization.
      */
-    void defer_release() { deferred = true; }
+    void defer_release() {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+        // Preparation only builds descriptors. No work has reached the stream.
+        if (ctx.graph_cache && ctx.graph_cache->preparing) {
+            return;
+        }
+#endif
+        deferred = true;
+    }
     /**
      * @brief Allows the destructor to return the block again.
      *

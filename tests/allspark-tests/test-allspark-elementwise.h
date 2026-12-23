@@ -9,6 +9,16 @@
 
 #include <cstdio>
 
+// These tests inspect one submission before synchronizing its stream.
+static inline const auto & submitted_ops(const ggml_backend_allspark_context & ctx) {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (ctx.graph_cache && !ctx.graph_cache->lru.empty() && ctx.graph_cache->lru.front().resources->pending) {
+        return ctx.graph_cache->lru.front().resources->ops;
+    }
+#endif
+    return ctx.inflight;
+}
+
 struct test_backends {
     ggml_backend_ptr device{ggml_backend_init_by_name("allspark:0", nullptr)};
     ggml_backend_ptr cpu{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)};
@@ -151,8 +161,9 @@ static bool check_elementwise(const test_backends & backends, const char * name,
     auto guards = storage ? read_storage(storage) : std::vector<uint8_t>{};
     auto & state = *static_cast<ggml_backend_allspark_context *>(backend->context);
     const bool queued = ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS;
-    const bool dispatched = state.inflight.size() == 1 &&
-        std::holds_alternative<std::unique_ptr<Op>>(state.inflight.front()->op);
+    const auto & ops = submitted_ops(state);
+    const bool dispatched = ops.size() == 1 &&
+        std::holds_alternative<std::unique_ptr<Op>>(ops.front()->op);
     ggml_backend_synchronize(backend);
     if (!queued || !dispatched || !state.inflight.empty()) {
         fprintf(stderr, "%s: unexpected ACLIB dispatch or incomplete submission\n", name);

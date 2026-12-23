@@ -201,6 +201,17 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 #include "op_tensor.h"
 
 /**
+ * @brief Builds an ADD or MUL operator without submitting it to the stream.
+ *
+ * @param ctx Backend owning the ACLIB stream.
+ * @param dst Output with validated storage and inputs.
+ * @param plan Prepared binary layouts.
+ * @return The operator and its bound descriptors.
+ */
+std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_make_binary(ggml_backend_allspark_context & ctx,
+        ggml_tensor * dst, const ggml_allspark_binary_plan & plan);
+
+/**
  * @brief Checks GET_ROWS metadata without requiring allocated device buffers.
  *
  * @param dst A dense I32 result for I32 tables, or F32 for F32, F16, BF16,
@@ -630,10 +641,8 @@ bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
- * Supports the same storage type for both inputs and the output: F32, F16,
- * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
- * with disjoint src1 storage uses the explicit in-place operator.
- * Other output overlaps are rejected before submission.
+ * The binary wrapper selects direct output or an exact input alias.
+ * Right-hand writeback is limited to equal-shape contiguous F32 operands.
  *
  * @param ctx The backend context owning the stream and temporary memory pool.
  * @param dst The ADD destination tensor with its two sources.
@@ -789,8 +798,8 @@ bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
 /**
  * @brief Prepares the operand layouts and submits a binary element-wise node.
  *
- * ADD retains its existing storage checks. Other binary operations use a
- * stream-ordered temporary output when an input overlaps the destination.
+ * Selects exact ADD/MUL aliases before staging other supported overlaps.
+ * Aliased SUB and DIV retain their original operand order and temporary output.
  *
  * @tparam binary_op The submission function for the dispatched operation.
  * @param ctx The backend context owning the execution stream.
@@ -806,19 +815,28 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         GGML_LOG_ERROR("AllSpark: invalid operand layout or type for %s\n", dst ? dst->name : "(null)");
         return false;
     }
-    const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
-    const bool check_storage = dst->op == GGML_OP_ADD || dst->op == GGML_OP_DIV;
-    for (size_t i = 0; check_storage && i < tensors.size(); ++i) {
-        if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
-            (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
-            GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
-                           i == 2 ? "output" : (i == 0 ? "src0" : "src1"), dst->name, ctx.device);
+    if (dst->op == GGML_OP_ADD || dst->op == GGML_OP_MUL) {
+        if (!ggml_allspark_check_binary_storage(dst, ctx.device, plan.span_bytes, plan.route)) {
             return false;
         }
+    } else {
+        if (dst->op == GGML_OP_DIV) {
+            const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
+            for (size_t i = 0; i < tensors.size(); ++i) {
+                if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
+                    (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
+                    GGML_LOG_ERROR("AllSpark: invalid storage for %s operand of %s on device %d\n",
+                                   i == 2 ? "output" : (i == 0 ? "src0" : "src1"), dst->name, ctx.device);
+                    return false;
+                }
+            }
+        }
+        if (ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]) ||
+            ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1])) {
+            plan.route = GGML_ALLSPARK_BINARY_STAGED;
+        }
     }
-    if (dst->op != GGML_OP_ADD &&
-        (ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]) ||
-         ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]))) {
+    if (plan.route == GGML_ALLSPARK_BINARY_STAGED) {
         ggml_allspark_pool_alloc temporary(ctx);
         if (!temporary.alloc(plan.span_bytes[2], GGML_ALLSPARK_ALIGNMENT)) {
             return false;
@@ -830,6 +848,7 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         }
         // Keep aliased division on DivOp even though the staged output is disjoint.
         plan.use_div_true = false;
+        plan.route = GGML_ALLSPARK_BINARY_DIRECT;
         ggml_tensor staged = *dst;
         staged.data = temporary.data();
         if (!binary_op(ctx, &staged, plan) ||

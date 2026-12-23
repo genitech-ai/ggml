@@ -63,6 +63,13 @@ struct ggml_allspark_rope_plan {
  */
 bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan & plan);
 
+enum ggml_allspark_binary_route {
+    GGML_ALLSPARK_BINARY_DIRECT,
+    GGML_ALLSPARK_BINARY_SELF_0,
+    GGML_ALLSPARK_BINARY_SELF_1,
+    GGML_ALLSPARK_BINARY_STAGED,
+};
+
 /**
  * @brief Holds layout information prepared for a binary element-wise operation.
  *
@@ -74,6 +81,7 @@ struct ggml_allspark_binary_plan {
     std::array<size_t, 3> span_bytes{};
     std::array<allspark::aclib::DataType, 3> dtypes{};
     std::array<size_t, 3> element_sizes{};
+    ggml_allspark_binary_route route = GGML_ALLSPARK_BINARY_DIRECT;
     bool use_div_true = false; // Cleared before staging an overlapping output.
 };
 
@@ -165,6 +173,36 @@ bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan);
 
 /**
+ * @brief Checks the common layout restriction for captured ADD and MUL.
+ *
+ * @param dst A binary node with both sources present.
+ * @return True for dense, equal-shape F32 operands without broadcasting.
+ */
+bool ggml_allspark_dense_f32_binary(const ggml_tensor * dst);
+
+/**
+ * @brief Validates allocated ADD/MUL operands and selects their writeback.
+ *
+ * @param dst The binary node with its original ordered sources.
+ * @param device Expected AllSpark device.
+ * @param spans Validated byte spans in src0, src1, dst order.
+ * @param route Selected implementation, valid only on success.
+ * @return False for invalid storage or unsupported ADD overlap.
+ */
+bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, const std::array<size_t, 3> & spans,
+        ggml_allspark_binary_route & route);
+
+/**
+ * @brief Checks ADD/MUL and selects a writeback before the first submission.
+ *
+ * @param dst Binary node with allocated operands.
+ * @param device Expected AllSpark device.
+ * @param route Writeback route for the current binding.
+ * @return True if its layout and binding permit submission.
+ */
+bool ggml_allspark_validate_binary_binding(const ggml_tensor * dst, int device, ggml_allspark_binary_route & route);
+
+/**
  * @brief Validates supported unary metadata without requiring device storage.
  *
  * @param tensor The output node with a single input.
@@ -180,6 +218,17 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
  * @return True for VIEW, RESHAPE, TRANSPOSE or PERMUTE, false otherwise.
  */
 bool ggml_allspark_is_metadata(const ggml_tensor * tensor);
+
+/**
+ * @brief Selects the same executable nodes for eager dispatch and capture.
+ *
+ * @param node Graph node in execution order.
+ * @return True if the node requires a device operation.
+ */
+static inline bool ggml_allspark_should_compute(const ggml_tensor * node) {
+    return !ggml_is_empty(node) && !ggml_allspark_is_metadata(node) && node->op != GGML_OP_NONE &&
+        (node->flags & GGML_TENSOR_FLAG_COMPUTE);
+}
 
 /**
  * @brief Creates a non-owning ACLIB tensor descriptor from ggml metadata.

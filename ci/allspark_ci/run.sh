@@ -188,6 +188,7 @@ build_payload() (
         cmake_flags+=("-DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined")
     fi
     cmake -S "$repo" -B "$build" -DCMAKE_BUILD_TYPE="$build_type" -DGGML_NATIVE=OFF \
+        -DGGML_ALLSPARK_USE_GRAPH="${GGML_ALLSPARK_USE_GRAPH:-OFF}" \
         -DGGML_ALLSPARK=ON -DGGML_CPU=ON -DGGML_BUILD_TESTS=ON -DGGML_BACKEND_DL=OFF \
         -DBUILD_SHARED_LIBS=ON -DCMAKE_SKIP_RPATH=ON \
         -DALLSPARK_RUNTIME_ROOT="$sdk" -DALLSPARK_ACLIB_ROOT="$deps/aclib" \

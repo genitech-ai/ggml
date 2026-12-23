@@ -92,7 +92,7 @@ SIM、推理卡和 ASIC CI 自动构建、打包并运行 `tests/allspark-tests/
 
 - `test-allspark` 检查后端注册和设备初始化。
 - `test-allspark-add` 跑 ADD 专项，覆盖 CPU 对照、广播、原地计算、内存重叠和非法操作数。
-- `test-allspark-backend` 跑后端回归，覆盖搬运、内存池、异步执行、视图和错误处理。
+- `test-allspark-backend` 跑后端回归，覆盖搬运、内存池、异步执行、视图、错误处理和 Graph。可用 `test-allspark-backend --graph-only` 单独检查 Graph。默认构建验证关闭行为，构建时设置 `GGML_ALLSPARK_USE_GRAPH=ON` 后还会检查重放、工作区共享、缓存淘汰和失败处理。
 - `test-allspark-mul` 和 `test-allspark-sub` 分别跑 MUL 和 SUB 专项，并与 CPU 结果对照。
 - [test-allspark-div](../../tests/allspark-tests/test-allspark-div.cpp) 检查 DivTrue 和 Div 的分派、混合类型、广播、重叠输出及除零结果。
 - [test-allspark-abs](../../tests/allspark-tests/test-allspark-abs.cpp) 检查 ABS 子操作、带步长的视图、原地回写及特殊值。
