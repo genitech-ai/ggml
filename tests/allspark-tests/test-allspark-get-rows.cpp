@@ -150,7 +150,7 @@ static bool check_support(ggml_backend_t device) {
     ok &= rejects("index type",    [](ggml_tensor & t) { t.src[1]->type = GGML_TYPE_I64; });
     ok &= rejects("index batch",   [](ggml_tensor & t) { t.src[1]->ne[2] = 1; });
     ok &= rejects("index stride",  [](ggml_tensor & t) { t.src[1]->nb[0]++; });
-    ok &= rejects("table type",    [](ggml_tensor & t) { t.src[0]->type = GGML_TYPE_Q4_1; });
+    ok &= rejects("table type",    [](ggml_tensor & t) { t.src[0]->type = GGML_TYPE_Q5_1; });
     ok &= rejects("block stride",  [](ggml_tensor & t) { t.src[0]->nb[0]--; });
     ok &= rejects("block width", [](ggml_tensor & t) {
         t.ne[0] = t.src[0]->ne[0] = 63;
@@ -185,7 +185,7 @@ int main() {
     bool ok = check_support(device.get());
     std::printf("GET_ROWS metadata: %s\n", ok ? "PASS" : "FAIL");
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16,
-                            GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+                            GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {
         for (bool strided : { false, true }) {
             const bool passed = check_get_rows(device.get(), cpu.get(), type, strided);
             std::printf("GET_ROWS %s %s: %s\n", ggml_type_name(type), strided ? "strided" : "dense",
