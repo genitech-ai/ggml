@@ -125,6 +125,15 @@ bool ggml_allspark_floor(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
     return ggml_allspark_unary_submit<allspark::aclib::FloorOp, allspark::aclib::FloorOp_>(ctx, dst, allspark::aclib::FloorAttrs{}, false);
 }
 
+/** @brief Submits ROUND with ties to even through the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_round(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::RoundOp, allspark::aclib::RoundOp_>(ctx, dst, allspark::aclib::RoundAttrs{}, false);
+}
+
 /**
  * @brief Checks ACC metadata for F32 accumulation into a subview.
  * @param dst The accumulation node and its two inputs.
@@ -2593,8 +2602,7 @@ static std::unique_ptr<ggml_allspark_inflight_op> ggml_allspark_bind_binary(ggml
 /**
  * @brief Enqueues ACLIB addition directly into the destination tensor.
  *
- * Supports the same storage type for both inputs and the output: F32, F16,
- * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
+ * Supports F32, F16 and BF16 inputs and outputs. An exact alias of src0
  * with disjoint src1 storage uses the explicit in-place operator.
  * Both paths bind the prepared layouts, including any broadcast axes.
  *
