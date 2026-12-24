@@ -2241,21 +2241,23 @@ static const char * ggml_allspark_indexer_format(ggml_type type) {
  * @return True when the node can be represented by the ACLIB operator.
  */
 bool ggml_allspark_supports_lightning_indexer(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2] || !dst->src[3]) return false;
+    if (!dst || dst->op != GGML_OP_LIGHTNING_INDEXER || dst->view_src || dst->src[4] ||
+        !dst->src[0] || !dst->src[1] || !dst->src[2] || !dst->src[3]) return false;
     const auto * q = dst->src[0];
     const auto * k = dst->src[1];
     const auto * w = dst->src[2];
     const auto * mask = dst->src[3];
+    size_t output_span;
     if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
-        dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || !ggml_allspark_indexer_format(k->type)) return false;
-    for (const auto * tensor : {q, k, w, mask, dst}) {
-        if (tensor->nb[0] != ggml_type_size(tensor->type)) return false;
-        const size_t unit = ggml_is_quantized(tensor->type) ? 1 : ggml_type_size(tensor->type);
-        for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
-            if (tensor->ne[axis] <= 0 || (axis > 0 && (tensor->nb[axis] % unit || tensor->nb[axis] / unit > INT64_MAX))) return false;
+        dst->type != GGML_TYPE_F32 || !ggml_allspark_indexer_format(k->type) ||
+        !ggml_allspark_storage_layout(dst, true, output_span) || !ggml_is_contiguous(dst)) return false;
+    for (const auto * input : { q, k, w, mask }) {
+        size_t span;
+        if (input->nb[0] != ggml_type_size(input->type) || !ggml_allspark_storage_layout(input, false, span) ||
+            (dst->data && input->data && ggml_allspark_ranges_overlap(dst->data, output_span, input->data, span))) {
+            return false;
         }
     }
-    if (ggml_is_quantized(k->type) && k->ne[0] % 32 != 0) return false;
     return q->ne[0] == k->ne[0] && k->ne[1] == 1 && q->ne[1] == w->ne[0] &&
         q->ne[2] == w->ne[1] && w->ne[2] == 1 && q->ne[3] == k->ne[3] &&
         q->ne[3] == w->ne[3] && mask->ne[0] == k->ne[2] && mask->ne[1] == q->ne[2] &&
@@ -2274,13 +2276,14 @@ bool ggml_allspark_lightning_indexer(ggml_backend_allspark_context & ctx, ggml_t
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
     for (int index = 0; index < 5; ++index) {
         auto * tensor = index == 4 ? dst : dst->src[index];
+        if (!ggml_allspark_tensor_storage(tensor, ctx.device, ggml_nbytes(tensor))) return false;
         const bool packed = ggml_is_quantized(tensor->type);
         const size_t unit = packed ? 1 : ggml_type_size(tensor->type);
         auto dtype = packed ? allspark::aclib::DataType::kUint8 : ggml_allspark_dtype(tensor->type);
         if (tensor->type == GGML_TYPE_F8_E4M3) dtype = allspark::aclib::DataType::kFloat8_e4m3fn;
         ggml_allspark_tensor_layout layout;
         for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
-            const int64_t extent = axis == 0 && packed ? tensor->ne[0] / 32 * ggml_type_size(tensor->type) : tensor->ne[axis];
+            const int64_t extent = axis == 0 && packed ? ggml_row_size(tensor->type, tensor->ne[0]) : tensor->ne[axis];
             layout.append(extent, axis == 0 ? 1 : tensor->nb[axis] / unit);
         }
         auto bound = ggml_allspark_bind_aclib_tensor(dtype, tensor->data, layout);
