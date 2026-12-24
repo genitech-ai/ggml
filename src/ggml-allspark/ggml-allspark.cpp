@@ -285,11 +285,11 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
  * @brief Submits a ggml computation graph to the AllSpark backend stream.
  *
  * Skips metadata and other non-computing nodes, then dispatches computation
- * nodes in graph order. GET_ROWS can reject out-of-range indices at runtime.
+ * nodes in graph order. GET_ROWS and SET_ROWS validate indices at runtime.
  *
  * @param backend The backend instance owning the execution stream.
  * @param graph The computation graph to submit.
- * @return GGML_STATUS_SUCCESS after all work has been submitted.
+ * @return GGML_STATUS_FAILED on a rejected GET_ROWS or SET_ROWS, otherwise GGML_STATUS_SUCCESS.
  */
 static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     auto & ctx = *(ggml_backend_allspark_context *) backend->context;
@@ -308,7 +308,7 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
             if (!ok) {
                 GGML_LOG_ERROR("AllSpark: compute failed for %s (%s) on device %d, stream %p\n",
                                node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
-                if (node->op == GGML_OP_GET_ROWS) {
+                if (node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
                     return GGML_STATUS_FAILED;
                 }
             }

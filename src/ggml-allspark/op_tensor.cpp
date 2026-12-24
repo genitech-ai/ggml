@@ -313,23 +313,31 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
 /**
  * @brief Checks dot types, grouped batches and disjoint F32 output storage.
  *
- * @param dst Matrix product without external scales.
+ * @param dst Matrix product with an optional F32 left scale.
  * @param plan Broadcast factors, tile limits and activation precision.
  * @return True if the dot product can be submitted as F32 Mm.
  */
 bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & plan) {
-    if (!dst || !dst->src[0] || !dst->src[1] || dst->src[2] || dst->src[3] || dst->type != GGML_TYPE_F32) {
+    if (!dst || !dst->src[0] || !dst->src[1] || dst->src[3] || dst->type != GGML_TYPE_F32) {
         return false;
     }
     const auto * a = dst->src[0];
     const auto * b = dst->src[1];
     size_t out_span;
-    if (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type) ||
+    const bool q8 = a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0;
+    if ((!q8 && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
         (a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F16) ||
         a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type) || ggml_is_transposed(a) ||
         !ggml_allspark_storage_layout(dst, true, out_span) || !ggml_is_contiguous(dst) ||
         a->ne[0] < 0 || a->ne[0] != b->ne[0] || dst->ne[0] != a->ne[1] || dst->ne[1] != b->ne[1]) {
         return false;
+    }
+    if (q8 && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (const auto * scale = dst->src[2]) {
+        size_t scale_span;
+        if (scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) &&
+            (!ggml_is_vector(scale) || scale->ne[0] != a->ne[1])) ||
+            !ggml_allspark_storage_layout(scale, false, scale_span)) return false;
     }
     for (int i = 2; i < GGML_MAX_DIMS; ++i) {
         if (a->ne[i] <= 0 || b->ne[i] != dst->ne[i] || b->ne[i] % a->ne[i]) {
