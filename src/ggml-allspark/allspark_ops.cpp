@@ -3888,9 +3888,12 @@ bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  */
 bool ggml_allspark_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     ggml_allspark_unary_plan plan;
-    return ggml_allspark_prepare_unary(dst, plan) &&
-        ggml_allspark_unary_op<allspark::aclib::ClampOp>(ctx, dst, plan,
-            allspark::aclib::ClampAttrs(plan.bounds[0], plan.bounds[1]));
+    if (!ggml_allspark_prepare_unary(dst, plan)) return false;
+    const auto attrs = allspark::aclib::ClampAttrs(plan.bounds[0], plan.bounds[1]);
+    if (dst->view_src) {
+        return ggml_allspark_unary_submit<allspark::aclib::ClampOp, allspark::aclib::ClampOp_>(ctx, dst, attrs, true);
+    }
+    return ggml_allspark_unary_op<allspark::aclib::ClampOp>(ctx, dst, plan, attrs);
 }
 
 /**
@@ -3953,9 +3956,13 @@ bool ggml_allspark_supports_single(const ggml_tensor * dst) {
                 dst->ne[1] == src->ne[1] && dst->ne[2] == src->ne[2] && dst->ne[3] == src->ne[3];
         case GGML_OP_DUP:
             return ggml_are_same_shape(dst, src);
-        case GGML_OP_SQRT:
+        case GGML_OP_SQRT: {
+            size_t span;
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
-                ggml_are_same_shape(dst, src);
+                ggml_are_same_shape(dst, src) && (!dst->view_src ||
+                    (ggml_are_same_stride(dst, src) && (!dst->data || !src->data || dst->data == src->data) &&
+                     ggml_allspark_storage_layout(dst, true, span)));
+        }
         case GGML_OP_SQR:
         case GGML_OP_SIN:
             return (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_BF16) &&
@@ -4193,6 +4200,11 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  * @return True when queued successfully.
  */
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) {
+        return ggml_allspark_supports_single(dst) &&
+            ggml_allspark_unary_submit<allspark::aclib::SqrtOp, allspark::aclib::SqrtOp_>(
+                ctx, dst, allspark::aclib::SqrtAttrs{}, true);
+    }
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SqrtOp>(
         ctx, dst, allspark::aclib::SqrtAttrs{}, true);
 }

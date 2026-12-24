@@ -547,7 +547,9 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     }
     if (tensor->op == GGML_OP_CLAMP) {
         memcpy(plan.bounds, tensor->op_params, sizeof(plan.bounds));
-        if (!(plan.bounds[0] <= plan.bounds[1])) {
+        if (!(plan.bounds[0] <= plan.bounds[1]) ||
+            (tensor->view_src && (!ggml_are_same_stride(tensor, src) ||
+                (tensor->data && src->data && tensor->data != src->data)))) {
             return false;
         }
     } else if (tensor->op != GGML_OP_UNARY || ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {
