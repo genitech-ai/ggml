@@ -195,6 +195,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
                  std::unique_ptr<allspark::aclib::AvgPool1dOp>, std::unique_ptr<allspark::aclib::AvgPool2dOp>,
+                 std::unique_ptr<allspark::aclib::MaxPool1dOp>, std::unique_ptr<allspark::aclib::MaxPool2dOp>,
+                 std::unique_ptr<allspark::aclib::ClampMinOp_>,
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
                  std::unique_ptr<allspark::aclib::MeanOp>,
                  std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,

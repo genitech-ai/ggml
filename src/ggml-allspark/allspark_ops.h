@@ -205,19 +205,49 @@ bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 bool ggml_allspark_cpy(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks a descending ARGSORT node for the release-note contract.
+ * @brief Checks a row-wise ARGSORT node for the release-note contract.
  * @param dst The index output and F32 input.
  * @return True if the metadata is representable.
  */
 bool ggml_allspark_supports_argsort(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues a full row-wise descending index sort.
+ * @brief Enqueues a full row-wise index sort in the requested direction.
  * @param ctx Backend context owning the stream and pool.
  * @param dst The supported ARGSORT node.
  * @return True if submission succeeds.
  */
 bool ggml_allspark_argsort(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks POOL_1D metadata for ACLIB submission.
+ * @param dst Pooling node and input.
+ * @return True when the descriptors and parameters are representable.
+ */
+bool ggml_allspark_supports_pool_1d(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a supported one-dimensional pooling node.
+ * @param ctx Backend context owning stream and temporary allocations.
+ * @param dst Pooling node and input.
+ * @return True when the operation is submitted successfully.
+ */
+bool ggml_allspark_pool_1d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks POOL_2D metadata for ACLIB submission.
+ * @param dst Pooling node and input.
+ * @return True when the descriptors and parameters are representable.
+ */
+bool ggml_allspark_supports_pool_2d(const ggml_tensor * dst);
+
+/**
+ * @brief Submits a supported two-dimensional pooling node.
+ * @param ctx Backend context owning stream and temporary allocations.
+ * @param dst Pooling node and input.
+ * @return True when the operation is submitted successfully.
+ */
+bool ggml_allspark_pool_2d(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a resampling node for representable ACLIB metadata.

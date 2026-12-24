@@ -203,6 +203,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_top_k(ctx, dst);
         case GGML_OP_ARGSORT:
             return ggml_allspark_argsort(ctx, dst);
+        case GGML_OP_POOL_1D:
+            return ggml_allspark_pool_1d(ctx, dst);
+        case GGML_OP_POOL_2D:
+            return ggml_allspark_pool_2d(ctx, dst);
         case GGML_OP_UPSCALE:
             return ggml_allspark_upscale(ctx, dst);
         case GGML_OP_SUM_ROWS:
@@ -1175,6 +1179,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_top_k(op);
         case GGML_OP_ARGSORT:
             return ggml_allspark_supports_argsort(op);
+        case GGML_OP_POOL_1D:
+            return ggml_allspark_supports_pool_1d(op);
+        case GGML_OP_POOL_2D:
+            return ggml_allspark_supports_pool_2d(op);
         case GGML_OP_UPSCALE:
             return ggml_allspark_supports_upscale(op);
         case GGML_OP_SUM_ROWS:
