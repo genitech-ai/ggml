@@ -80,6 +80,31 @@ static bool ggml_allspark_unary_submit(ggml_backend_allspark_context & ctx, ggml
     return true;
 }
 
+/** @brief Checks STEP metadata for representable nonempty floating tensors.
+ * @param dst The unary node and source.
+ * @return True if descriptors can be submitted.
+ */
+bool ggml_allspark_supports_step(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_are_same_shape(dst, dst->src[0])) return false;
+    const size_t unit = ggml_type_size(dst->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->nb[axis] % unit || dst->src[0]->nb[axis] % unit ||
+            dst->nb[axis] / unit > INT64_MAX || dst->src[0]->nb[axis] / unit > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/** @brief Submits STEP using its out-of-place or in-place ACLIB class.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_step(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_unary_submit<allspark::aclib::StepOp, allspark::aclib::StepOp_>(ctx, dst, allspark::aclib::StepAttrs{}, false);
+}
+
 /** @brief Submits TANH using the matching ACLIB variant.
  * @param ctx Backend context owning the stream and temporary pool.
  * @param dst Unary destination and source.
@@ -388,63 +413,132 @@ bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
- * @brief Checks a single-input, non-swapped SwiGLU node.
- * @param dst The GLU node and packed input.
+ * @brief Checks a packed or split SwiGLU node.
+ * @param dst The GLU node and its inputs.
  * @return True for representable nonempty floating point rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || dst->src[1] || dst->view_src || ggml_get_glu_op(dst) != GGML_GLU_OP_SWIGLU ||
-        ggml_get_op_params_i32(dst, 1) != 0 || dst->type != dst->src[0]->type ||
+    return dst && ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU && ggml_allspark_supports_glu(dst, false);
+}
+
+/**
+ * @brief Checks a GLU node for representable floating point rows.
+ * @param dst The GLU node and its inputs.
+ * @param split_packed Whether packed input uses two descriptors.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_glu(const ggml_tensor * dst, bool split_packed) {
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
         (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
-        !ggml_is_contiguous_1(dst->src[0]) || !ggml_is_contiguous(dst)) return false;
-    if (dst->ne[0] <= 0 || dst->ne[0] != dst->src[0]->ne[0] / 2) return false;
+        !ggml_is_contiguous(dst)) return false;
+    const auto * src = dst->src[0];
+    const auto * other = dst->src[1];
+    const size_t unit = ggml_type_size(dst->type);
+    if (src->ne[0] != 1 && src->nb[0] != unit) return false;
+    if (src->nb[1] % unit || src->nb[1] / unit > INT64_MAX ||
+        dst->nb[1] % unit || dst->nb[1] / unit > INT64_MAX) return false;
+    if (other && (other->type != dst->type || !ggml_are_same_shape(src, other) ||
+        (other->ne[0] != 1 && other->nb[0] != unit))) return false;
+    if (other && (other->nb[1] % unit || other->nb[1] / unit > INT64_MAX)) return false;
+    if (dst->ne[0] <= 0) return false;
+    if (other && dst->ne[0] != src->ne[0]) return false;
+    if (!other && dst->ne[0] != src->ne[0] / 2) return false;
+    if ((other || split_packed) && dst->ne[0] > 65536) return false;
     for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
-        if (dst->ne[axis] <= 0 || dst->ne[axis] != dst->src[0]->ne[axis]) return false;
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != src->ne[axis]) return false;
     }
     return true;
 }
 
-/**
- * @brief Enqueues single-input SwiGLU for each logical row.
- * @param ctx Backend context owning the stream and pool.
+/** @brief Submits row-contiguous GLU inputs using the selected activation.
+ * Rows are submitted independently when higher-axis strides differ.
+ * @param ctx Backend context owning descriptors until stream completion.
  * @param dst A supported GLU node.
- * @return True if all rows were submitted.
+ * @param attrs ACLIB activation attributes.
+ * @param split_packed Whether packed input must be submitted as two views.
+ * @return True if all rows were queued.
  */
-bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+static bool ggml_allspark_glu_submit(ggml_backend_allspark_context & ctx, ggml_tensor * dst,
+        const allspark::aclib::ActAndMulAttrs & attrs, bool split_packed) {
     const auto * src = dst->src[0];
+    const auto * other = dst->src[1];
     const auto dtype = ggml_allspark_dtype(dst->type);
-    ggml_allspark_tensor_layout input_layout, output_layout;
-    const size_t unit = ggml_type_size(src->type);
-    if (src->nb[1] % unit == 0 && src->nb[1] / unit <= INT64_MAX &&
-        src->nb[1] / unit >= size_t(2 * dst->ne[0])) {
-        input_layout.append(ggml_nrows(src), src->nb[1] / unit);
-        input_layout.append(2 * dst->ne[0], 1);
-        output_layout.append(ggml_nrows(dst), dst->ne[0]);
-        output_layout.append(dst->ne[0], 1);
-        auto pending = std::make_unique<ggml_allspark_inflight_op>();
-        pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input_layout)};
-        pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output_layout)};
-        pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs,
-            allspark::aclib::ActAndMulAttrs(), ctx.aclib);
-        return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+    const size_t unit = ggml_type_size(dst->type);
+    int64_t batch_rows = src->ne[1];
+    if (other || split_packed) {
+        const size_t gate_stride = src->nb[1] / unit;
+        const size_t up_stride = (other ? other->nb[1] : src->nb[1]) / unit;
+        const size_t out_stride = dst->nb[1] / unit;
+        for (size_t stride : {gate_stride, up_stride, out_stride}) {
+            if (stride < size_t(dst->ne[0])) {
+                batch_rows = 1;
+            } else {
+                batch_rows = std::min(batch_rows, int64_t((INT32_MAX / unit - size_t(dst->ne[0])) / stride + 1));
+            }
+        }
     }
-    input_layout.append(2 * dst->ne[0], 1);
-    output_layout.append(dst->ne[0], 1);
+    ggml_allspark_tensor_layout packed, gate_row, up_row, output_row;
+    packed.append(batch_rows, src->nb[1] / unit);
+    packed.append(2 * dst->ne[0], 1);
+    gate_row.append(batch_rows, src->nb[1] / unit);
+    gate_row.append(dst->ne[0], 1);
+    up_row.append(batch_rows, (other ? other->nb[1] : src->nb[1]) / unit);
+    up_row.append(dst->ne[0], 1);
+    output_row.append(batch_rows, dst->nb[1] / unit);
+    output_row.append(dst->ne[0], 1);
     for (int64_t index3 = 0; index3 < src->ne[3]; ++index3) {
         for (int64_t index2 = 0; index2 < src->ne[2]; ++index2) {
-            for (int64_t index1 = 0; index1 < src->ne[1]; ++index1) {
-                auto pending = std::make_unique<ggml_allspark_inflight_op>();
-                auto * input = static_cast<char *>(src->data) + index1*src->nb[1] + index2*src->nb[2] + index3*src->nb[3];
+            for (int64_t index1 = 0; index1 < src->ne[1]; index1 += batch_rows) {
+                const int64_t rows = std::min(batch_rows, src->ne[1] - index1);
+                packed.shape[0] = gate_row.shape[0] = up_row.shape[0] = output_row.shape[0] = rows;
+                packed.strides[0] = rows == 1 ? 2 * dst->ne[0] : src->nb[1] / unit;
+                gate_row.strides[0] = rows == 1 ? dst->ne[0] : src->nb[1] / unit;
+                up_row.strides[0] = rows == 1 ? dst->ne[0] : (other ? other->nb[1] : src->nb[1]) / unit;
+                output_row.strides[0] = rows == 1 ? dst->ne[0] : dst->nb[1] / unit;
+                auto * gate = static_cast<char *>(src->data) + index1*src->nb[1] + index2*src->nb[2] + index3*src->nb[3];
                 auto * output = static_cast<char *>(dst->data) + index1*dst->nb[1] + index2*dst->nb[2] + index3*dst->nb[3];
-                pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, input, input_layout)};
-                pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, output, output_layout)};
-                pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs,
-                    allspark::aclib::ActAndMulAttrs(), ctx.aclib);
+                auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                if (other || split_packed) {
+                    auto * up = other ? static_cast<char *>(other->data) + index1*other->nb[1] + index2*other->nb[2] + index3*other->nb[3]
+                                      : gate + dst->ne[0]*ggml_type_size(dst->type);
+                    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, up, up_row), ggml_allspark_bind_aclib_tensor(dtype, gate, gate_row)};
+                } else {
+                    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, gate, packed)};
+                }
+                pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, output, output_row)};
+                pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
                 if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
             }
         }
     }
     return true;
+}
+
+/** @brief Enqueues packed or split SwiGLU rows.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{std::nullopt, "silu", ggml_get_op_params_i32(dst, 1) != 0}, false);
+}
+
+/** @brief Submits SwiGLU OAI rows with alpha and limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{ggml_get_op_params_f32(dst, 3), "swiglu_oai", false, ggml_get_op_params_f32(dst, 2)}, true);
+}
+
+/** @brief Submits clamped SwiGLU rows with limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{ggml_get_op_params_f32(dst, 3), "swiglu"}, false);
 }
 
 /**

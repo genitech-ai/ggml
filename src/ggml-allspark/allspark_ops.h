@@ -110,19 +110,53 @@ bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
 bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks a single-input, non-swapped SwiGLU node.
- * @param dst The GLU node and packed input.
+ * @brief Checks a packed or split SwiGLU node.
+ * @param dst The GLU node and its inputs.
  * @return True for representable nonempty floating point rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 
+/** @brief Checks a GLU node for representable floating point rows.
+ * @param dst The GLU node and its inputs.
+ * @param split_packed Whether packed input uses two descriptors.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_glu(const ggml_tensor * dst, bool split_packed);
+
 /**
- * @brief Enqueues single-input SwiGLU for each logical row.
+ * @brief Enqueues packed or split SwiGLU rows.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported GLU node.
  * @return True if all rows were submitted.
  */
 bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits SwiGLU OAI rows with alpha and limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits clamped SwiGLU rows with limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Checks STEP metadata for representable nonempty floating tensors.
+ * @param dst The unary node and source.
+ * @return True if descriptors can be submitted.
+ */
+bool ggml_allspark_supports_step(const ggml_tensor * dst);
+
+/** @brief Submits STEP using its out-of-place or in-place ACLIB class.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_step(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a TOP_K node for the release-note contract.
