@@ -375,14 +375,14 @@ bool ggml_allspark_supports_ssm_conv(const ggml_tensor * dst);
 bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks an in-place SET node's destination view and input metadata.
+ * @brief Checks SET destination and input metadata.
  * @param dst The SET output and its sources.
  * @return True when the requested rows are valid and nonoverlapping.
  */
 bool ggml_allspark_supports_set(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues an in-place SET using a staged input and row copies.
+ * @brief Enqueues SET using a staged input and row copies.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
