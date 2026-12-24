@@ -477,7 +477,7 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
 }
 
 /**
- * @brief Prepares a supported unary input and a contiguous result descriptor.
+ * @brief Prepares unary input and output descriptors, preserving in-place LOG strides.
  *
  * Row gaps in the original destination are handled during copyback. A valid
  * non-overlapping output span bounds the dense stride products below.
@@ -493,6 +493,22 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     const ggml_tensor * src = tensor->src[0];
     if (tensor->type != src->type || !ggml_are_same_shape(tensor, src)) {
         return false;
+    }
+    if (tensor->op == GGML_OP_LOG && tensor->view_src) {
+        if (!ggml_are_same_stride(tensor, src) ||
+            (tensor->data && src->data && tensor->data != src->data) ||
+            !ggml_allspark_storage_layout(tensor, true, plan.span_bytes[1])) {
+            return false;
+        }
+        plan.element_size = ggml_type_size(tensor->type);
+        plan.dtype = ggml_allspark_dtype(tensor->type);
+        plan.span_bytes[0] = plan.span_bytes[1];
+        plan.layouts = {};
+        for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
+            plan.layouts[0].append(tensor->ne[i], tensor->nb[i] / plan.element_size);
+        }
+        plan.layouts[1] = plan.layouts[0];
+        return true;
     }
     if (tensor->op == GGML_OP_LOG || (tensor->op == GGML_OP_UNARY && ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS)) {
         if (tensor->op == GGML_OP_UNARY) switch (ggml_get_unary_op(tensor)) {
