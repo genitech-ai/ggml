@@ -1,6 +1,7 @@
 #include "allspark_ops.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <limits>
 
@@ -1276,6 +1277,7 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst) {
         case GGML_TYPE_BF16:
         case GGML_TYPE_F8_E4M3:
         case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q8_0:
             break;
         default:
@@ -1715,6 +1717,35 @@ static bool ggml_allspark_decode_blocks(ggml_backend_allspark_context & ctx, con
     return true;
 }
 
+static bool ggml_allspark_decode_range(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        float * output, int64_t first, int64_t total);
+
+// IndexSelect requires valid indices. Check all batches before submitting any writes.
+static bool ggml_allspark_valid_row_indices(ggml_backend_allspark_context & ctx, const ggml_tensor * ids, int64_t rows) {
+    const size_t bytes = ggml_nbytes(ids);
+    auto values = std::make_shared<std::vector<int32_t>>(bytes / sizeof(int32_t));
+    auto read = std::make_unique<ggml_allspark_inflight_op>();
+    read->host_buffer = values;
+    ctx.inflight.push_back(std::move(read));
+    if (!ggml_allspark_check(ctx.memcpy_async(values->data(), ids->data, bytes, rtMemcpyDeviceToHost, ctx.stream),
+                             "GET_ROWS indices D2H", ctx.device) || !ggml_allspark_wait(ctx)) {
+        return false;
+    }
+    for (int64_t i2 = 0; i2 < ids->ne[2]; ++i2) {
+        for (int64_t i1 = 0; i1 < ids->ne[1]; ++i1) {
+            const size_t offset = i2 * ids->nb[2] + i1 * ids->nb[1];
+            for (int64_t i0 = 0; i0 < ids->ne[0]; ++i0) {
+                const int32_t row = (*values)[(offset + i0 * ids->nb[0]) / sizeof(int32_t)];
+                if (row < 0 || row >= rows) {
+                    GGML_LOG_ERROR("AllSpark: GET_ROWS index %d outside [0, %" PRId64 ")\n", row, rows);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 /**
  * @brief Selects rows along ACLIB axis zero for each pair of batch indices.
  *
@@ -1742,6 +1773,9 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
 
     const int64_t width = table->ne[0];
     const int64_t rows = table->ne[1];
+    if (!ggml_allspark_valid_row_indices(ctx, indices, rows)) {
+        return false;
+    }
     const int64_t selected = indices->ne[0];
     const size_t element_size = ggml_type_size(table->type);
     const bool quantized = ggml_is_quantized(table->type);
@@ -1778,7 +1812,13 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
             char * ids = (char *) indices->data + i3 * indices->nb[2] + i2 * indices->nb[1];
             char * output = (char *) dst->data + i3 * dst->nb[3] + i2 * dst->nb[2];
             auto input = ggml_allspark_bind_aclib_tensor(dtype, convert_input ? scratch.data() : data, input_layout);
-            if (quantized) {
+            if (table->type == GGML_TYPE_Q4_1) {
+                const int64_t blocks = (width / 32) * rows;
+                const int64_t first = (i3 * table->ne[2] + i2) * blocks;
+                if (!ggml_allspark_decode_range(ctx, dst, (float *) scratch.data(), first, blocks)) {
+                    return false;
+                }
+            } else if (quantized) {
                 if (!ggml_allspark_decode_blocks(ctx, dst, data, scratch.data(), width / 32, rows)) {
                     return false;
                 }
@@ -1864,7 +1904,7 @@ static char * ggml_allspark_copy_run(const ggml_tensor * t, int64_t index, int64
  * @brief Restores each Q4_1 block minimum while writing the two halves in ggml order.
  *
  * @param ctx Stream and temporary pool owner.
- * @param dst CPY or ADD node providing the block stride.
+ * @param dst CPY, GET_ROWS or ADD node providing the block stride.
  * @param data First block in the current run.
  * @param blocks Number of contiguous blocks.
  * @param input Interleaved F32 data viewed as low and high halves.
@@ -1890,15 +1930,17 @@ static bool ggml_allspark_restore_q4_1(ggml_backend_allspark_context & ctx, cons
  * @brief Decodes bounded groups of blocks and restores half-row order for Q4_0 and Q4_1.
  *
  * @param ctx Stream owning temporary buffers.
- * @param dst CPY node with a block-quantized source.
+ * @param dst CPY or GET_ROWS node with a block-quantized source.
  * @param output Dense F32 destination.
+ * @param first First logical block to decode.
+ * @param total Number of blocks to decode.
  * @return True once all blocks have been submitted.
  */
-static bool ggml_allspark_cpy_decode(ggml_backend_allspark_context & ctx, const ggml_tensor * dst, float * output) {
+static bool ggml_allspark_decode_range(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        float * output, int64_t first, int64_t total) {
     using namespace allspark::aclib;
     const auto * src = dst->src[0];
     const bool q4 = src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1;
-    const int64_t total = ggml_nelements(src) / 32;
     // Limit decoded scratch to 4 MiB per chunk.
     const int64_t limit = std::min<int64_t>(total, 4 * 1024 * 1024 / (32 * sizeof(float)));
     ggml_allspark_pool_alloc scratch(ctx);
@@ -1908,8 +1950,8 @@ static bool ggml_allspark_cpy_decode(ggml_backend_allspark_context & ctx, const 
     scratch.defer_release();
     for (int64_t i = 0; i < total;) {
         int64_t run;
-        char * data = ggml_allspark_copy_run(src, i, run);
-        const int64_t blocks = std::min(run, limit);
+        char * data = ggml_allspark_copy_run(src, first + i, run);
+        const int64_t blocks = std::min({ run, limit, total - i });
         float * out = output + i * 32;
         if (!ggml_allspark_batch_ready(ctx) ||
             !ggml_allspark_decode_blocks(ctx, dst, data, q4 ? scratch.data() : out, blocks, 1)) {
@@ -1964,7 +2006,7 @@ static bool ggml_allspark_cpy_dense(ggml_backend_allspark_context & ctx, const g
         const ggml_allspark_cpy_plan & plan, void * out) {
     using namespace allspark::aclib;
     if (plan.decode) {
-        return ggml_allspark_cpy_decode(ctx, dst, (float *) out);
+        return ggml_allspark_decode_range(ctx, dst, (float *) out, 0, ggml_nelements(dst->src[0]) / 32);
     }
     const auto * src = dst->src[0];
     ggml_allspark_tensor_layout input, packed;

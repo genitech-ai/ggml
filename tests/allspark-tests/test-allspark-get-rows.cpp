@@ -78,12 +78,33 @@ static bool check_get_rows(ggml_backend_t device, ggml_backend_t cpu, ggml_type 
         return false;
     }
     init_table(data);
-    std::vector<int32_t> indices_data(ggml_nelements(ids), 1);
+    std::vector<int32_t> indices_data(ggml_nelements(ids), -1);
     const int32_t pattern[selected] = { 4, 0, 2, 2, 3, 0 };
     for (int64_t batch = 0; batch < batches2 * batches3; ++batch) {
         for (int64_t i = 0; i < selected; ++i) {
             indices_data[(batch * selected + i) * step + step - 1] = pattern[(i + batch) % selected];
         }
+    }
+    if (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_F32) {
+        // A bad row in the last batch must not leave earlier batches partially written.
+        const int32_t last = indices_data.back();
+        std::vector<int32_t> sentinel(ggml_nelements(result), 0x12345678);
+        std::vector<int32_t> after(sentinel.size());
+        ggml_backend_tensor_set(result, sentinel.data(), 0, ggml_nbytes(result));
+        for (int32_t invalid : { -1, int32_t(rows), INT32_MAX }) {
+            indices_data.back() = invalid;
+            ggml_backend_tensor_set(ids, indices_data.data(), 0, ggml_nbytes(ids));
+            if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_FAILED) {
+                std::fprintf(stderr, "GET_ROWS did not reject index %d\n", invalid);
+                return false;
+            }
+            ggml_backend_tensor_get(result, after.data(), 0, ggml_nbytes(result));
+            if (after != sentinel) {
+                std::fprintf(stderr, "GET_ROWS wrote output before rejecting index %d\n", invalid);
+                return false;
+            }
+        }
+        indices_data.back() = last;
     }
     ggml_backend_tensor_set(ids, indices_data.data(), 0, ggml_nbytes(ids));
 
@@ -150,7 +171,7 @@ static bool check_support(ggml_backend_t device) {
     ok &= rejects("index type",    [](ggml_tensor & t) { t.src[1]->type = GGML_TYPE_I64; });
     ok &= rejects("index batch",   [](ggml_tensor & t) { t.src[1]->ne[2] = 1; });
     ok &= rejects("index stride",  [](ggml_tensor & t) { t.src[1]->nb[0]++; });
-    ok &= rejects("table type",    [](ggml_tensor & t) { t.src[0]->type = GGML_TYPE_Q4_1; });
+    ok &= rejects("table type",    [](ggml_tensor & t) { t.src[0]->type = GGML_TYPE_Q5_1; });
     ok &= rejects("block stride",  [](ggml_tensor & t) { t.src[0]->nb[0]--; });
     ok &= rejects("block width", [](ggml_tensor & t) {
         t.ne[0] = t.src[0]->ne[0] = 63;
@@ -185,7 +206,7 @@ int main() {
     bool ok = check_support(device.get());
     std::printf("GET_ROWS metadata: %s\n", ok ? "PASS" : "FAIL");
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16,
-                            GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+                            GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {
         for (bool strided : { false, true }) {
             const bool passed = check_get_rows(device.get(), cpu.get(), type, strided);
             std::printf("GET_ROWS %s %s: %s\n", ggml_type_name(type), strided ? "strided" : "dense",
