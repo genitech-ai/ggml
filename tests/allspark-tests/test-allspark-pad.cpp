@@ -7,10 +7,11 @@
 #include <cstdio>
 #include <vector>
 
-static bool test_pad(ggml_backend_t device, ggml_backend_t cpu, bool empty) {
+static bool test_pad(ggml_backend_t device, ggml_backend_t cpu, bool empty, int crop = 0) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, empty ? 0 : 4, 3);
-    auto * output = ggml_pad(ctx.get(), input, 2, 1, 0, 0);
+    auto * output = crop ? ggml_pad_ext_circular(ctx.get(), input, -1, crop == 1 ? 2 : 0, 0, 0, 0, 0, 0, 0) :
+        ggml_pad(ctx.get(), input, 2, 1, 0, 0);
     if (!ggml_backend_supports_op(device, output)) return false;
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);
@@ -39,5 +40,6 @@ int main() {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * invalid = ggml_pad(ctx.get(), ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 4), 1, 0, 0, 0);
     if (ggml_backend_supports_op(device.get(), invalid)) return 1;
-    return test_pad(device.get(), cpu.get(), false) && test_pad(device.get(), cpu.get(), true) ? 0 : 1;
+    return test_pad(device.get(), cpu.get(), false) && test_pad(device.get(), cpu.get(), true) &&
+        test_pad(device.get(), cpu.get(), false, 1) && test_pad(device.get(), cpu.get(), false, 2) ? 0 : 1;
 }

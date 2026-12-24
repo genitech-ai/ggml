@@ -157,6 +157,7 @@ bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t
  *
  * Maps each representable scalar operand type independently.
  * Src1 must repeat to src0, and dst must have the shape of src0.
+ * Block-quantized ADD requires equal shapes and binds layouts at submission.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan, usable only on success.
