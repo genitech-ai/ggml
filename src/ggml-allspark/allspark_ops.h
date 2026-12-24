@@ -660,7 +660,7 @@ bool ggml_allspark_hardsigmoid(ggml_backend_allspark_context & ctx, ggml_tensor 
 bool ggml_allspark_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Submits F32 row RMS normalization without weights.
+ * @brief Submits F32 or BF16 row RMS normalization without weights.
  * @param ctx Backend context owning the stream and pool.
  * @param dst Normalization node and input.
  * @return True when queued successfully.
