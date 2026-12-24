@@ -1179,9 +1179,14 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:
                 case GGML_UNARY_OP_FLOOR:
-                case GGML_UNARY_OP_ROUND:
                 case GGML_UNARY_OP_HARDSWISH:
                     return ggml_allspark_supports_cos(op);
+                case GGML_UNARY_OP_ROUND: {
+                    size_t span;
+                    return ggml_allspark_supports_cos(op) && op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                           (!op->view_src || ggml_are_same_stride(op, op->src[0])) &&
+                           ggml_allspark_storage_layout(op->src[0], op->view_src != nullptr, span);
+                }
                 case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_CEIL:

@@ -630,7 +630,8 @@ bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
- * Supports F32, F16 and BF16 inputs and outputs. An exact alias of src0
+ * Q8_0, Q4_0 and Q4_1 require a same-shape F32 right input and a separate
+ * dense F32, F16 or BF16 output. For floating-point inputs an exact alias of src0
  * with disjoint src1 storage uses the explicit in-place operator.
  * Other output overlaps are rejected before submission.
  *
