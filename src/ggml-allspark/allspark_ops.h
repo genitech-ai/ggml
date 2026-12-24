@@ -110,19 +110,53 @@ bool ggml_allspark_supports_soft_max(const ggml_tensor * dst);
 bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks a single-input, non-swapped SwiGLU node.
- * @param dst The GLU node and packed input.
+ * @brief Checks a packed or split SwiGLU node.
+ * @param dst The GLU node and its inputs.
  * @return True for representable nonempty floating point rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 
+/** @brief Checks a GLU node for representable floating point rows.
+ * @param dst The GLU node and its inputs.
+ * @param split_packed Whether packed input uses two descriptors.
+ * @return True if the node can be submitted.
+ */
+bool ggml_allspark_supports_glu(const ggml_tensor * dst, bool split_packed);
+
 /**
- * @brief Enqueues single-input SwiGLU for each logical row.
+ * @brief Enqueues packed or split SwiGLU rows.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported GLU node.
  * @return True if all rows were submitted.
  */
 bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits SwiGLU OAI rows with alpha and limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits clamped SwiGLU rows with limit.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Checks STEP metadata for representable nonempty floating tensors.
+ * @param dst The unary node and source.
+ * @return True if descriptors can be submitted.
+ */
+bool ggml_allspark_supports_step(const ggml_tensor * dst);
+
+/** @brief Submits STEP using its out-of-place or in-place ACLIB class.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst A supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_step(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks a TOP_K node for the release-note contract.
@@ -311,19 +345,34 @@ bool ggml_allspark_supports_scale(const ggml_tensor * dst);
 bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks whether a non-inplace FILL node matches FullLike.
+ * @brief Checks whether a FILL node matches the Fill contract.
  * @param dst The fill output and its source tensor.
  * @return True for supported nonempty F32 and F16 tensors.
  */
 bool ggml_allspark_supports_fill(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues a non-inplace constant fill on the backend stream.
+ * @brief Enqueues a constant fill, including in-place views, on the backend stream.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported FILL output and its source tensor.
  * @return True if submission succeeded, false otherwise.
  */
 bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks an indexer node against ACLIB's input and layout contract.
+ * @param dst The score output and four input tensors.
+ * @return True when the node can be represented by the ACLIB operator.
+ */
+bool ggml_allspark_supports_lightning_indexer(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues indexer scores with native or packed key tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The supported score output and four input tensors.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_lightning_indexer(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Checks whether an SSM_CONV node matches the sliding-window contract.
@@ -341,14 +390,14 @@ bool ggml_allspark_supports_ssm_conv(const ggml_tensor * dst);
 bool ggml_allspark_ssm_conv(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks an in-place SET node's destination view and input metadata.
+ * @brief Checks SET destination and input metadata.
  * @param dst The SET output and its sources.
  * @return True when the requested rows are valid and nonoverlapping.
  */
 bool ggml_allspark_supports_set(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues an in-place SET using a staged input and row copies.
+ * @brief Enqueues SET using a staged input and row copies.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported SET node.
  * @return True if all copies were submitted, false otherwise.
@@ -630,8 +679,8 @@ bool ggml_allspark_l2_norm(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Submits an ADD operation (dst = src0 + src1) to the backend stream.
  *
- * Supports the same storage type for both inputs and the output: F32, F16,
- * or BF16. Mixed-type ADD is currently unsupported. An exact alias of src0
+ * Q8_0, Q4_0 and Q4_1 require a same-shape F32 right input and a separate
+ * dense F32, F16 or BF16 output. For floating-point inputs an exact alias of src0
  * with disjoint src1 storage uses the explicit in-place operator.
  * Other output overlaps are rejected before submission.
  *
@@ -768,6 +817,13 @@ bool ggml_allspark_gelu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * d
  * @return True if the operation was queued.
  */
 bool ggml_allspark_floor(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits ROUND with ties to even through the matching ACLIB variant.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Unary destination and source.
+ * @return True if the operation was queued.
+ */
+bool ggml_allspark_round(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
  * @brief Submits an exponential node with a floating-point input.
