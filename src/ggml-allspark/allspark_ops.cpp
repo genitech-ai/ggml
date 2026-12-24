@@ -425,10 +425,23 @@ bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * d
 /**
  * @brief Checks a packed or split SwiGLU node.
  * @param dst The GLU node and its inputs.
- * @return True for representable nonempty floating point rows.
+ * @return True for representable packed tensors or split rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst) {
-    return dst && ggml_get_glu_op(dst) == GGML_GLU_OP_SWIGLU && ggml_allspark_supports_glu(dst, false);
+    if (!dst || ggml_get_glu_op(dst) != GGML_GLU_OP_SWIGLU || !dst->src[0]) return false;
+    if (dst->src[1]) return ggml_allspark_supports_glu(dst, false);
+    const auto * src = dst->src[0];
+    if (src->ne[0] % 2) return ggml_allspark_supports_glu(dst, false);
+    if (dst->type != src->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_is_contiguous(dst) || src->ne[0] <= 0 || src->ne[0] % 2 || dst->ne[0] != src->ne[0] / 2) return false;
+    const size_t unit = ggml_type_size(dst->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || (axis && dst->ne[axis] != src->ne[axis]) ||
+            src->nb[axis] % unit || src->nb[axis] / unit > INT64_MAX ||
+            dst->nb[axis] % unit || dst->nb[axis] / unit > INT64_MAX) return false;
+    }
+    return true;
 }
 
 /**
@@ -524,13 +537,57 @@ static bool ggml_allspark_glu_submit(ggml_backend_allspark_context & ctx, ggml_t
     return true;
 }
 
-/** @brief Enqueues packed or split SwiGLU rows.
+/** @brief Enqueues a packed tensor or split SwiGLU rows.
+ * Packed output overlapping its input is staged until submission completes.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported GLU node.
  * @return True if all rows were submitted.
  */
 bool ggml_allspark_swiglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
-    return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{std::nullopt, "silu", ggml_get_op_params_i32(dst, 1) != 0}, false);
+    const auto attrs = allspark::aclib::ActAndMulAttrs{std::nullopt, "silu", ggml_get_op_params_i32(dst, 1) != 0};
+    if (dst->src[1]) return ggml_allspark_glu_submit(ctx, dst, attrs, false);
+    const auto * src = dst->src[0];
+    const size_t unit = ggml_type_size(dst->type);
+    const uintptr_t src_address = reinterpret_cast<uintptr_t>(src->data);
+    const uintptr_t dst_address = reinterpret_cast<uintptr_t>(dst->data);
+    const bool overlap = src_address <= dst_address ? dst_address - src_address < ggml_nbytes(src) :
+                                                      src_address - dst_address < ggml_nbytes(dst);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (overlap) {
+        if (!temporary.alloc(ggml_nbytes(dst), GGML_ALLSPARK_ALIGNMENT)) return false;
+        temporary.defer_release();
+    }
+    bool mergeable = true;
+    size_t row_stride = src->nb[1];
+    for (int axis = 2; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis - 1] > 1 && row_stride > SIZE_MAX / size_t(src->ne[axis - 1])) {
+            mergeable = false;
+            break;
+        }
+        row_stride *= size_t(src->ne[axis - 1]);
+        if (src->ne[axis] > 1 && src->nb[axis] != row_stride) mergeable = false;
+    }
+    if (src->ne[0] % 2 || (!mergeable && src->nb[0] == unit)) {
+        ggml_tensor staged = *dst;
+        if (overlap) staged.data = temporary.data();
+        if (!ggml_allspark_glu_submit(ctx, &staged, attrs, false)) return false;
+    } else {
+        ggml_allspark_tensor_layout input, output;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            input.append(src->ne[axis], src->nb[axis] / unit);
+            output.append(dst->ne[axis], dst->nb[axis] / unit);
+        }
+        const auto dtype = ggml_allspark_dtype(dst->type);
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, overlap ? temporary.data() : dst->data, output)};
+        pending->op = std::make_unique<allspark::aclib::ActAndMulOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+    }
+    if (overlap && !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), ggml_nbytes(dst),
+            rtMemcpyDeviceToDevice, ctx.stream), "swiglu output copyback", ctx.device)) return false;
+    temporary.allow_release();
+    return true;
 }
 
 /** @brief Submits SwiGLU OAI rows with alpha and limit.
