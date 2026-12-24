@@ -1273,6 +1273,11 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                     common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
                 }
             }
+            if (op->op == GGML_OP_SUB) {
+                const bool left_float = left == GGML_TYPE_F32 || left == GGML_TYPE_F16 || left == GGML_TYPE_BF16;
+                const bool common_float = common == GGML_TYPE_F32 || common == GGML_TYPE_F16 || common == GGML_TYPE_BF16;
+                return op->type == left && (left_float || !common_float);
+            }
             return common == op->type;
         }
 
