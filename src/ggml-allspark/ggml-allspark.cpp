@@ -1191,6 +1191,28 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             switch (ggml_get_unary_op(op)) {
                 case GGML_UNARY_OP_STEP:
                     return ggml_allspark_supports_step(op);
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_ABS:
+                case GGML_UNARY_OP_SGN:
+                case GGML_UNARY_OP_NEG: {
+                    if (!op->view_src) {
+                        ggml_allspark_unary_plan plan;
+                        return ggml_allspark_prepare_unary(op, plan);
+                    }
+                    const ggml_tensor * src = op->src[0];
+                    if (!src || op->src[1] || op->type != src->type ||
+                        (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_BF16) ||
+                        !ggml_are_same_shape(op, src) || !ggml_are_same_stride(op, src)) {
+                        return false;
+                    }
+                    const size_t unit = ggml_type_size(op->type);
+                    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                        if (op->ne[axis] <= 0 || op->nb[axis] % unit || op->nb[axis] / unit > INT64_MAX) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:

@@ -3401,6 +3401,9 @@ bool ggml_allspark_argmax(ggml_backend_allspark_context & ctx, ggml_tensor * dst
  * @return True if the computation was queued.
  */
 bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) {
+        return ggml_allspark_unary_submit<allspark::aclib::AbsOp, allspark::aclib::AbsOp_>(ctx, dst, allspark::aclib::AbsAttrs{}, false);
+    }
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::AbsOp>(ctx, dst, plan, allspark::aclib::AbsAttrs{});
@@ -3413,6 +3416,9 @@ bool ggml_allspark_abs(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  * @return True if the operation was queued.
  */
 bool ggml_allspark_neg(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) {
+        return ggml_allspark_unary_submit<allspark::aclib::NegOp, allspark::aclib::NegOp_>(ctx, dst, allspark::aclib::NegAttrs{}, false);
+    }
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::NegOp>(ctx, dst, plan, allspark::aclib::NegAttrs{});
@@ -3425,6 +3431,9 @@ bool ggml_allspark_neg(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  * @return True if the operation was queued.
  */
 bool ggml_allspark_sgn(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) {
+        return ggml_allspark_unary_submit<allspark::aclib::SignOp, allspark::aclib::SignOp_>(ctx, dst, allspark::aclib::SignAttrs{}, false);
+    }
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::SignOp>(ctx, dst, plan, allspark::aclib::SignAttrs{});
@@ -3485,6 +3494,9 @@ bool ggml_allspark_gelu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
  * @return True if the operation was queued.
  */
 bool ggml_allspark_exp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (dst->view_src) {
+        return ggml_allspark_unary_submit<allspark::aclib::ExpOp, allspark::aclib::ExpOp_>(ctx, dst, allspark::aclib::ExpAttrs{}, false);
+    }
     ggml_allspark_unary_plan plan;
     return ggml_allspark_prepare_unary(dst, plan) &&
         ggml_allspark_unary_op<allspark::aclib::ExpOp>(ctx, dst, plan, allspark::aclib::ExpAttrs{});
