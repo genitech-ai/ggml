@@ -112,7 +112,7 @@ bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * d
 /**
  * @brief Checks a packed or split SwiGLU node.
  * @param dst The GLU node and its inputs.
- * @return True for representable nonempty floating point rows.
+ * @return True for representable packed tensors or split rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 
@@ -124,7 +124,8 @@ bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 bool ggml_allspark_supports_glu(const ggml_tensor * dst, bool split_packed);
 
 /**
- * @brief Enqueues packed or split SwiGLU rows.
+ * @brief Enqueues a packed tensor or split SwiGLU rows.
+ * Packed output overlapping its input is staged until submission completes.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported GLU node.
  * @return True if all rows were submitted.

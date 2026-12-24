@@ -39,6 +39,71 @@ static bool test_variant(ggml_backend_t device, ggml_backend_t cpu, bool split) 
     return reference == 0 ? error == 0 : error / reference <= 1e-7;
 }
 
+static bool test_packed_layout(ggml_backend_t device, ggml_backend_t cpu, bool padded, bool overlap, bool irregular = false) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * storage = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, padded ? 24 : 8, 3, irregular ? 4 : 2, 2);
+    auto * input = padded ? ggml_view_4d(ctx.get(), storage, 8, 3, 2, 2,
+                                         storage->nb[1], storage->nb[2], storage->nb[2] * 2, 0) : storage;
+    auto * output = ggml_swiglu(ctx.get(), input);
+    if (irregular) {
+        input->nb[2] *= 2;
+        input->nb[3] = storage->nb[3];
+    }
+    if (!ggml_backend_supports_op(device, output)) return false;
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    std::vector<float> values(ggml_nelements(storage));
+    for (size_t index = 0; index < values.size(); ++index) values[index] = float(int(index % 11) - 5);
+    ggml_backend_tensor_set(storage, values.data(), 0, values.size() * sizeof(float));
+    std::vector<float> expected(ggml_nelements(output));
+    if (irregular) {
+        ggml_context_ptr cpu_ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+        auto * cpu_input = ggml_new_tensor_4d(cpu_ctx.get(), GGML_TYPE_F32, 8, 3, 2, 2);
+        auto * cpu_output = ggml_swiglu(cpu_ctx.get(), cpu_input);
+        auto * cpu_graph = ggml_new_graph(cpu_ctx.get());
+        ggml_build_forward_expand(cpu_graph, cpu_output);
+        ggml_backend_buffer_ptr cpu_buffer(ggml_backend_alloc_ctx_tensors(cpu_ctx.get(), cpu));
+        if (!cpu_buffer) return false;
+        std::vector<float> packed(ggml_nelements(cpu_input));
+        size_t index = 0;
+        for (int axis3 = 0; axis3 < 2; ++axis3) {
+            for (int axis2 = 0; axis2 < 2; ++axis2) {
+                for (int axis1 = 0; axis1 < 3; ++axis1) {
+                    for (int axis0 = 0; axis0 < 8; ++axis0) {
+                        const size_t offset = axis0 * input->nb[0] + axis1 * input->nb[1] +
+                                              axis2 * input->nb[2] + axis3 * input->nb[3];
+                        packed[index++] = values[offset / sizeof(float)];
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(cpu_input, packed.data(), 0, packed.size() * sizeof(float));
+        if (ggml_backend_graph_compute(cpu, cpu_graph) != GGML_STATUS_SUCCESS) return false;
+        ggml_backend_tensor_get(cpu_output, expected.data(), 0, expected.size() * sizeof(float));
+    } else {
+        auto copy = ggml_backend_graph_copy(cpu, graph);
+        if (!copy.buffer) return false;
+        const bool ok = ggml_backend_graph_compute(cpu, copy.graph) == GGML_STATUS_SUCCESS;
+        if (ok) ggml_backend_tensor_get(ggml_graph_node(copy.graph, ggml_graph_n_nodes(copy.graph) - 1), expected.data(), 0, expected.size() * sizeof(float));
+        ggml_backend_graph_copy_free(copy);
+        if (!ok) return false;
+    }
+    if (overlap) output->data = input->data;
+    if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    std::vector<float> actual(expected.size());
+    ggml_backend_tensor_get(output, actual.data(), 0, actual.size() * sizeof(float));
+    double error = 0, reference = 0;
+    for (size_t index = 0; index < expected.size(); ++index) {
+        if (!std::isfinite(actual[index]) || !std::isfinite(expected[index])) return false;
+        const double diff = double(actual[index]) - expected[index];
+        error += diff * diff;
+        reference += double(expected[index]) * expected[index];
+    }
+    return reference == 0 ? error == 0 : error / reference <= 1e-7;
+}
+
 int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
@@ -87,5 +152,11 @@ int main() {
     const double nmse = squared_reference == 0 ? (squared_error == 0 ? 0 : INFINITY) : squared_error / squared_reference;
     std::printf("SWIGLU: CPU NMSE=%g limit=1e-7\n", nmse);
     if (!std::isfinite(nmse) || nmse > 1e-7) return 1;
-    return test_variant(device.get(), cpu.get(), false) && test_variant(device.get(), cpu.get(), true) ? 0 : 1;
+    return test_variant(device.get(), cpu.get(), false) && test_variant(device.get(), cpu.get(), true) &&
+           test_packed_layout(device.get(), cpu.get(), false, false) &&
+           test_packed_layout(device.get(), cpu.get(), true, false) &&
+           test_packed_layout(device.get(), cpu.get(), false, true) &&
+           test_packed_layout(device.get(), cpu.get(), true, true) &&
+           test_packed_layout(device.get(), cpu.get(), true, false, true) &&
+           test_packed_layout(device.get(), cpu.get(), true, true, true) ? 0 : 1;
 }
