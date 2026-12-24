@@ -180,13 +180,16 @@ bool ggml_allspark_elu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_unary_submit<allspark::aclib::EluOp, allspark::aclib::EluOp_>(ctx, dst, allspark::aclib::EluAttrs{1.0, 1.0, 1.0}, true, false, true);
 }
 
-/** @brief Submits HARDSWISH, staging in-place writes.
+/** @brief Submits HARDSWISH, preserving in-place strides.
  * @param ctx Backend context owning the stream and temporary pool.
  * @param dst Unary destination and source.
  * @return True if the operation was queued.
  */
 bool ggml_allspark_hardswish(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
-    return ggml_allspark_unary_submit<allspark::aclib::HardswishOp, allspark::aclib::HardswishOp>(ctx, dst, allspark::aclib::HardswishAttrs{}, true, true, true);
+    const auto * src = dst->src[0];
+    const bool inplace = dst->view_src && dst->data == src->data && ggml_are_same_stride(dst, src);
+    return ggml_allspark_unary_submit<allspark::aclib::HardswishOp, allspark::aclib::HardswishOp_>(
+            ctx, dst, allspark::aclib::HardswishAttrs{}, true, false, !inplace);
 }
 
 /** @brief Submits exact GELU using the erf mode.
@@ -2826,54 +2829,27 @@ bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
     float values[2];
     memcpy(values, dst->op_params, sizeof(values));
     const bool inplace = dst->view_src != nullptr;
-    const bool multiply = dst->type == GGML_TYPE_F32 && values[1] == 0.0f &&
-                          (inplace || ggml_is_contiguous(src));
+    const bool multiply = values[1] == 0.0f;
     const auto dtype = ggml_allspark_dtype(dst->type);
-    ggml_allspark_tensor_layout src_layout, dst_layout, dense_layout, scalar_layout;
+    ggml_allspark_tensor_layout src_layout, dst_layout, scalar_layout;
     scalar_layout.append(1, 1);
-    int64_t dense_stride = 1;
-    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) dense_stride *= dst->ne[axis];
     for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
-        dense_stride /= dst->ne[axis];
         src_layout.append(src->ne[axis], src->nb[axis] / ggml_type_size(src->type));
         dst_layout.append(dst->ne[axis], dst->nb[axis] / ggml_type_size(dst->type));
-        dense_layout.append(dst->ne[axis], dense_stride);
     }
-    float bias = values[1];
-    if (dst->type == GGML_TYPE_F32 && bias == 0.0f && !multiply) bias = -0.0f;
-    ggml_fp16_t bias_f16 = ggml_fp32_to_fp16(bias);
-    ggml_bf16_t bias_bf16 = ggml_fp32_to_bf16(bias);
-    const bool cast = !inplace && dst->type != GGML_TYPE_F32 &&
-        (dst->type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(bias_f16) != bias : ggml_bf16_to_fp32(bias_bf16) != bias);
-    ggml_allspark_pool_alloc constants(ctx), intermediate_input(ctx), intermediate_output(ctx);
+    ggml_allspark_pool_alloc constants(ctx);
     if (!constants.alloc(2 * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) return false;
-    const void * bias_data = &bias;
-    size_t bias_bytes = sizeof(bias);
-    if (!cast && !inplace && dst->type == GGML_TYPE_F16) { bias_data = &bias_f16; bias_bytes = sizeof(bias_f16); }
-    if (!cast && !inplace && dst->type == GGML_TYPE_BF16) { bias_data = &bias_bf16; bias_bytes = sizeof(bias_bf16); }
     constants.defer_release();
     auto staging = std::make_unique<ggml_allspark_inflight_op>();
     memcpy(staging->host_data.data(), &values[0], sizeof(float));
-    memcpy(staging->host_data.data() + sizeof(float), bias_data, bias_bytes);
+    memcpy(staging->host_data.data() + sizeof(float), &values[1], sizeof(float));
     const auto * host = staging->host_data.data();
     ctx.inflight.push_back(std::move(staging));
     if (!ggml_allspark_check(ctx.memcpy_async(constants.data(), host, sizeof(float), rtMemcpyHostToDevice, ctx.stream), "scale scalar H2D", ctx.device) ||
-        !ggml_allspark_check(ctx.memcpy_async((char *) constants.data() + sizeof(float), host + sizeof(float), bias_bytes,
+        !ggml_allspark_check(ctx.memcpy_async((char *) constants.data() + sizeof(float), host + sizeof(float), sizeof(float),
             rtMemcpyHostToDevice, ctx.stream), "scale bias H2D", ctx.device)) return false;
     auto source = ggml_allspark_bind_aclib_tensor(dtype, src->data, src_layout);
     auto output = ggml_allspark_bind_aclib_tensor(dtype, dst->data, dst_layout);
-    if (cast) {
-        const size_t bytes = size_t(ggml_nelements(dst)) * sizeof(float);
-        if (!intermediate_input.alloc(bytes, GGML_ALLSPARK_ALIGNMENT) || !intermediate_output.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
-        intermediate_input.defer_release();
-        intermediate_output.defer_release();
-        auto pending = std::make_unique<ggml_allspark_inflight_op>();
-        pending->inputs = {source};
-        pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, intermediate_input.data(), dense_layout)};
-        source = pending->outputs[0];
-        pending->op = std::make_unique<allspark::aclib::CastOp>(pending->inputs, pending->outputs, allspark::aclib::CastAttrs{}, ctx.aclib);
-        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
-    }
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
     if (inplace && !multiply) {
         pending->inputs = {source,
@@ -2882,26 +2858,16 @@ bool ggml_allspark_scale(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
         pending->outputs = {output};
         pending->op = std::make_unique<allspark::aclib::FmaOp_>(pending->inputs, pending->outputs, allspark::aclib::FmaAttrs{}, ctx.aclib);
     } else if (multiply) {
-        pending->inputs = {source, ggml_allspark_bind_aclib_tensor(dtype, constants.data(), scalar_layout)};
+        pending->inputs = {source, ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, constants.data(), scalar_layout)};
         pending->outputs = {output};
         if (inplace) pending->op = std::make_unique<allspark::aclib::MulOp_>(pending->inputs, pending->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
         else pending->op = std::make_unique<allspark::aclib::MulOp>(pending->inputs, pending->outputs, allspark::aclib::MulAttrs{}, ctx.aclib);
     } else {
-        const auto add_dtype = cast ? allspark::aclib::DataType::kFloat32 : dtype;
-        pending->inputs = {ggml_allspark_bind_aclib_tensor(add_dtype, (char *) constants.data() + sizeof(float), scalar_layout), source};
-        pending->outputs = {cast ? ggml_allspark_bind_aclib_tensor(add_dtype, intermediate_output.data(), dense_layout) : output};
+        pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, (char *) constants.data() + sizeof(float), scalar_layout), source};
+        pending->outputs = {output};
         pending->op = std::make_unique<allspark::aclib::AddOp>(pending->inputs, pending->outputs, allspark::aclib::AddAttrs(double(values[0])), ctx.aclib);
     }
     if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
-    if (cast) {
-        auto convert = std::make_unique<ggml_allspark_inflight_op>();
-        convert->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, intermediate_output.data(), dense_layout)};
-        convert->outputs = {output};
-        convert->op = std::make_unique<allspark::aclib::CastOp>(convert->inputs, convert->outputs, allspark::aclib::CastAttrs{}, ctx.aclib);
-        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(convert))) return false;
-        intermediate_input.allow_release();
-        intermediate_output.allow_release();
-    }
     constants.allow_release();
     return true;
 }
@@ -3183,10 +3149,9 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
 }
 
 /**
- * @brief Selects the ACLIB division interface for the prepared operands.
+ * @brief Submits true division for the prepared operands.
  *
- * DivTrue accepts dense same-type operands with ordinary broadcasting.
- * Div also handles strides, split repeat axes and narrowing the quotient.
+ * In-place division uses the matching ACLIB interface for an exact alias.
  *
  * @param ctx Backend context owning the stream.
  * @param dst The destination with src0 divided by src1.
@@ -3195,13 +3160,12 @@ bool ggml_allspark_sub(ggml_backend_allspark_context & ctx, ggml_tensor * dst, c
  */
 bool ggml_allspark_div(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const ggml_allspark_binary_plan & plan) {
     auto pending = ggml_allspark_bind_binary(dst, plan);
-    if (plan.use_div_true) {
-        pending->op = std::make_unique<allspark::aclib::DivTrueOp>(pending->inputs, pending->outputs,
+    if (dst->data == dst->src[0]->data && ggml_are_same_stride(dst, dst->src[0])) {
+        pending->op = std::make_unique<allspark::aclib::DivTrueOp_>(pending->inputs, pending->outputs,
             allspark::aclib::DivTrueAttrs{}, ctx.aclib);
     } else {
-        pending->mixed_inputs.tensors = std::move(pending->inputs);
-        pending->op = std::make_unique<allspark::aclib::DivOp>(pending->mixed_inputs, pending->outputs,
-            allspark::aclib::DivAttrs(std::nullopt), ctx.aclib);
+        pending->op = std::make_unique<allspark::aclib::DivTrueOp>(pending->inputs, pending->outputs,
+            allspark::aclib::DivTrueAttrs{}, ctx.aclib);
     }
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }

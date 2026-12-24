@@ -14,7 +14,7 @@ int main() {
                 if (ggml_backend_supports_op(backends.device.get(), ggml_unary(ctx.get(), invalid, GGML_UNARY_OP_HARDSWISH))) return 1;
                 const std::vector<float> values = {-6.5f, -3.f, -1.f, 0.f, 1.f, 3.f, 6.5f};
                 const bool ok = inplace
-                    ? check_elementwise<allspark::aclib::HardswishOp>(backends, "Hardswish-inplace", ctx.get(), output, values)
+                    ? check_elementwise<allspark::aclib::HardswishOp_>(backends, "Hardswish-inplace", ctx.get(), output, values)
                     : check_elementwise<allspark::aclib::HardswishOp>(backends, "Hardswish", ctx.get(), output, values);
                 if (!ok) return 1;
             }
