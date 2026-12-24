@@ -112,7 +112,7 @@ bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * d
 /**
  * @brief Checks a packed or split SwiGLU node.
  * @param dst The GLU node and its inputs.
- * @return True for representable nonempty floating point rows.
+ * @return True for representable packed tensors or split rows.
  */
 bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 
@@ -124,7 +124,8 @@ bool ggml_allspark_supports_swiglu(const ggml_tensor * dst);
 bool ggml_allspark_supports_glu(const ggml_tensor * dst, bool split_packed);
 
 /**
- * @brief Enqueues packed or split SwiGLU rows.
+ * @brief Enqueues a packed tensor or split SwiGLU rows.
+ * Packed output overlapping its input is staged until submission completes.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported GLU node.
  * @return True if all rows were submitted.
@@ -870,7 +871,7 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         return false;
     }
     const std::array<const ggml_tensor *, 3> tensors = { dst->src[0], dst->src[1], dst };
-    const bool check_storage = dst->op == GGML_OP_ADD || dst->op == GGML_OP_DIV;
+    const bool check_storage = dst->op == GGML_OP_ADD;
     for (size_t i = 0; check_storage && i < tensors.size(); ++i) {
         if (!ggml_allspark_tensor_storage(tensors[i], ctx.device, plan.span_bytes[i]) ||
             (uintptr_t) tensors[i]->data % plan.element_sizes[i]) {
@@ -889,7 +890,12 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
         (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
          (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
           ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
-    if (dst->op != GGML_OP_ADD && !sub_inplace && !mul_inplace &&
+    const bool div_inplace = dst->op == GGML_OP_DIV && dst->data == dst->src[0]->data &&
+        ggml_are_same_stride(dst, dst->src[0]) &&
+        (!ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]) ||
+         (dst->data == dst->src[1]->data && ggml_are_same_shape(dst, dst->src[1]) &&
+          ggml_are_same_stride(dst, dst->src[1]) && dst->type == dst->src[1]->type));
+    if (dst->op != GGML_OP_ADD && !sub_inplace && !mul_inplace && !div_inplace &&
         (ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[0]->data, plan.span_bytes[0]) ||
          ggml_allspark_ranges_overlap(dst->data, plan.span_bytes[2], dst->src[1]->data, plan.span_bytes[1]))) {
         ggml_allspark_pool_alloc temporary(ctx);
@@ -901,8 +907,6 @@ static bool ggml_allspark_binary_op(ggml_backend_allspark_context & ctx, ggml_te
                                                  rtMemcpyDeviceToDevice, ctx.stream), "binary output staging", ctx.device)) {
             return false;
         }
-        // Keep aliased division on DivOp even though the staged output is disjoint.
-        plan.use_div_true = false;
         ggml_tensor staged = *dst;
         staged.data = temporary.data();
         if (!binary_op(ctx, &staged, plan) ||
