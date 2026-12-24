@@ -5,11 +5,12 @@
 #include <cstdio>
 #include <vector>
 
-static bool run(ggml_backend_t backend, std::vector<float> & output, bool check_support) {
+static bool run(ggml_backend_t backend, std::vector<float> & output, bool check_support, bool strided) {
     ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
     if (!ctx) return false;
     ggml_tensor * input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
-    ggml_tensor * result = ggml_sum_rows(ctx, input);
+    ggml_tensor * source = strided ? ggml_view_2d(ctx, input, 4, 2, input->nb[1] * 2, 0) : input;
+    ggml_tensor * result = ggml_sum_rows(ctx, source);
     if (check_support) {
         if (!ggml_backend_supports_op(backend, result)) { ggml_free(ctx); return false; }
         result->type = GGML_TYPE_I8;
@@ -36,15 +37,18 @@ int main() {
     ggml_backend_t device = ggml_backend_init_by_name("allspark:0", nullptr);
     ggml_backend_t cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!device || !cpu) return 1;
-    std::vector<float> actual, expected;
-    bool ok = run(device, actual, true) && run(cpu, expected, false) && actual.size() == expected.size();
-    double error = 0, norm = 0;
-    if (ok) for (size_t index = 0; index < actual.size(); ++index) {
-        const double delta = actual[index] - expected[index];
-        error += delta * delta;
-        norm += double(expected[index]) * expected[index];
+    bool ok = true;
+    for (bool strided : { false, true }) {
+        std::vector<float> actual, expected;
+        bool passed = run(device, actual, true, strided) && run(cpu, expected, false, strided) && actual.size() == expected.size();
+        double error = 0, norm = 0;
+        if (passed) for (size_t index = 0; index < actual.size(); ++index) {
+            const double delta = actual[index] - expected[index];
+            error += delta * delta;
+            norm += double(expected[index]) * expected[index];
+        }
+        ok = ok && passed && norm > 0 && error / norm <= 1e-7;
     }
-    ok = ok && norm > 0 && error / norm <= 1e-7;
     std::printf("AllSpark sum-rows CPU comparison: %s\n", ok ? "PASS" : "FAIL");
     ggml_backend_free(cpu);
     ggml_backend_free(device);
