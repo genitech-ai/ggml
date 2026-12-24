@@ -423,13 +423,29 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
  * @brief Prepares the layouts used to execute a binary element-wise node.
  *
  * After validation, splits repeated non-singleton dimensions into repeat and
- * original axes for ACLIB broadcasting. All strides are in elements.
+ * original axes for ACLIB broadcasting. Quantized ADD binds each batch
+ * separately and only needs byte spans and storage alignment here.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan containing layouts, spans and type information.
  * @return True if the layouts were prepared successfully, false otherwise.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
+    if (tensor && tensor->op == GGML_OP_ADD && tensor->src[0] && ggml_is_quantized(tensor->src[0]->type)) {
+        const auto * a = tensor->src[0];
+        const auto * b = tensor->src[1];
+        if (!ggml_allspark_is_float(tensor->type)) return false;
+        // The scale and optional minimum require half alignment.
+        plan.element_sizes = { sizeof(ggml_fp16_t), sizeof(float), ggml_type_size(tensor->type) };
+        return (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q4_1) &&
+               b && b->type == GGML_TYPE_F32 && !tensor->src[2] && !tensor->view_src &&
+               ggml_are_same_shape(a, b) && ggml_are_same_shape(a, tensor) &&
+               b->nb[0] == sizeof(float) && ggml_is_contiguous(tensor) &&
+               (a->view_offs | a->nb[1] | a->nb[2] | a->nb[3]) % sizeof(ggml_fp16_t) == 0 &&
+               ggml_allspark_storage_layout(a, true, plan.span_bytes[0]) &&
+               ggml_allspark_storage_layout(b, true, plan.span_bytes[1]) &&
+               ggml_allspark_storage_layout(tensor, true, plan.span_bytes[2]);
+    }
     if (!ggml_allspark_validate_binary_layout(tensor, plan)) {
         return false;
     }

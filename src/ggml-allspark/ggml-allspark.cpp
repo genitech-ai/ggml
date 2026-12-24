@@ -142,6 +142,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_swiglu(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_swiglu_oai(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_swiglu_clamp(ctx, dst);
                 default:
                     return false;
             }
@@ -155,6 +159,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_arange(ctx, dst);
         case GGML_OP_FILL:
             return ggml_allspark_fill(ctx, dst);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_lightning_indexer(ctx, dst);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_ssm_conv(ctx, dst);
         case GGML_OP_SET:
@@ -223,6 +229,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_step(ctx, dst);
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
                 case GGML_UNARY_OP_NEG:
@@ -247,6 +255,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
                     return ggml_allspark_gelu_erf(ctx, dst);
                 case GGML_UNARY_OP_FLOOR:
                     return ggml_allspark_floor(ctx, dst);
+                case GGML_UNARY_OP_ROUND:
+                    return ggml_allspark_round(ctx, dst);
                 case GGML_UNARY_OP_EXP:
                     return ggml_allspark_exp(ctx, dst);
                 case GGML_UNARY_OP_RELU:
@@ -1100,6 +1110,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_supports_swiglu(op);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_supports_glu(op, true);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_supports_glu(op, false);
                 default:
                     return false;
             }
@@ -1111,6 +1125,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_arange(op);
         case GGML_OP_FILL:
             return ggml_allspark_supports_fill(op);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_supports_lightning_indexer(op);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_supports_ssm_conv(op);
         case GGML_OP_SET:
@@ -1128,8 +1144,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_mul_mat(op);
         case GGML_OP_CPY:
             return ggml_allspark_supports_cpy(op);
-        case GGML_OP_ADD:
-            return true;
+        case GGML_OP_ADD: {
+            ggml_allspark_binary_plan plan;
+            return ggml_allspark_prepare_binary(op, plan);
+        }
 
         case GGML_OP_SCALE:
             return ggml_allspark_supports_scale(op);
@@ -1179,12 +1197,42 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                     ggml_allspark_unary_plan plan;
                     return ggml_allspark_prepare_unary(op, plan);
                 }
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_supports_step(op);
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_ABS:
+                case GGML_UNARY_OP_SGN:
+                case GGML_UNARY_OP_NEG: {
+                    if (!op->view_src) {
+                        ggml_allspark_unary_plan plan;
+                        return ggml_allspark_prepare_unary(op, plan);
+                    }
+                    const ggml_tensor * src = op->src[0];
+                    if (!src || op->src[1] || op->type != src->type ||
+                        (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_BF16) ||
+                        !ggml_are_same_shape(op, src) || !ggml_are_same_stride(op, src)) {
+                        return false;
+                    }
+                    const size_t unit = ggml_type_size(op->type);
+                    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                        if (op->ne[axis] <= 0 || op->nb[axis] % unit || op->nb[axis] / unit > INT64_MAX) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_HARDSWISH:
                     return ggml_allspark_supports_cos(op);
+                case GGML_UNARY_OP_ROUND: {
+                    size_t span;
+                    return ggml_allspark_supports_cos(op) && op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                           (!op->view_src || ggml_are_same_stride(op, op->src[0])) &&
+                           ggml_allspark_storage_layout(op->src[0], op->view_src != nullptr, span);
+                }
                 case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_CEIL:
@@ -1232,6 +1280,11 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                 } else {
                     common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
                 }
+            }
+            if (op->op == GGML_OP_SUB) {
+                const bool left_float = left == GGML_TYPE_F32 || left == GGML_TYPE_F16 || left == GGML_TYPE_BF16;
+                const bool common_float = common == GGML_TYPE_F32 || common == GGML_TYPE_F16 || common == GGML_TYPE_BF16;
+                return op->type == left && (left_float || !common_float);
             }
             return common == op->type;
         }
