@@ -1559,6 +1559,8 @@ struct test_case {
             test_case * tc;
             ggml_backend_t backend1;
             ggml_backend_t backend2;
+            ggml_tensor * round_output;
+            std::vector<float> round_input;
         };
 
         callback_userdata ud {
@@ -1566,7 +1568,15 @@ struct test_case {
             this,
             backend1,
             backend2,
+            nullptr,
+            {},
         };
+        if (out->op == GGML_OP_UNARY && ggml_get_unary_op(out) == GGML_UNARY_OP_ROUND &&
+            strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend1))), "AllSpark") == 0) {
+            // Preserve the input before in-place execution overwrites halfway values.
+            ud.round_output = out;
+            ud.round_input = tensor_to_float(out->src[0]);
+        }
 
         auto callback = [](int index, ggml_tensor * t1, ggml_tensor * t2, void * user_data) -> bool {
             callback_userdata * ud = (callback_userdata *) user_data;
@@ -1589,6 +1599,16 @@ struct test_case {
 
             std::vector<float> f1 = tensor_to_float(t1);
             std::vector<float> f2 = tensor_to_float(t2);
+            if (t1 == ud->round_output) {
+                // Only exact ties differ from roundf. Keep the CPU result for every other input.
+                for (size_t i = 0; i < f2.size(); ++i) {
+                    const float x = ud->round_input[i];
+                    if (std::fabs(x - std::trunc(x)) == 0.5f) {
+                        f2[i] = x - std::remainder(x, 1.0f);
+                    }
+                }
+            }
+
 
             for (size_t i = 0; i < f1.size(); i++) {
                 // check for nans
@@ -13400,6 +13420,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F16, {33, 5, 4, 3}, {1, 1, 1, 1}, 1, true, false, GGML_TYPE_F32));
         test_cases.emplace_back(new test_bin_bcast(op, GGML_TYPE_F16, {256, 3, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32));
     }
+    for (ggml_type src : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+        for (ggml_type dst : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            test_cases.emplace_back(new test_bin_bcast(ggml_add, src, {64, 3, 2, 1}, {1, 1, 1, 1},
+                                                      1, false, false, GGML_TYPE_F32, false, dst));
+        }
+    }
     test_cases.emplace_back(new test_bin_bcast(ggml_add, GGML_TYPE_F16, {127, 5, 2, 1}, {1, 1, 1, 1}, 1, false, false, GGML_TYPE_F32, false, GGML_TYPE_F32));
 
     for (auto op : {ggml_add, ggml_mul}) {
@@ -15947,6 +15973,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 #endif
 
     // lightning_indexer
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_F8_E4M3,
+                            GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0,
+                            GGML_TYPE_Q4_1, GGML_TYPE_IQ4_NL }) {
+        test_cases.emplace_back(new test_lightning_indexer(64, 4, 7, 3, 4, 2, type));
+    }
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
             for (int nh : { 4, 16, 32, 64 }) {

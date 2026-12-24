@@ -85,8 +85,9 @@ int main() {
     if (!rejects) return 1;
     auto * root = ggml_new_tensor_2d(actual.ctx.get(), GGML_TYPE_F32, 8, 2);
     auto * strided = ggml_view_2d(actual.ctx.get(), root, 4, 2, 8 * sizeof(float), 0);
-    auto * unsupported = ggml_mul(actual.ctx.get(), strided, actual.right);
-    if (!ggml_backend_dev_supports_op(device, unsupported)) return 1;
+    if (!ggml_backend_dev_supports_op(device, ggml_mul(actual.ctx.get(), strided, actual.right))) return 1;
+    auto * overlapping = ggml_view_2d(actual.ctx.get(), root, 4, 2, 2 * sizeof(float), 0);
+    if (ggml_backend_dev_supports_op(device, ggml_mul_inplace(actual.ctx.get(), overlapping, actual.right))) return 1;
     const std::array<float, 8> left = { 1, 2, 3, 4, -1, -2, -3, -4 };
     const std::array<float, 8> right = { 2, -1, 1, 3, 1, 2, 3, 4 };
     for (auto * graph : { &actual, &reference }) {

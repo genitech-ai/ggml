@@ -206,14 +206,17 @@ bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan
     plan.rotary_dim = ggml_get_op_params_i32(dst, 1);
     plan.mode       = ggml_get_op_params_i32(dst, 2);
     plan.offset     = ggml_get_op_params_i32(dst, 15);
-    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE;
+    const bool vision = plan.mode == GGML_ROPE_TYPE_VISION;
+    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE || plan.mode == GGML_ROPE_TYPE_MROPE || vision;
     if ((!multi && plan.mode != GGML_ROPE_TYPE_NORMAL && plan.mode != GGML_ROPE_TYPE_NEOX) ||
+        ((plan.mode == GGML_ROPE_TYPE_MROPE || vision) && dst->type != GGML_TYPE_F32) ||
+        (vision && (plan.offset != 0 || plan.rotary_dim != dim / 2)) ||
         dim % 2 || plan.rotary_dim <= 0 || plan.rotary_dim % 2 || plan.offset < 0 || plan.offset % 2 ||
         plan.offset > dim - plan.rotary_dim || ggml_nelements(x) > INT64_MAX / (int64_t) sizeof(float)) {
         return false;
     }
 
-    const int64_t pairs = plan.rotary_dim / 2;
+    const int64_t pairs = vision ? dim / 2 : plan.rotary_dim / 2;
     if (pos->type != GGML_TYPE_I32 || !ggml_is_vector(pos) || pos->nb[0] != sizeof(int32_t) ||
         pos->ne[0] != tokens * (multi ? 4 : 1) || !ggml_allspark_storage_layout(pos, false, plan.spans[1]) ||
         (freq && (freq->type != GGML_TYPE_F32 || freq->nb[0] != sizeof(float) || freq->ne[0] < pairs ||
@@ -393,7 +396,7 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        const bool check_overlap = tensor->op == GGML_OP_ADD || (div && i == 2);
+        const bool check_overlap = tensor->op == GGML_OP_ADD || ((div || tensor->op == GGML_OP_MUL) && i == 2);
         if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], check_overlap)) {
             return false;
         }
@@ -423,13 +426,29 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
  * @brief Prepares the layouts used to execute a binary element-wise node.
  *
  * After validation, splits repeated non-singleton dimensions into repeat and
- * original axes for ACLIB broadcasting. All strides are in elements.
+ * original axes for ACLIB broadcasting. Quantized ADD binds each batch
+ * separately and only needs byte spans and storage alignment here.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan containing layouts, spans and type information.
  * @return True if the layouts were prepared successfully, false otherwise.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
+    if (tensor && tensor->op == GGML_OP_ADD && tensor->src[0] && ggml_is_quantized(tensor->src[0]->type)) {
+        const auto * a = tensor->src[0];
+        const auto * b = tensor->src[1];
+        if (!ggml_allspark_is_float(tensor->type)) return false;
+        // The scale and optional minimum require half alignment.
+        plan.element_sizes = { sizeof(ggml_fp16_t), sizeof(float), ggml_type_size(tensor->type) };
+        return (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q4_1) &&
+               b && b->type == GGML_TYPE_F32 && !tensor->src[2] && !tensor->view_src &&
+               ggml_are_same_shape(a, b) && ggml_are_same_shape(a, tensor) &&
+               b->nb[0] == sizeof(float) && ggml_is_contiguous(tensor) &&
+               (a->view_offs | a->nb[1] | a->nb[2] | a->nb[3]) % sizeof(ggml_fp16_t) == 0 &&
+               ggml_allspark_storage_layout(a, true, plan.span_bytes[0]) &&
+               ggml_allspark_storage_layout(b, true, plan.span_bytes[1]) &&
+               ggml_allspark_storage_layout(tensor, true, plan.span_bytes[2]);
+    }
     if (!ggml_allspark_validate_binary_layout(tensor, plan)) {
         return false;
     }
