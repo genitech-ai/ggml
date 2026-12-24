@@ -12,7 +12,8 @@ static bool test_abs(const test_backends & backends, ggml_type type) {
             auto * x = padded ? padded_input(ctx.get(), type, 17, 3) : ggml_new_tensor_4d(ctx.get(), type, 5, 7, 11, 13);
             auto * dst = inplace ? ggml_abs_inplace(ctx.get(), x) : ggml_abs(ctx.get(), x);
             if (dst->op != GGML_OP_UNARY || ggml_get_unary_op(dst) != GGML_UNARY_OP_ABS ||
-                !check_elementwise<AbsOp>(backends, inplace ? "Abs inplace" : "Abs", ctx.get(), dst, values)) {
+                !(inplace ? check_elementwise<allspark::aclib::AbsOp_>(backends, "Abs inplace", ctx.get(), dst, values)
+                          : check_elementwise<AbsOp>(backends, "Abs", ctx.get(), dst, values))) {
                 return false;
             }
         }

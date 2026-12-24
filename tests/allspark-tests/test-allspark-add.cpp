@@ -122,7 +122,7 @@ static bool test_invalid_add_operands(ggml_backend_t backend) {
     }
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     for (auto * add : { integer_src0, integer_src1, integer_dst }) {
-        if (!ggml_backend_supports_op(backend, add) ||
+        if (ggml_backend_supports_op(backend, add) ||
             ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, add)) {
             return false;
         }
@@ -139,11 +139,7 @@ static bool test_empty_add(ggml_backend_t backend) {
     auto * a = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 0, 4);
     auto * b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 0);
     auto * y = ggml_add(ctx.get(), a, b);
-    auto * graph = ggml_new_graph(ctx.get());
-    ggml_build_forward_expand(graph, y);
-    auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
-    return ggml_graph_n_nodes(graph) == 1 && ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS &&
-        backend_ctx.inflight.empty();
+    return !ggml_backend_supports_op(backend, y);
 }
 
 enum class input_layout { dense, row_gap, transpose, permute };
@@ -354,6 +350,59 @@ static bool test_add_layout(ggml_backend_t backend, ggml_backend_t cpu,
     return true;
 }
 
+static bool test_mixed_add_cast(ggml_backend_t device, ggml_backend_t cpu, ggml_type type,
+                                ggml_type output_type, bool padded = false) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * a = ggml_new_tensor_2d(ctx.get(), type, padded ? 64 : 32, 2);
+    auto * b = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, padded ? 64 : 32, 2);
+    auto * left = padded ? ggml_view_2d(ctx.get(), a, 32, 2, a->nb[1], ggml_row_size(type, 32)) : a;
+    auto * right = padded ? ggml_view_2d(ctx.get(), b, 32, 2, b->nb[1], 32 * sizeof(float)) : b;
+    auto * output = ggml_add_cast(ctx.get(), left, right, output_type);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, output);
+    if (!ggml_backend_supports_op(device, output)) return false;
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    std::vector<float> left_values(ggml_nelements(a)), right_values(ggml_nelements(b));
+    for (size_t index = 0; index < left_values.size(); ++index) {
+        left_values[index] = float(int(index % 13) - 6) * (0.25f + float(index / 32)) + float(index / 32);
+        right_values[index] = float(int(index % 7) - 3) * 0.125f;
+    }
+    std::vector<uint8_t> left_encoded(ggml_nbytes(a));
+    ggml_get_type_traits(type)->from_float_ref(left_values.data(), left_encoded.data(), ggml_nelements(a));
+    ggml_backend_tensor_set(a, left_encoded.data(), 0, left_encoded.size());
+    ggml_backend_tensor_set(b, right_values.data(), 0, right_values.size() * sizeof(float));
+    auto reference = ggml_backend_graph_copy(cpu, graph);
+    if (!reference.buffer) return false;
+    const bool cpu_ok = ggml_backend_graph_compute(cpu, reference.graph) == GGML_STATUS_SUCCESS;
+    const bool device_ok = ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS;
+    std::vector<uint8_t> expected(ggml_nbytes(output)), actual(expected.size());
+    if (cpu_ok && device_ok) {
+        ggml_backend_tensor_get(ggml_graph_node(reference.graph, ggml_graph_n_nodes(reference.graph) - 1), expected.data(), 0, expected.size());
+        ggml_backend_tensor_get(output, actual.data(), 0, actual.size());
+    }
+    ggml_backend_graph_copy_free(reference);
+    if (!cpu_ok || !device_ok) return false;
+    std::vector<float> expected_float(64), actual_float(64);
+    if (output_type == GGML_TYPE_F32) {
+        std::memcpy(expected_float.data(), expected.data(), expected.size());
+        std::memcpy(actual_float.data(), actual.data(), actual.size());
+    } else if (output_type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(expected.data()), expected_float.data(), 64);
+        ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(actual.data()), actual_float.data(), 64);
+    } else {
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(expected.data()), expected_float.data(), 64);
+        ggml_bf16_to_fp32_row(reinterpret_cast<const ggml_bf16_t *>(actual.data()), actual_float.data(), 64);
+    }
+    double squared_error = 0, squared_reference = 0;
+    for (size_t index = 0; index < expected_float.size(); ++index) {
+        const double difference = double(actual_float[index]) - expected_float[index];
+        squared_error += difference * difference;
+        squared_reference += double(expected_float[index]) * expected_float[index];
+    }
+    return squared_error <= 1e-7 * squared_reference;
+}
+
 int main() {
     auto * dev = ggml_backend_dev_by_name("allspark:0");
     auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -375,6 +424,35 @@ int main() {
         return 1;
     }
     print_test(dev, "empty-add", "passed");
+    for (auto type : { GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (auto output_type : { type, GGML_TYPE_F32 }) {
+            if (!test_mixed_add_cast(backend.get(), cpu.get(), type, output_type)) {
+                print_test(dev, "mixed-add-cast", "failed");
+                return 1;
+            }
+        }
+    }
+    print_test(dev, "mixed-add-cast", "passed");
+    for (auto type : { GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1 }) {
+        for (auto output_type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            for (bool padded : { false, true }) {
+                const bool ok = test_mixed_add_cast(backend.get(), cpu.get(), type, output_type, padded);
+                printf("ADD %s + f32 -> %s padded=%d: %s\n", ggml_type_name(type), ggml_type_name(output_type),
+                       padded, ok ? "PASS" : "FAIL");
+                if (!ok) return 1;
+            }
+        }
+    }
+    {
+        ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+        auto * left = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_1, 32, 2);
+        auto * right = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 32, 2);
+        auto * row = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 32);
+        auto * other = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q5_0, 32, 2);
+        if (ggml_backend_supports_op(backend.get(), ggml_add_cast(ctx.get(), left, row, GGML_TYPE_F32)) ||
+            ggml_backend_supports_op(backend.get(), ggml_add_cast(ctx.get(), other, right, GGML_TYPE_F32)) ||
+            ggml_backend_supports_op(backend.get(), ggml_add(ctx.get(), left, right))) return 1;
+    }
     auto & backend_ctx = *static_cast<ggml_backend_allspark_context *>(backend->context);
     if (ggml_allspark_binary_op<ggml_allspark_add>(backend_ctx, reference.y)) {
         print_test(dev, "reject-cpu-storage", "failed");
