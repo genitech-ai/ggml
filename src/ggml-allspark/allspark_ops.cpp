@@ -1,8 +1,10 @@
 #include "allspark_ops.h"
 
 #include <algorithm>
+#include <cinttypes>
 #include <cmath>
 #include <limits>
+#include <unordered_set>
 
 /**
  * @brief Enqueues an ACLIB operator and retains its descriptors and workspace.
@@ -2078,6 +2080,8 @@ bool ggml_allspark_supports_set_rows(const ggml_tensor * dst) {
         dst->type != target->type || update->ne[0] != target->ne[0] || update->ne[1] != indices->ne[0] ||
         update->ne[2] != target->ne[2] || update->ne[3] != target->ne[3] || indices->ne[3] != 1 ||
         indices->ne[1] <= 0 || indices->ne[2] <= 0 || update->ne[2] % indices->ne[1] || update->ne[3] % indices->ne[2]) return false;
+    size_t span;
+    if (!ggml_is_empty(indices) && !ggml_allspark_storage_layout(indices, false, span)) return false;
     return update->nb[0] == ggml_type_size(update->type) && target->nb[0] == ggml_type_size(target->type) &&
         update->nb[1] % ggml_type_size(update->type) == 0 && target->nb[1] % ggml_type_size(target->type) == 0 &&
         indices->nb[0] % ggml_type_size(indices->type) == 0;
@@ -2097,40 +2101,60 @@ bool ggml_allspark_set_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
     const auto * target = dst->src[2];
     const int64_t width = target->ne[0], count = indices->ne[0];
     if (!count) return true;
-    for (int64_t batch3 = 0; batch3 < target->ne[3]; ++batch3) {
-        for (int64_t batch2 = 0; batch2 < target->ne[2]; ++batch2) {
-            if (update->type == GGML_TYPE_BF16) {
-                const size_t index_size = ggml_type_size(indices->type);
-                if (indices->nb[0] && size_t(count - 1) > (SIZE_MAX - index_size) / indices->nb[0]) return false;
-                const size_t span = size_t(count - 1) * indices->nb[0] + index_size;
-                auto values = std::make_shared<std::vector<uint8_t>>(span);
-                auto read = std::make_unique<ggml_allspark_inflight_op>();
-                read->host_buffer = values;
-                ctx.inflight.push_back(std::move(read));
-                const char * start = (const char *) indices->data +
-                    (batch2 % indices->ne[1]) * indices->nb[1] + (batch3 % indices->ne[2]) * indices->nb[2];
-                if (!ggml_allspark_check(ctx.memcpy_async(values->data(), start, span, rtMemcpyDeviceToHost, ctx.stream),
-                        "SET_ROWS indices D2H", ctx.device) || !ggml_allspark_wait(ctx)) return false;
-                for (int64_t index = 0; index < count; ++index) {
-                    int64_t row = 0;
-                    if (indices->type == GGML_TYPE_I32) {
-                        int32_t value;
-                        memcpy(&value, values->data() + index * indices->nb[0], sizeof(value));
-                        row = value;
-                    } else {
-                        memcpy(&row, values->data() + index * indices->nb[0], sizeof(row));
-                    }
-                    if (row < 0 || row >= target->ne[1]) return false;
+
+    // Check every index plane before modifying any batch of the in-place target.
+    auto values = std::make_shared<std::vector<uint8_t>>(ggml_nbytes(indices));
+    auto read = std::make_unique<ggml_allspark_inflight_op>();
+    read->host_buffer = values;
+    ctx.inflight.push_back(std::move(read));
+    if (!ggml_allspark_check(ctx.memcpy_async(values->data(), indices->data, values->size(),
+            rtMemcpyDeviceToHost, ctx.stream), "SET_ROWS indices D2H", ctx.device) || !ggml_allspark_wait(ctx)) {
+        return false;
+    }
+    const auto row_at = [&](size_t offset, int64_t i) -> int64_t {
+        const auto * ptr = values->data() + offset + i * indices->nb[0];
+        if (indices->type == GGML_TYPE_I32) {
+            int32_t row;
+            memcpy(&row, ptr, sizeof(row));
+            return row;
+        }
+        int64_t row;
+        memcpy(&row, ptr, sizeof(row));
+        return row;
+    };
+    std::vector<bool> duplicates(indices->ne[1] * indices->ne[2]);
+    std::unordered_set<int64_t> seen;
+    for (int64_t z = 0; z < indices->ne[2]; ++z) {
+        for (int64_t y = 0; y < indices->ne[1]; ++y) {
+            const size_t offset = z * indices->nb[2] + y * indices->nb[1];
+            seen.clear();
+            for (int64_t i = 0; i < count; ++i) {
+                const int64_t row = row_at(offset, i);
+                if (row < 0 || row >= target->ne[1]) {
+                    GGML_LOG_ERROR("AllSpark: SET_ROWS index %" PRId64 " outside [0, %" PRId64 ")\n", row, target->ne[1]);
+                    return false;
+                }
+                if (!seen.insert(row).second) {
+                    duplicates[z * indices->ne[1] + y] = true;
                 }
             }
+        }
+    }
+
+    for (int64_t batch3 = 0; batch3 < target->ne[3]; ++batch3) {
+        for (int64_t batch2 = 0; batch2 < target->ne[2]; ++batch2) {
+            const int64_t y = batch2 % indices->ne[1];
+            const int64_t z = batch3 % indices->ne[2];
+            const size_t offset = z * indices->nb[2] + y * indices->nb[1];
+            auto * src = (char *) update->data + batch2 * update->nb[2] + batch3 * update->nb[3];
+            auto * out = (char *) target->data + batch2 * target->nb[2] + batch3 * target->nb[3];
             ggml_allspark_pool_alloc clamped(ctx), converted(ctx);
             ggml_allspark_tensor_layout target_layout, update_layout, index_layout, dense;
             target_layout.append(target->ne[1], target->nb[1] / ggml_type_size(target->type)); target_layout.append(width, 1);
             update_layout.append(count, update->nb[1] / ggml_type_size(update->type)); update_layout.append(width, 1);
             index_layout.append(count, indices->nb[0] / ggml_type_size(indices->type)); index_layout.append(width, 0);
             dense.append(count, width); dense.append(width, 1);
-            auto input = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(update->type),
-                (char *) update->data + batch2 * update->nb[2] + batch3 * update->nb[3], update_layout);
+            auto input = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(update->type), src, update_layout);
             if (target->type == GGML_TYPE_F8_E4M3) {
                 if (!clamped.alloc(size_t(count * width) * ggml_type_size(update->type), GGML_ALLSPARK_ALIGNMENT)) return false;
                 clamped.defer_release();
@@ -2151,14 +2175,26 @@ bool ggml_allspark_set_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
                 input = cast->outputs[0];
                 if (!ggml_allspark_submit_aclib(ctx, dst, std::move(cast))) return false;
             }
-            auto output = ggml_allspark_bind_aclib_tensor(target->type == GGML_TYPE_F8_E4M3 ? DataType::kFloat8_e4m3fn : ggml_allspark_dtype(target->type),
-                (char *) target->data + batch2 * target->nb[2] + batch3 * target->nb[3], target_layout);
-            auto scatter = std::make_unique<ggml_allspark_inflight_op>();
-            scatter->inputs = {output, ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(indices->type),
-                (char *) indices->data + (batch2 % indices->ne[1]) * indices->nb[1] + (batch3 % indices->ne[2]) * indices->nb[2], index_layout), input};
-            scatter->outputs = {output};
-            scatter->op = std::make_unique<ScatterOp_>(scatter->inputs, scatter->outputs, ScatterAttrs{0}, ctx.aclib);
-            if (!ggml_allspark_submit_aclib(ctx, dst, std::move(scatter))) return false;
+            if (duplicates[z * indices->ne[1] + y]) {
+                // Serialize conflicting writes on the stream in ggml source order.
+                const size_t bytes = width * ggml_type_size(target->type);
+                const size_t stride = converted.data() ? bytes : update->nb[1];
+                const auto * rows = converted.data() ? (const char *) converted.data() : src;
+                for (int64_t i = 0; i < count; ++i) {
+                    auto * dest = out + row_at(offset, i) * target->nb[1];
+                    if (!ggml_allspark_check(ctx.memcpy_async(dest, rows + i * stride, bytes,
+                            rtMemcpyDeviceToDevice, ctx.stream), "SET_ROWS row D2D", ctx.device)) return false;
+                }
+            } else {
+                const auto type = target->type == GGML_TYPE_F8_E4M3 ? DataType::kFloat8_e4m3fn : ggml_allspark_dtype(target->type);
+                auto output = ggml_allspark_bind_aclib_tensor(type, out, target_layout);
+                auto scatter = std::make_unique<ggml_allspark_inflight_op>();
+                scatter->inputs = {output, ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(indices->type),
+                    (char *) indices->data + offset, index_layout), input};
+                scatter->outputs = {output};
+                scatter->op = std::make_unique<ScatterOp_>(scatter->inputs, scatter->outputs, ScatterAttrs{0}, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(scatter))) return false;
+            }
             clamped.allow_release(); converted.allow_release();
         }
     }

@@ -33,12 +33,14 @@ static void init_matrix(ggml_tensor * tensor) {
  * @param ta Weight type.
  * @param tb Activation type.
  * @param padded Use offset views with padding and repetition on both axes.
+ * @param scale_count Number of F32 scales, or zero to omit scaling.
  * @return True if every batch agrees with the CPU.
  */
 static bool check_product(ggml_backend_t device, ggml_backend_t cpu, ggml_type ta, ggml_type tb, bool padded, int scale_count = 0) {
     constexpr int64_t m = 3, n = 4;
-    const int64_t k = ta == GGML_TYPE_Q8_0 ? 32 : padded ? 17 : 8;
-    const int64_t width = padded ? k + 3 : k;
+    const bool q8 = ta == GGML_TYPE_Q8_0;
+    const int64_t k = q8 ? (padded ? 64 : 32) : (padded ? 17 : 8);
+    const int64_t width = padded ? k + (q8 ? 32 : 3) : k;
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * a = ggml_new_tensor_4d(ctx.get(), ta, width, m, 2, padded ? 2 : 1);
     auto * b = ggml_new_tensor_4d(ctx.get(), tb, width, n, 4, padded ? 4 : 1);
@@ -154,6 +156,8 @@ static bool check_support(ggml_backend_t device) {
     ok &= rejects([](ggml_tensor & t) { t.src[1]->nb[1] = SIZE_MAX; });
     ok &= rejects([](ggml_tensor & t) { t.src[0]->ne[2] = 2; });
     ok &= rejects([](ggml_tensor & t) { t.src[2] = t.src[0]; });
+    auto * scale_b = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, 1);
+    ok &= rejects([&](ggml_tensor & t) { t.src[3] = scale_b; });
     ok &= rejects([](ggml_tensor & t) { ggml_prec_set_acc(&t, GGML_PREC_Q8); });
     ok &= !ggml_backend_supports_op(device, ggml_mul_mat(ctx.get(), matrix(GGML_TYPE_BF16), matrix(GGML_TYPE_F16)));
     for (auto type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
@@ -204,6 +208,10 @@ int main() {
         std::fprintf(stderr, "MUL_MAT empty contraction failed\n");
         return 1;
     }
+    if (!check_product(device.get(), cpu.get(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, true, 3)) {
+        std::fprintf(stderr, "MUL_MAT padded multi-block Q8_0 with row scales failed\n");
+        return 1;
+    }
     for (int scale_count : { 0, 1, 3 }) {
         if (!check_product(device.get(), cpu.get(), GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, false, scale_count) ||
             (scale_count && !check_product(device.get(), cpu.get(), GGML_TYPE_F32, GGML_TYPE_F32, false, scale_count))) {
@@ -223,6 +231,6 @@ int main() {
             }
         }
     }
-    std::printf("MUL_MAT: 8 type pairs, grouped batches, zero K, precision and support checks passed\n");
+    std::printf("MUL_MAT: 8 float pairs, Q8_0, scales, grouped batches, zero K, precision and support checks passed\n");
     return 0;
 }

@@ -6,6 +6,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 static bool check_set_rows(ggml_backend_t device, ggml_backend_t cpu) {
@@ -40,7 +41,7 @@ static bool check_set_rows(ggml_backend_t device, ggml_backend_t cpu) {
     return actual == expected;
 }
 
-static bool check_bf16_updates(ggml_backend_t device, ggml_backend_t cpu, ggml_type target_type, ggml_type index_type, bool duplicate = false) {
+static bool check_bf16_updates(ggml_backend_t device, ggml_backend_t cpu, ggml_type target_type, ggml_type index_type) {
     ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
     auto * target = ggml_new_tensor_2d(ctx.get(), target_type, 8, 5);
     auto * update = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_BF16, 8, 2);
@@ -63,8 +64,8 @@ static bool check_bf16_updates(ggml_backend_t device, ggml_backend_t cpu, ggml_t
         ggml_backend_tensor_set(target, original.data(), 0, original.size());
     }
     ggml_backend_tensor_set(update, updates.data(), 0, updates.size() * sizeof(ggml_bf16_t));
-    const int32_t rows32[] = { 3, duplicate ? 3 : 1 };
-    const int64_t rows64[] = { 3, duplicate ? 3 : 1 };
+    const int32_t rows32[] = { 3, 1 };
+    const int64_t rows64[] = { 3, 1 };
     ggml_backend_tensor_set(indices, index_type == GGML_TYPE_I32 ? (const void *) rows32 : (const void *) rows64, 0, ggml_nbytes(indices));
     auto reference = ggml_backend_graph_copy(cpu, graph);
     if (!reference.buffer) return false;
@@ -91,6 +92,62 @@ static bool check_bf16_updates(ggml_backend_t device, ggml_backend_t cpu, ggml_t
     return norm > 0 && error / norm <= 1e-7;
 }
 
+// The second index plane has a non-adjacent duplicate. Both planes repeat across batches.
+template <typename T>
+static bool check_index_guards(ggml_backend_t device, ggml_type update_type, ggml_type target_type) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    const ggml_type index_type = sizeof(T) == 4 ? GGML_TYPE_I32 : GGML_TYPE_I64;
+    constexpr int width = 4, height = 5, count = 3, batches = 4;
+    auto * target = ggml_new_tensor_3d(ctx.get(), target_type, width, height, batches);
+    auto * update = ggml_new_tensor_3d(ctx.get(), update_type, width, count, batches);
+    auto * backing = ggml_new_tensor_2d(ctx.get(), index_type, 2, count);
+    auto * indices = ggml_transpose(ctx.get(), backing);
+    auto * result = ggml_set_rows(ctx.get(), target, update, indices);
+    if (!ggml_backend_supports_op(device, result)) return false;
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, result);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+
+    std::vector<float> values(ggml_nelements(update));
+    for (size_t i = 0; i < values.size(); ++i) values[i] = float(i + 1);
+    const auto encode = [](ggml_type type, const std::vector<float> & data) {
+        std::vector<uint8_t> bytes(data.size() * ggml_type_size(type));
+        if (type == GGML_TYPE_F32) {
+            std::memcpy(bytes.data(), data.data(), bytes.size());
+        } else {
+            ggml_get_type_traits(type)->from_float_ref(data.data(), bytes.data(), data.size());
+        }
+        return bytes;
+    };
+    const auto input = encode(update_type, values);
+    ggml_backend_tensor_set(update, input.data(), 0, input.size());
+    std::vector<float> expected(ggml_nelements(target), -1.0f);
+    const auto original = encode(target_type, expected);
+    std::vector<uint8_t> actual(original.size());
+    ggml_backend_tensor_set(target, original.data(), 0, original.size());
+    T rows[] = { 0, 3, 1, 2, 4, 3 };
+    // A bad final index must leave even the first valid batch untouched.
+    for (T invalid : { T(-1), T(height), std::numeric_limits<T>::max() }) {
+        rows[5] = invalid;
+        ggml_backend_tensor_set(backing, rows, 0, sizeof(rows));
+        if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_FAILED) return false;
+        ggml_backend_tensor_get(target, actual.data(), 0, actual.size());
+        if (actual != original) return false;
+    }
+    rows[5] = 3;
+    ggml_backend_tensor_set(backing, rows, 0, sizeof(rows));
+    for (int b = 0; b < batches; ++b) {
+        for (int i = 0; i < count; ++i) {
+            const int row = rows[2 * i + b % 2];
+            std::memcpy(&expected[(b * height + row) * width], &values[(b * count + i) * width], width * sizeof(float));
+        }
+    }
+    if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(result, actual.data(), 0, actual.size());
+    return actual == encode(target_type, expected);
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
@@ -102,8 +159,11 @@ int main() {
         for (auto index : { GGML_TYPE_I32, GGML_TYPE_I64 }) {
             ok = check_bf16_updates(device.get(), cpu.get(), target, index) && ok;
         }
+        ok = check_index_guards<int32_t>(device.get(), GGML_TYPE_BF16, target) && ok;
+        ok = check_index_guards<int64_t>(device.get(), GGML_TYPE_BF16, target) && ok;
     }
-    ok = check_bf16_updates(device.get(), cpu.get(), GGML_TYPE_BF16, GGML_TYPE_I32, true) && ok;
-    std::printf("SET_ROWS F32: %s\n", ok ? "PASS" : "FAIL");
+    ok = check_index_guards<int32_t>(device.get(), GGML_TYPE_F32, GGML_TYPE_F32) && ok;
+    ok = check_index_guards<int64_t>(device.get(), GGML_TYPE_F16, GGML_TYPE_F16) && ok;
+    std::printf("SET_ROWS updates, duplicate indices and bounds: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
