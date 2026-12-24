@@ -2285,12 +2285,12 @@ bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 }
 
 /**
- * @brief Checks whether a non-inplace FILL node matches FullLike.
+ * @brief Checks whether a FILL node matches the Fill contract.
  * @param dst The fill output and its source tensor.
  * @return True for supported nonempty F32 and F16 tensors.
  */
 bool ggml_allspark_supports_fill(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || dst->view_src || dst->type != dst->src[0]->type ||
+    if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
         (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) ||
         ggml_is_empty(dst) || ggml_is_empty(dst->src[0]) ||
         !ggml_are_same_shape(dst, dst->src[0]) || !ggml_is_contiguous(dst) ||
@@ -2299,7 +2299,7 @@ bool ggml_allspark_supports_fill(const ggml_tensor * dst) {
 }
 
 /**
- * @brief Enqueues a non-inplace constant fill on the backend stream.
+ * @brief Enqueues a constant fill, including in-place views, on the backend stream.
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The supported FILL output and its source tensor.
  * @return True if submission succeeded, false otherwise.
@@ -2316,11 +2316,87 @@ bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
     if (dst->type == GGML_TYPE_F16) value = ggml_fp16_to_fp32(ggml_fp32_to_fp16(value));
     const auto dtype = ggml_allspark_dtype(dst->type);
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
-    pending->mixed_inputs.tensors = {ggml_allspark_bind_aclib_tensor(dtype, dst->src[0]->data, layout)};
-    pending->mixed_inputs.scalars = {allspark::aclib::Scalar(double(value))};
+    pending->scalars = {allspark::aclib::Scalar(double(value))};
     pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, layout)};
-    pending->op = std::make_unique<allspark::aclib::FullLikeOp>(pending->mixed_inputs, pending->outputs,
-        allspark::aclib::FullLikeAttrs{}, ctx.aclib);
+    pending->op = std::make_unique<allspark::aclib::FillOp>(pending->scalars, pending->outputs,
+        allspark::aclib::FillAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Maps a supported indexer key type to its ACLIB format.
+ * @param type The ggml key type.
+ * @return The format name, or nullptr for an unsupported type.
+ */
+static const char * ggml_allspark_indexer_format(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_F8_E4M3: return "native";
+        case GGML_TYPE_Q8_0: return "q8_0";
+        case GGML_TYPE_Q5_0: return "q5_0";
+        case GGML_TYPE_Q5_1: return "q5_1";
+        case GGML_TYPE_Q4_0: return "q4_0";
+        case GGML_TYPE_Q4_1: return "q4_1";
+        case GGML_TYPE_IQ4_NL: return "iq4_nl";
+        default: return nullptr;
+    }
+}
+
+/**
+ * @brief Checks an indexer node against ACLIB's input and layout contract.
+ * @param dst The score output and four input tensors.
+ * @return True when the node can be represented by the ACLIB operator.
+ */
+bool ggml_allspark_supports_lightning_indexer(const ggml_tensor * dst) {
+    if (!dst || dst->op != GGML_OP_LIGHTNING_INDEXER || dst->view_src || dst->src[4] ||
+        !dst->src[0] || !dst->src[1] || !dst->src[2] || !dst->src[3]) return false;
+    const auto * q = dst->src[0];
+    const auto * k = dst->src[1];
+    const auto * w = dst->src[2];
+    const auto * mask = dst->src[3];
+    size_t output_span;
+    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || mask->type != GGML_TYPE_F16 ||
+        dst->type != GGML_TYPE_F32 || !ggml_allspark_indexer_format(k->type) ||
+        !ggml_allspark_storage_layout(dst, true, output_span) || !ggml_is_contiguous(dst)) return false;
+    for (const auto * input : { q, k, w, mask }) {
+        size_t span;
+        if (input->nb[0] != ggml_type_size(input->type) || !ggml_allspark_storage_layout(input, false, span) ||
+            (dst->data && input->data && ggml_allspark_ranges_overlap(dst->data, output_span, input->data, span))) {
+            return false;
+        }
+    }
+    return q->ne[0] == k->ne[0] && k->ne[1] == 1 && q->ne[1] == w->ne[0] &&
+        q->ne[2] == w->ne[1] && w->ne[2] == 1 && q->ne[3] == k->ne[3] &&
+        q->ne[3] == w->ne[3] && mask->ne[0] == k->ne[2] && mask->ne[1] == q->ne[2] &&
+        mask->ne[2] == 1 && q->ne[3] % mask->ne[3] == 0 && dst->ne[0] == k->ne[2] &&
+        dst->ne[1] == q->ne[2] && dst->ne[2] == 1 && dst->ne[3] == q->ne[3];
+}
+
+/**
+ * @brief Enqueues indexer scores with native or packed key tensors.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst The supported score output and four input tensors.
+ * @return True if submission succeeded, false otherwise.
+ */
+bool ggml_allspark_lightning_indexer(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_lightning_indexer(dst)) return false;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    for (int index = 0; index < 5; ++index) {
+        auto * tensor = index == 4 ? dst : dst->src[index];
+        if (!ggml_allspark_tensor_storage(tensor, ctx.device, ggml_nbytes(tensor))) return false;
+        const bool packed = ggml_is_quantized(tensor->type);
+        const size_t unit = packed ? 1 : ggml_type_size(tensor->type);
+        auto dtype = packed ? allspark::aclib::DataType::kUint8 : ggml_allspark_dtype(tensor->type);
+        if (tensor->type == GGML_TYPE_F8_E4M3) dtype = allspark::aclib::DataType::kFloat8_e4m3fn;
+        ggml_allspark_tensor_layout layout;
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+            const int64_t extent = axis == 0 && packed ? ggml_row_size(tensor->type, tensor->ne[0]) : tensor->ne[axis];
+            layout.append(extent, axis == 0 ? 1 : tensor->nb[axis] / unit);
+        }
+        auto bound = ggml_allspark_bind_aclib_tensor(dtype, tensor->data, layout);
+        if (index == 4) pending->outputs.push_back(bound); else pending->inputs.push_back(bound);
+    }
+    pending->op = std::make_unique<allspark::aclib::GgmlLightningIndexerOp>(pending->inputs, pending->outputs,
+        allspark::aclib::GgmlLightningIndexerAttrs(ggml_allspark_indexer_format(dst->src[1]->type)), ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
 

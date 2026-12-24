@@ -159,6 +159,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_arange(ctx, dst);
         case GGML_OP_FILL:
             return ggml_allspark_fill(ctx, dst);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_lightning_indexer(ctx, dst);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_ssm_conv(ctx, dst);
         case GGML_OP_SET:
@@ -1123,6 +1125,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_arange(op);
         case GGML_OP_FILL:
             return ggml_allspark_supports_fill(op);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_supports_lightning_indexer(op);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_supports_ssm_conv(op);
         case GGML_OP_SET:
