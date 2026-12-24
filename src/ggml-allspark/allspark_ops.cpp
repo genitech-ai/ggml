@@ -4007,8 +4007,12 @@ static bool ggml_allspark_single_op(ggml_backend_allspark_context & ctx, ggml_te
     const auto * src = dst->src[0];
     const size_t element_size = ggml_type_size(dst->type);
     const size_t bytes = ggml_nelements(dst) * element_size;
+    size_t source_span = 0, output_span = 0;
+    if (direct_if_disjoint && (!ggml_allspark_nbytes(src, source_span) || !ggml_allspark_nbytes(dst, output_span))) {
+        return false;
+    }
     const bool direct = direct_if_disjoint && ggml_is_contiguous(dst) &&
-        !ggml_allspark_ranges_overlap(src->data, ggml_nbytes(src), dst->data, ggml_nbytes(dst));
+        !ggml_allspark_ranges_overlap(src->data, source_span, dst->data, output_span);
     ggml_allspark_pool_alloc temporary(ctx);
     if (!direct && !temporary.alloc(bytes, GGML_ALLSPARK_ALIGNMENT)) return false;
     ggml_allspark_tensor_layout input, output;
@@ -4062,7 +4066,7 @@ static bool ggml_allspark_single_op(ggml_backend_allspark_context & ctx, ggml_te
  */
 bool ggml_allspark_sum_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SumOp>(
-        ctx, dst, allspark::aclib::SumAttrs(int64_t(-1), true));
+        ctx, dst, allspark::aclib::SumAttrs(int64_t(-1), true), true);
 }
 
 /**
@@ -4118,28 +4122,47 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
         const auto * src = dst->src[0];
         if (dst->data == src->data && ggml_are_same_stride(dst, src)) return true;
         ggml_allspark_tensor_layout input, output;
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        int64_t dense_stride = row_bytes;
+        std::array<int64_t, GGML_MAX_DIMS> dense{};
+        dense[0] = 1;
+        for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+            dense[axis] = dense_stride;
+            dense_stride *= dst->ne[axis];
+        }
         for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
             input.append(axis == 0 ? ggml_row_size(src->type, src->ne[0]) : src->ne[axis], axis == 0 ? 1 : src->nb[axis]);
-            output.append(axis == 0 ? ggml_row_size(dst->type, dst->ne[0]) : dst->ne[axis], axis == 0 ? 1 : dst->nb[axis]);
+            output.append(axis == 0 ? row_bytes : dst->ne[axis], dense[axis]);
         }
         size_t source_span = 0, output_span = 0;
         if (!ggml_allspark_nbytes(src, source_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
-        const bool overlap = ggml_allspark_ranges_overlap(src->data, source_span, dst->data, output_span);
+        const bool staged = !ggml_is_contiguous(dst) || ggml_allspark_ranges_overlap(src->data, source_span, dst->data, output_span);
         ggml_allspark_pool_alloc temporary(ctx);
-        if (overlap && !temporary.alloc(output_span, GGML_ALLSPARK_ALIGNMENT)) return false;
+        if (staged && !temporary.alloc(dense_stride, GGML_ALLSPARK_ALIGNMENT)) return false;
         auto pending = std::make_unique<ggml_allspark_inflight_op>();
         pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kUint8, src->data, input)};
-        pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kUint8, overlap ? temporary.data() : dst->data, output)};
+        pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kUint8, staged ? temporary.data() : dst->data, output)};
         pending->op = std::make_unique<allspark::aclib::CopyOp>(pending->inputs, pending->outputs, allspark::aclib::CopyAttrs{}, ctx.aclib);
         temporary.defer_release();
         if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
-        if (overlap && !ggml_allspark_check(ctx.memcpy_async(dst->data, temporary.data(), output_span,
-                rtMemcpyDeviceToDevice, ctx.stream), "dup output copyback", ctx.device)) return false;
+        if (staged) {
+            for (int64_t i3 = 0; i3 < dst->ne[3]; ++i3) {
+                for (int64_t i2 = 0; i2 < dst->ne[2]; ++i2) {
+                    for (int64_t i1 = 0; i1 < dst->ne[1]; ++i1) {
+                        const size_t target = i1 * dst->nb[1] + i2 * dst->nb[2] + i3 * dst->nb[3];
+                        const size_t source = i1 * dense[1] + i2 * dense[2] + i3 * dense[3];
+                        if (!ggml_allspark_check(ctx.memcpy_async((char *) dst->data + target,
+                                (char *) temporary.data() + source, row_bytes,
+                                rtMemcpyDeviceToDevice, ctx.stream), "dup output copyback", ctx.device)) return false;
+                    }
+                }
+            }
+        }
         temporary.allow_release();
         return true;
     }
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::ContiguousOp>(
-        ctx, dst, allspark::aclib::ContiguousAttrs{});
+        ctx, dst, allspark::aclib::ContiguousAttrs{}, true);
 }
 
 /**
@@ -4150,7 +4173,7 @@ bool ggml_allspark_dup(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
  */
 bool ggml_allspark_sqrt(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::SqrtOp>(
-        ctx, dst, allspark::aclib::SqrtAttrs{});
+        ctx, dst, allspark::aclib::SqrtAttrs{}, true);
 }
 
 /**
@@ -4279,7 +4302,7 @@ bool ggml_allspark_norm(ggml_backend_allspark_context & ctx, ggml_tensor * dst) 
     float eps;
     memcpy(&eps, dst->op_params, sizeof(eps));
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::LayerNormOp>(
-        ctx, dst, allspark::aclib::LayerNormAttrs({dst->ne[0]}, eps, false, false));
+        ctx, dst, allspark::aclib::LayerNormAttrs({dst->ne[0]}, eps, false, false), true);
 }
 
 /**
@@ -4292,7 +4315,7 @@ bool ggml_allspark_rms_norm(ggml_backend_allspark_context & ctx, ggml_tensor * d
     float eps;
     memcpy(&eps, dst->op_params, sizeof(eps));
     return ggml_allspark_supports_single(dst) && ggml_allspark_single_op<allspark::aclib::RmsNormOp>(
-        ctx, dst, allspark::aclib::RmsNormAttrs({dst->ne[0]}, eps));
+        ctx, dst, allspark::aclib::RmsNormAttrs({dst->ne[0]}, eps), true);
 }
 
 /**
