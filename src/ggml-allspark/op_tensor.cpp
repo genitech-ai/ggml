@@ -292,7 +292,7 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
     plan.bytes = ggml_type_size(dst->type);
     plan.overlap = src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
     plan.clamp = !plan.raw && dst->type == GGML_TYPE_F8_E4M3;
-    plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
+    plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
     if (plan.raw) {
         return true;
     }
@@ -396,7 +396,7 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        const bool check_overlap = tensor->op == GGML_OP_ADD || (div && i == 2);
+        const bool check_overlap = tensor->op == GGML_OP_ADD || ((div || tensor->op == GGML_OP_MUL) && i == 2);
         if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], check_overlap)) {
             return false;
         }
