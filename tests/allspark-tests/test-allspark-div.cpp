@@ -2,8 +2,8 @@
 
 #include <array>
 
-using allspark::aclib::DivOp;
 using allspark::aclib::DivTrueOp;
+using allspark::aclib::DivTrueOp_;
 
 enum class layout { dense, strided_rhs, padded, inplace, padded_inplace, alias_rhs, partial };
 
@@ -33,12 +33,12 @@ static bool test_div(const test_backends & backends, ggml_type type) {
     const std::vector<float> a = { 1, 1, -1, -1, 0, -0.f, inf, nan, 1, 1, -1, 3, 2, -7 };
     const std::vector<float> b = { 0, -0.f, 0, -0.f, 0, -0.f, inf, 1, nan, inf, inf, 2, 3, 5 };
     if (!run_div<DivTrueOp>(backends, "DivTrue dense", type, ne, ne, a, b) ||
-        !run_div<DivOp>(backends, "Div strided divisor", type, ne, ne, a, b, layout::strided_rhs) ||
-        !run_div<DivOp>(backends, "Div padded dividend", type, ne, ne, a, b, layout::padded) ||
-        !run_div<DivOp>(backends, "Div inplace", type, ne, ne, a, b, layout::inplace) ||
-        !run_div<DivOp>(backends, "Div padded inplace", type, ne, ne, a, b, layout::padded_inplace) ||
-        !run_div<DivOp>(backends, "Div alias divisor", type, ne, ne, a, b, layout::alias_rhs) ||
-        !run_div<DivOp>(backends, "Div partial overlap", type, ne, ne, a, b, layout::partial)) {
+        !run_div<DivTrueOp>(backends, "Div strided divisor", type, ne, ne, a, b, layout::strided_rhs) ||
+        !run_div<DivTrueOp>(backends, "Div padded dividend", type, ne, ne, a, b, layout::padded) ||
+        !run_div<DivTrueOp_>(backends, "Div inplace", type, ne, ne, a, b, layout::inplace) ||
+        !run_div<DivTrueOp_>(backends, "Div padded inplace", type, ne, ne, a, b, layout::padded_inplace) ||
+        !run_div<DivTrueOp>(backends, "Div alias divisor", type, ne, ne, a, b, layout::alias_rhs) ||
+        !run_div<DivTrueOp>(backends, "Div partial overlap", type, ne, ne, a, b, layout::partial)) {
         return false;
     }
     for (int width : { 1, 128 }) {
@@ -47,13 +47,13 @@ static bool test_div(const test_backends & backends, ggml_type type) {
             return false;
         }
     }
-    if (!run_div<DivOp>(backends, "Div repeat", type, { 6, 1, 1, 1 }, { 2, 1, 1, 1 },
+    if (!run_div<DivTrueOp>(backends, "Div repeat", type, { 6, 1, 1, 1 }, { 2, 1, 1, 1 },
                         { 10, 20, 30, 40, 50, 60 }, { 2, 5 }) ||
-        !run_div<DivOp>(backends, "Div repeat 4D", type, { 64, 8, 4, 2 }, { 16, 1, 2, 1 },
+        !run_div<DivTrueOp>(backends, "Div repeat 4D", type, { 64, 8, 4, 2 }, { 16, 1, 2, 1 },
                         { 1, 2, 3, 4, 5 }, { 2, -3, 7, 11, 5 })) {
         return false;
     }
-    return type == GGML_TYPE_F32 || run_div<DivOp>(backends, "Div mixed", type, ne, ne,
+    return type == GGML_TYPE_F32 || run_div<DivTrueOp>(backends, "Div mixed", type, ne, ne,
         { 1, 0.6f, -1 }, { 1.0034f, 0.9998f, 0.7f, 0.6f, 1.1f }, layout::dense, GGML_TYPE_F32);
 }
 
