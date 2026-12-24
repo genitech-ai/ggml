@@ -253,6 +253,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
                     return ggml_allspark_gelu_erf(ctx, dst);
                 case GGML_UNARY_OP_FLOOR:
                     return ggml_allspark_floor(ctx, dst);
+                case GGML_UNARY_OP_ROUND:
+                    return ggml_allspark_round(ctx, dst);
                 case GGML_UNARY_OP_EXP:
                     return ggml_allspark_exp(ctx, dst);
                 case GGML_UNARY_OP_RELU:
@@ -1138,8 +1140,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_mul_mat(op);
         case GGML_OP_CPY:
             return ggml_allspark_supports_cpy(op);
-        case GGML_OP_ADD:
-            return true;
+        case GGML_OP_ADD: {
+            ggml_allspark_binary_plan plan;
+            return ggml_allspark_prepare_binary(op, plan);
+        }
 
         case GGML_OP_SCALE:
             return ggml_allspark_supports_scale(op);
@@ -1189,6 +1193,12 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_HARDSWISH:
                     return ggml_allspark_supports_cos(op);
+                case GGML_UNARY_OP_ROUND: {
+                    size_t span;
+                    return ggml_allspark_supports_cos(op) && op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                           (!op->view_src || ggml_are_same_stride(op, op->src[0])) &&
+                           ggml_allspark_storage_layout(op->src[0], op->view_src != nullptr, span);
+                }
                 case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_CEIL:
