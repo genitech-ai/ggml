@@ -124,6 +124,12 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_ADD_ID:
+            return ggml_allspark_add_id(ctx, dst);
+        case GGML_OP_DSV4_HC_PRE:
+            return ggml_allspark_dsv4_hc_pre(ctx, dst);
+        case GGML_OP_DSV4_HC_POST:
+            return ggml_allspark_dsv4_hc_post(ctx, dst);
         case GGML_OP_ACC:
             return ggml_allspark_acc(ctx, dst);
         case GGML_OP_OUT_PROD:
@@ -241,6 +247,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_GELU_QUICK:
+                    return ggml_allspark_gelu_quick(ctx, dst);
                 case GGML_UNARY_OP_STEP:
                     return ggml_allspark_step(ctx, dst);
                 case GGML_UNARY_OP_ABS:
@@ -1105,6 +1113,12 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_ADD_ID:
+            return ggml_allspark_supports_add_id(op);
+        case GGML_OP_DSV4_HC_PRE:
+            return ggml_allspark_supports_dsv4_hc_pre(op);
+        case GGML_OP_DSV4_HC_POST:
+            return ggml_allspark_supports_dsv4_hc_post(op);
         case GGML_OP_ACC:
             return ggml_allspark_supports_acc(op);
         case GGML_OP_OUT_PROD:
@@ -1214,6 +1228,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_GELU_QUICK:
+                    return ggml_allspark_supports_gelu_quick(op);
                 case GGML_UNARY_OP_SIGMOID:
                 case GGML_UNARY_OP_SILU:
                 case GGML_UNARY_OP_SOFTPLUS:
