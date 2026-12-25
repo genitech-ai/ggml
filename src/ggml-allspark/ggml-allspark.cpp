@@ -124,6 +124,14 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
  */
 static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     switch (dst->op) {
+        case GGML_OP_ADD_ID:
+            return ggml_allspark_add_id(ctx, dst);
+        case GGML_OP_IM2COL:
+            return ggml_allspark_im2col(ctx, dst);
+        case GGML_OP_DSV4_HC_PRE:
+            return ggml_allspark_dsv4_hc_pre(ctx, dst);
+        case GGML_OP_DSV4_HC_POST:
+            return ggml_allspark_dsv4_hc_post(ctx, dst);
         case GGML_OP_ACC:
             return ggml_allspark_acc(ctx, dst);
         case GGML_OP_OUT_PROD:
@@ -1097,6 +1105,14 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
     }
 
     switch (op->op) {
+        case GGML_OP_ADD_ID:
+            return ggml_allspark_supports_add_id(op);
+        case GGML_OP_IM2COL:
+            return ggml_allspark_supports_im2col(op);
+        case GGML_OP_DSV4_HC_PRE:
+            return ggml_allspark_supports_dsv4_hc_pre(op);
+        case GGML_OP_DSV4_HC_POST:
+            return ggml_allspark_supports_dsv4_hc_post(op);
         case GGML_OP_ACC:
             return ggml_allspark_supports_acc(op);
         case GGML_OP_OUT_PROD:
