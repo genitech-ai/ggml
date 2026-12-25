@@ -146,6 +146,41 @@ bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor *
  */
 bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
+/** @brief Checks elementwise inputs for row-wise ACLIB submission.
+ * @param dst The node and its one or two inputs.
+ * @param input_divisor Ratio between input and output row widths.
+ * @return True if its type, shape and row strides are representable.
+ */
+bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t input_divisor);
+
+/** @brief Submits ReGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits erf GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/** @brief Submits quick GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
 /** @brief Checks STEP metadata for representable nonempty floating tensors.
  * @param dst The unary node and source.
  * @return True if descriptors can be submitted.

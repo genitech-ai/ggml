@@ -865,6 +865,107 @@ bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor
     return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{ggml_get_op_params_f32(dst, 3), "swiglu"}, false);
 }
 
+/** @brief Checks elementwise inputs for row-wise ACLIB submission.
+ * @param dst The node and its one or two inputs.
+ * @param input_divisor Ratio between input and output row widths.
+ * @return True if its type, shape and row strides are representable.
+ */
+bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t input_divisor) {
+    if (!dst || !dst->src[0] || dst->src[2] || input_divisor <= 0 || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_is_contiguous(dst)) return false;
+    const auto * input = dst->src[0];
+    const auto * other = dst->src[1];
+    const size_t unit = ggml_type_size(dst->type);
+    if ((input->ne[0] != 1 && input->nb[0] != unit) || input->nb[1] % unit || input->nb[1] / unit > INT64_MAX ||
+        dst->ne[0] <= 0 || dst->ne[0] != input->ne[0] / input_divisor) return false;
+    if (other && (other->type != input->type || !ggml_are_same_shape(input, other) ||
+        (other->ne[0] != 1 && other->nb[0] != unit) || other->nb[1] % unit || other->nb[1] / unit > INT64_MAX)) return false;
+    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != input->ne[axis]) return false;
+    }
+    return true;
+}
+
+/** @brief Submits elementwise row slices with an ACLIB operator and attributes.
+ * Inputs and output remain owned by the backend until stream completion.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported elementwise node.
+ * @param attrs Attributes for the selected ACLIB operator.
+ * @return True if every slice was submitted.
+ */
+template <typename Op, typename Attrs>
+static bool ggml_allspark_submit_elementwise_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    const auto * input = dst->src[0];
+    const auto * other = dst->src[1];
+    const size_t unit = ggml_type_size(dst->type);
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    const bool single_row = input->nb[1] / unit < size_t(input->ne[0]) ||
+        (other && other->nb[1] / unit < size_t(other->ne[0]));
+    for (int64_t index3 = 0; index3 < input->ne[3]; ++index3) {
+        for (int64_t index2 = 0; index2 < input->ne[2]; ++index2) {
+            for (int64_t index1 = 0; index1 < input->ne[1]; index1 += single_row ? 1 : input->ne[1]) {
+                const int64_t rows = single_row ? 1 : input->ne[1];
+                ggml_allspark_tensor_layout input_layout, output_layout, other_layout;
+                input_layout.append(rows, rows == 1 ? input->ne[0] : input->nb[1] / unit);
+                input_layout.append(input->ne[0], 1);
+                output_layout.append(rows, rows == 1 ? dst->ne[0] : dst->nb[1] / unit);
+                output_layout.append(dst->ne[0], 1);
+                auto * input_data = static_cast<char *>(input->data) + index1 * input->nb[1] + index2 * input->nb[2] + index3 * input->nb[3];
+                auto * output_data = static_cast<char *>(dst->data) + index1 * dst->nb[1] + index2 * dst->nb[2] + index3 * dst->nb[3];
+                auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, input_data, input_layout)};
+                if (other) {
+                    other_layout.append(rows, rows == 1 ? other->ne[0] : other->nb[1] / unit);
+                    other_layout.append(other->ne[0], 1);
+                    auto * other_data = static_cast<char *>(other->data) + index1 * other->nb[1] + index2 * other->nb[2] + index3 * other->nb[3];
+                    pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(dtype, other_data, other_layout));
+                }
+                pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, output_data, output_layout)};
+                pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** @brief Submits ReGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::RegluOp>(ctx, dst, allspark::aclib::RegluAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
+/** @brief Submits GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluOp>(ctx, dst, allspark::aclib::GegluAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
+/** @brief Submits erf GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluErfOp>(ctx, dst, allspark::aclib::GegluErfAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
+/** @brief Submits quick GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluQuickOp>(ctx, dst, allspark::aclib::GegluQuickAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
 /**
  * @brief Checks a TOP_K node for the release-note contract.
  * @param dst The index output and F32 input.
