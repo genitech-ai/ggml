@@ -3,6 +3,21 @@
 #include "common.h"
 
 /**
+ * @brief Checks XIELU metadata and recoverable raw attributes.
+ * @param dst XIELU output and input metadata.
+ * @return True when the node can be submitted.
+ */
+bool ggml_allspark_supports_xielu(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues XIELU with conversion and bounded tiles as needed.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported XIELU output and input.
+ * @return True if all work was submitted.
+ */
+bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.
@@ -286,14 +301,14 @@ bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
 bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks floating-point dot types, batch ratios and matrix layouts.
+ * @brief Checks floating-point, Q8_0 x Q8_0 and Q8_0 or IQ4_NL x F32 products.
  * @param dst Matrix multiplication node.
  * @return True for supported matrix pairs with a contiguous F32 result.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues batched Mm with stream-local operand conversion.
+ * @brief Enqueues batched F32 Mm with stream-local conversion of quantized or floating operands.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported matrix multiplication node.
  * @return True if every batch was submitted.
@@ -303,7 +318,7 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Checks logical copies, scalar casts and Q4_0/Q8_0 decoding.
  * @param dst Copy node and source tensor.
- * @return True for representable nonempty copies.
+ * @return True for supported copies, including empty views.
  */
 bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 
@@ -380,7 +395,7 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
  * @brief Checks GET_ROWS metadata without requiring allocated device buffers.
  *
  * @param dst A dense I32 result for I32 tables, or F32 for F32, F16, BF16,
- * F8_E4M3, Q4_0 and Q8_0 tables. Indices must be I32.
+ * F8_E4M3, Q4_0, Q4_1 and Q8_0 tables. Indices must be I32.
  * @return True if the table, indices and result have compatible layouts.
  */
 bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
@@ -392,7 +407,8 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
  * @param dst Supported node with a result separate from both inputs.
  * @return True if all operations were submitted successfully.
  *
- * @note Row indices may repeat and must be in [0, src0->ne[1]).
+ * @note Q4_0 and Q8_0 decode only the selected rows. Indices may repeat
+ * and must be in [0, src0->ne[1]).
  */
 bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 

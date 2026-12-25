@@ -215,10 +215,52 @@ static bool check_support(ggml_backend_t device) {
     return ok && !ggml_backend_supports_op(device, result);
 }
 
+/**
+ * @brief Schedules zero-row state updates on a preallocated device cache.
+ * @param device AllSpark backend owning the cache.
+ * @param cpu Fallback backend in the scheduler.
+ * @return True if the empty operations leave the entire cache unchanged.
+ */
+static bool check_empty_state(ggml_backend_t device, ggml_backend_t cpu) {
+    constexpr int64_t width = 30720;
+    ggml_context_ptr storage(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * state = ggml_new_tensor_2d(storage.get(), GGML_TYPE_F32, width, 1);
+    auto * ids = ggml_new_tensor_1d(storage.get(), GGML_TYPE_I32, 1);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(storage.get(), device));
+    if (!buffer) return false;
+    std::vector<float> before(width, 3.5f), after(width);
+    ggml_backend_tensor_set(state, before.data(), 0, ggml_nbytes(state));
+
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * fill = ggml_fill_inplace(ctx.get(), ggml_view_1d(ctx.get(), state, 0, 0), 0.0f);
+    auto * rows = ggml_get_rows(ctx.get(), state, ggml_view_1d(ctx.get(), ids, 0, 0));
+    auto * tail = ggml_view_2d(ctx.get(), state, width, 0, state->nb[1], ggml_nbytes(state));
+    auto * copy = ggml_cpy(ctx.get(), rows, tail);
+    auto * graph = ggml_new_graph(ctx.get());
+    for (auto * node : { fill, rows, copy }) {
+        if (!ggml_is_empty(node) || !ggml_backend_supports_op(device, node)) return false;
+        ggml_build_forward_expand(graph, node);
+    }
+    ggml_tensor invalid = *copy;
+    invalid.src[0] = state;
+    if (ggml_backend_supports_op(device, &invalid)) return false;
+
+    ggml_backend_t backends[] = { device, cpu };
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, nullptr, 2, GGML_DEFAULT_GRAPH_SIZE, false, false));
+    if (!ggml_backend_sched_alloc_graph(sched.get(), graph) ||
+        ggml_backend_sched_get_tensor_backend(sched.get(), rows) != device ||
+        ggml_backend_sched_get_tensor_backend(sched.get(), copy) != device ||
+        ggml_backend_sched_get_tensor_backend(sched.get(), fill) != device ||
+        ggml_backend_sched_graph_compute(sched.get(), graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(state, after.data(), 0, ggml_nbytes(state));
+    return before == after;
+}
+
 int main() {
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
-    if (!device || !cpu || !check_support(device.get()) || !check_view(device.get(), 0, false) ||
+    if (!device || !cpu || !check_empty_state(device.get(), cpu.get()) ||
+        !check_support(device.get()) || !check_view(device.get(), 0, false) ||
         !check_view(device.get(), 3, false) || !check_view(device.get(), 0, true) || !check_strided_cast(device.get())) {
         std::fprintf(stderr, "CPY support, overlap or padding check failed\n");
         return 1;
@@ -239,6 +281,6 @@ int main() {
             }
         }
     }
-    std::printf("CPY: scalar casts, aliases, padded views and block copies passed\n");
+    std::printf("CPY: empty state graph, scalar casts, aliases, padded views and block copies passed\n");
     return 0;
 }

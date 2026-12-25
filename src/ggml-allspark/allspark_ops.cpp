@@ -1,5 +1,9 @@
 #include "allspark_ops.h"
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -1955,6 +1959,11 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst) {
         return false;
     }
 
+    // An empty selection has no indices to validate or rows to read.
+    if (ggml_is_empty(dst)) {
+        return ggml_is_empty(indices) || ggml_is_empty(table);
+    }
+
     size_t table_bytes, index_bytes, output_bytes;
     if (!ggml_allspark_nbytes(table, table_bytes) || !table_bytes || table_bytes > INT64_MAX ||
         !ggml_allspark_nbytes(indices, index_bytes) || !index_bytes || index_bytes > INT64_MAX ||
@@ -2004,6 +2013,167 @@ static bool ggml_allspark_cast(ggml_backend_allspark_context & ctx, const ggml_t
     cast->outputs = { output };
     cast->op = std::make_unique<CastOp>(cast->inputs, cast->outputs, CastAttrs{}, ctx.aclib);
     return ggml_allspark_submit_aclib(ctx, dst, std::move(cast));
+}
+
+/**
+ * @brief Recovers an attribute whose F32 softplus reproduces a stored value.
+ * @param value Stored transformed value.
+ * @param bias Bias added after softplus in ggml.
+ * @param raw Recovered raw attribute on success.
+ * @return True only when the F32 forward transform matches exactly.
+ */
+static bool ggml_allspark_inverse_softplus(float value, float bias, float & raw) {
+    if (std::isnan(value)) {
+        raw = std::numeric_limits<float>::quiet_NaN();
+        return true;
+    }
+    if (std::isinf(bias)) {
+        raw = 0.0f;
+        return value == bias;
+    }
+    if (std::isnan(bias)) return false;
+    if (value == std::numeric_limits<float>::infinity()) {
+        raw = value;
+        return true;
+    }
+    const float target = value - bias;
+    if (target == 0.0f && value == bias) {
+        raw = -std::numeric_limits<float>::infinity();
+        return true;
+    }
+    if (!std::isfinite(value) || !(target > 0.0f)) return false;
+    const float center = target > 20.0f ? target : std::log(std::expm1(target));
+    if (!std::isfinite(center)) return false;
+    float low = center;
+    float high = center;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        for (float candidate : { low, high }) {
+            const float transformed = candidate > 20.0f ? candidate : std::log1p(std::exp(candidate));
+            if (bias + transformed == value) {
+                raw = candidate;
+                return true;
+            }
+        }
+        low = std::nextafter(low, -std::numeric_limits<float>::infinity());
+        high = std::nextafter(high, std::numeric_limits<float>::infinity());
+    }
+    return false;
+}
+
+/**
+ * @brief Checks XIELU metadata and recoverable raw attributes.
+ * @param dst XIELU output and input metadata.
+ * @return True when the node can be submitted.
+ */
+bool ggml_allspark_supports_xielu(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->view_src) return false;
+    const ggml_tensor * src = dst->src[0];
+    if ((dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(dst)) return false;
+    const size_t unit = ggml_type_size(src->type);
+    if (src->nb[0] != unit) return false;
+    size_t input_span = 0;
+    size_t output_span = 0;
+    if (!ggml_allspark_nbytes(src, input_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] < 0 || src->nb[axis] % unit || src->nb[axis] / unit > INT64_MAX) return false;
+    }
+    if (ggml_is_empty(dst)) return true;
+    float alpha_n, alpha_p;
+    return ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 1), ggml_get_op_params_f32(dst, 3), alpha_n) &&
+        ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 2), 0.0f, alpha_p);
+}
+
+/**
+ * @brief Enqueues XIELU with conversion and bounded tiles as needed.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported XIELU output and input.
+ * @return True if all work was submitted.
+ */
+bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_xielu(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    using namespace allspark::aclib;
+    const ggml_tensor * src = dst->src[0];
+    float alpha_n, alpha_p;
+    if (!ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 1), ggml_get_op_params_f32(dst, 3), alpha_n) ||
+        !ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 2), 0.0f, alpha_p)) return false;
+    const XieluAttrs attrs(alpha_n, alpha_p, ggml_get_op_params_f32(dst, 3), ggml_get_op_params_f32(dst, 4));
+    const bool bf16 = src->type == GGML_TYPE_BF16;
+    const bool convert = bf16 || !ggml_is_contiguous(src);
+    const size_t unit = ggml_type_size(src->type);
+    size_t input_span = 0;
+    size_t output_span = 0;
+    if (!ggml_allspark_nbytes(src, input_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    const size_t count = output_span / unit;
+    if (input_span <= INT32_MAX && output_span <= INT32_MAX && count <= INT32_MAX / sizeof(float)) {
+        const int rank = ggml_n_dims(src);
+        auto input = ggml_allspark_bind_ranked(src, rank);
+        auto output = ggml_allspark_bind_ranked(dst, rank);
+        auto compute_input = input;
+        auto compute_output = output;
+        ggml_allspark_pool_alloc temporary(ctx);
+        const size_t compute_unit = bf16 ? sizeof(float) : unit;
+        if (convert && !temporary.alloc(count * compute_unit * (bf16 ? 2 : 1), GGML_ALLSPARK_ALIGNMENT)) return false;
+        if (convert) {
+            temporary.defer_release();
+            ggml_allspark_tensor_layout dense;
+            for (int axis = rank - 1; axis >= 0; --axis) dense.append(dst->ne[axis], dst->nb[axis] / unit);
+            const auto dtype = bf16 ? DataType::kFloat32 : ggml_allspark_dtype(src->type);
+            compute_input = ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), dense);
+            if (!ggml_allspark_cast(ctx, dst, input, compute_input)) return false;
+            if (bf16) {
+                compute_output = ggml_allspark_bind_aclib_tensor(dtype,
+                        (char *) temporary.data() + count * sizeof(float), dense);
+            }
+        }
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = { compute_input };
+        pending->outputs = { compute_output };
+        pending->op = std::make_unique<XieluOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+        if (bf16 && !ggml_allspark_cast(ctx, dst, compute_output, output)) return false;
+        if (convert) temporary.allow_release();
+        return true;
+    }
+    const size_t tile = std::min<size_t>((size_t) src->ne[0], 1024 * 1024);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (convert && !temporary.alloc(tile * (bf16 ? 2 * sizeof(float) : unit), GGML_ALLSPARK_ALIGNMENT)) return false;
+    if (convert) temporary.defer_release();
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < src->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < src->ne[0]; i0 += tile) {
+                    const size_t count = std::min<size_t>(tile, (size_t) (src->ne[0] - i0));
+                    ggml_allspark_tensor_layout layout;
+                    layout.append(count, 1);
+                    const size_t src_offset = i3 * src->nb[3] + i2 * src->nb[2] + i1 * src->nb[1] + i0 * unit;
+                    const size_t dst_offset = i3 * dst->nb[3] + i2 * dst->nb[2] + i1 * dst->nb[1] + i0 * unit;
+                    auto input = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(src->type), (char *) src->data + src_offset, layout);
+                    auto output = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(dst->type), (char *) dst->data + dst_offset, layout);
+                    auto compute_input = input;
+                    auto compute_output = output;
+                    if (convert) {
+                        const auto dtype = bf16 ? DataType::kFloat32 : ggml_allspark_dtype(src->type);
+                        compute_input = ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), layout);
+                        if (!ggml_allspark_cast(ctx, dst, input, compute_input)) return false;
+                    }
+                    if (bf16) {
+                        compute_output = ggml_allspark_bind_aclib_tensor(DataType::kFloat32,
+                                (char *) temporary.data() + tile * sizeof(float), layout);
+                    }
+                    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                    pending->inputs = { compute_input };
+                    pending->outputs = { compute_output };
+                    pending->op = std::make_unique<XieluOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+                    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+                    if (bf16 && !ggml_allspark_cast(ctx, dst, compute_output, output)) return false;
+                }
+            }
+        }
+    }
+    if (convert) temporary.allow_release();
+    return true;
 }
 
 /**
@@ -2381,7 +2551,7 @@ static bool ggml_allspark_decode_blocks(ggml_backend_allspark_context & ctx, con
 }
 
 static bool ggml_allspark_decode_range(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        float * output, int64_t first, int64_t total);
+        float * output, int64_t first, int64_t total, char * packed = nullptr);
 
 // IndexSelect requires valid indices. Check all batches before submitting any writes.
 static bool ggml_allspark_valid_row_indices(ggml_backend_allspark_context & ctx, const ggml_tensor * ids, int64_t rows) {
@@ -2412,8 +2582,8 @@ static bool ggml_allspark_valid_row_indices(ggml_backend_allspark_context & ctx,
 /**
  * @brief Selects rows along ACLIB axis zero for each pair of batch indices.
  *
- * F8 and block types need conversion before selection. F16 and BF16 only
- * need conversion of the selected rows. Batches reuse scratch on one stream.
+ * Select packed Q4_0 and Q8_0 rows before decoding. F8 and Q4_1 still
+ * convert before selection. Batches reuse scratch on one stream.
  *
  * @param ctx The backend context owning the stream and temporary pool.
  * @param dst The GET_ROWS node with allocated device storage.
@@ -2425,6 +2595,7 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
     if (!ggml_allspark_supports_get_rows(dst)) {
         return false;
     }
+    if (ggml_is_empty(dst)) return true;
     const auto * table = dst->src[0];
     const auto * indices = dst->src[1];
     const ggml_tensor * tensors[] = { table, indices, dst };
@@ -2441,31 +2612,26 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
     }
     const int64_t selected = indices->ne[0];
     const size_t element_size = ggml_type_size(table->type);
-    const bool quantized = ggml_is_quantized(table->type);
-    const bool convert_input = quantized || table->type == GGML_TYPE_F8_E4M3;
+    const bool packed = table->type == GGML_TYPE_Q4_0 || table->type == GGML_TYPE_Q8_0;
+    const bool convert_input = table->type == GGML_TYPE_Q4_1 || table->type == GGML_TYPE_F8_E4M3;
     const bool convert_output = table->type == GGML_TYPE_F16 || table->type == GGML_TYPE_BF16;
-    const auto dtype = convert_input ? DataType::kFloat32 : ggml_allspark_dtype(table->type);
+    // IndexSelect copies opaque 16-bit lanes, including the block scales, without casting.
+    const auto dtype = packed ? DataType::kFloat16 :
+                       convert_input ? DataType::kFloat32 : ggml_allspark_dtype(table->type);
+    const size_t row_bytes = ggml_row_size(table->type, width);
+    const int64_t columns = packed ? row_bytes / sizeof(ggml_fp16_t) : width;
+    const size_t unit = packed ? sizeof(ggml_fp16_t) : element_size;
 
     ggml_allspark_tensor_layout input_layout, index_layout, output_layout;
     index_layout.append(selected, indices->nb[0] / sizeof(int32_t));
-    input_layout.append(rows, convert_input ? width : table->nb[1] / element_size);
-    output_layout.append(selected, width);
-    if (table->type == GGML_TYPE_Q4_0) {
-        // Dequantize interleaves low and high nibbles. ggml stores the low half first.
-        input_layout.append(width / 32, 32);
-        input_layout.append(2, 1);
-        input_layout.append(16, 2);
-        output_layout.append(width / 32, 32);
-        output_layout.append(2, 16);
-        output_layout.append(16, 1);
-    } else {
-        input_layout.append(width, convert_input ? 1 : table->nb[0] / element_size);
-        output_layout.append(width, 1);
-    }
+    input_layout.append(rows, convert_input ? width : table->nb[1] / unit);
+    input_layout.append(columns, packed || convert_input ? 1 : table->nb[0] / unit);
+    output_layout.append(selected, columns);
+    output_layout.append(columns, 1);
 
     ggml_allspark_pool_alloc scratch(ctx);
     if ((convert_input && !scratch.alloc(rows * width * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) ||
-        (convert_output && !scratch.alloc(selected * width * element_size, GGML_ALLSPARK_ALIGNMENT))) {
+        ((packed || convert_output) && !scratch.alloc(selected * row_bytes, GGML_ALLSPARK_ALIGNMENT))) {
         return false;
     }
     scratch.defer_release();
@@ -2481,10 +2647,6 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
                 if (!ggml_allspark_decode_range(ctx, dst, (float *) scratch.data(), first, blocks)) {
                     return false;
                 }
-            } else if (quantized) {
-                if (!ggml_allspark_decode_blocks(ctx, dst, data, scratch.data(), width / 32, rows)) {
-                    return false;
-                }
             } else if (table->type == GGML_TYPE_F8_E4M3) {
                 ggml_allspark_tensor_layout layout;
                 layout.append(rows, table->nb[1]);
@@ -2495,7 +2657,7 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
                 }
             }
 
-            auto result = ggml_allspark_bind_aclib_tensor(dtype, convert_output ? scratch.data() : output, output_layout);
+            auto result = ggml_allspark_bind_aclib_tensor(dtype, (packed || convert_output) ? scratch.data() : output, output_layout);
             auto select = std::make_unique<ggml_allspark_inflight_op>();
             select->inputs = { input, ggml_allspark_bind_aclib_tensor(DataType::kInt32, ids, index_layout) };
             select->outputs = { result };
@@ -2504,7 +2666,12 @@ bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * d
             if (!ggml_allspark_submit_aclib(ctx, dst, std::move(select))) {
                 return false;
             }
-            if (convert_output) {
+            if (packed) {
+                if (!ggml_allspark_decode_range(ctx, dst, (float *) output, 0, selected * (width / 32),
+                        (char *) scratch.data())) {
+                    return false;
+                }
+            } else if (convert_output) {
                 auto converted = ggml_allspark_bind_aclib_tensor(DataType::kFloat32, output, output_layout);
                 if (!ggml_allspark_cast(ctx, dst, result, converted)) {
                     return false;
@@ -2597,10 +2764,11 @@ static bool ggml_allspark_restore_q4_1(ggml_backend_allspark_context & ctx, cons
  * @param output Dense F32 destination.
  * @param first First logical block to decode.
  * @param total Number of blocks to decode.
+ * @param packed Optional dense selection of blocks in destination row order.
  * @return True once all blocks have been submitted.
  */
 static bool ggml_allspark_decode_range(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
-        float * output, int64_t first, int64_t total) {
+        float * output, int64_t first, int64_t total, char * packed) {
     using namespace allspark::aclib;
     const auto * src = dst->src[0];
     const bool q4 = src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1;
@@ -2612,8 +2780,8 @@ static bool ggml_allspark_decode_range(ggml_backend_allspark_context & ctx, cons
     }
     scratch.defer_release();
     for (int64_t i = 0; i < total;) {
-        int64_t run;
-        char * data = ggml_allspark_copy_run(src, first + i, run);
+        int64_t run = total - i;
+        char * data = packed ? packed + i * src->nb[0] : ggml_allspark_copy_run(src, first + i, run);
         const int64_t blocks = std::min({ run, limit, total - i });
         float * out = output + i * 32;
         if (!ggml_allspark_batch_ready(ctx) ||
@@ -2719,9 +2887,9 @@ static bool ggml_allspark_cpy_dense(ggml_backend_allspark_context & ctx, const g
  */
 bool ggml_allspark_cpy(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     ggml_allspark_cpy_plan plan;
-    if (!ggml_allspark_prepare_cpy(dst, plan) || !dst->data || !dst->src[0]->data) {
-        return false;
-    }
+    if (!ggml_allspark_prepare_cpy(dst, plan)) return false;
+    if (ggml_is_empty(dst)) return true;
+    if (!dst->data || !dst->src[0]->data) return false;
     const auto * src = dst->src[0];
     if (plan.raw && src->data == dst->data && ggml_are_same_shape(src, dst) && ggml_are_same_stride(src, dst)) {
         return true;
@@ -2765,7 +2933,7 @@ bool ggml_allspark_cpy(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 /**
  * @brief Checks the same matrix plan used for execution.
  * @param dst Matrix product.
- * @return True for supported floating-point layouts and precisions.
+ * @return True for supported floating-point and block-quantized matrix pairs.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst) {
     ggml_allspark_mm_plan plan;
@@ -2886,6 +3054,105 @@ bool ggml_allspark_out_prod(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
+ * @brief Uploads the IQ4_NL codebook once per backend, indexed by packed byte.
+ * @param ctx Backend owning the device allocation until stream teardown.
+ * @return True when the table is ready for lookup.
+ */
+static bool ggml_allspark_init_iq4_nl_table(ggml_backend_allspark_context & ctx) {
+    if (ctx.iq4_nl_table) return true;
+    float pairs[256][2];
+    for (int i = 0; i < 256; ++i) {
+        pairs[i][0] = kvalues_iq4nl[i & 15];
+        pairs[i][1] = kvalues_iq4nl[i >> 4];
+    }
+    void * table = nullptr;
+    if (!ggml_allspark_check(rtMalloc(&table, sizeof(pairs)), "rtMalloc IQ4_NL table", ctx.device)) return false;
+    if (!ggml_allspark_check(rtMemcpy(table, pairs, sizeof(pairs), rtMemcpyHostToDevice), "rtMemcpy IQ4_NL table", ctx.device)) {
+        ggml_allspark_check(rtFree(table), "rtFree IQ4_NL table", ctx.device);
+        return false;
+    }
+    ctx.iq4_nl_table = table;
+    return true;
+}
+
+/**
+ * @brief Expands strided IQ4_NL blocks into dense F32 rows on the device.
+ * @param ctx Backend owning the stream and table.
+ * @param dst Product with IQ4_NL weights in src[0].
+ * @param data First block of the weight tile, including any view offset.
+ * @param output Dense tile reused by all matching activation batches.
+ * @param rows Number of weight rows in this tile.
+ * @return True if all lookup and scale operations were enqueued.
+ */
+static bool ggml_allspark_decode_iq4_nl(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        char * data, void * output, int64_t rows) {
+    using namespace allspark::aclib;
+    const auto * a = dst->src[0];
+    const int64_t groups = a->ne[0] / QK4_NL;
+    const int64_t blocks = rows * groups;
+    ggml_allspark_pool_alloc indices(ctx), pairs(ctx), scales(ctx);
+    if (!ggml_allspark_init_iq4_nl_table(ctx) ||
+        !indices.alloc(blocks * 16 * sizeof(int32_t), GGML_ALLSPARK_ALIGNMENT) ||
+        !pairs.alloc(blocks * 32 * sizeof(float), GGML_ALLSPARK_ALIGNMENT) ||
+        !scales.alloc(blocks * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) return false;
+
+    ggml_allspark_tensor_layout bytes, dense, table, ids, values, factors, scale, halves, broadcast, decoded;
+    bytes.append(rows, a->nb[1]);
+    bytes.append(groups, sizeof(block_iq4_nl));
+    bytes.append(16, 1);
+    dense.append(rows, groups * 16);
+    dense.append(groups, 16);
+    dense.append(16, 1);
+    indices.defer_release();
+    if (!ggml_allspark_cast(ctx, dst,
+            ggml_allspark_bind_aclib_tensor(DataType::kUint8, data + offsetof(block_iq4_nl, qs), bytes),
+            ggml_allspark_bind_aclib_tensor(DataType::kInt32, indices.data(), dense))) return false;
+
+    table.append(256, 2);
+    table.append(2, 1);
+    ids.append(blocks * 16, 1);
+    values.append(blocks * 16, 2);
+    values.append(2, 1);
+    auto lookup = std::make_unique<ggml_allspark_inflight_op>();
+    lookup->inputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, ctx.iq4_nl_table, table),
+                       ggml_allspark_bind_aclib_tensor(DataType::kInt32, indices.data(), ids) };
+    lookup->outputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, pairs.data(), values) };
+    lookup->op = std::make_unique<IndexSelectOp>(lookup->inputs, lookup->outputs, IndexSelectAttrs{0}, ctx.aclib);
+    pairs.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(lookup))) return false;
+
+    factors.append(rows, a->nb[1] / sizeof(ggml_fp16_t));
+    factors.append(groups, sizeof(block_iq4_nl) / sizeof(ggml_fp16_t));
+    scale.append(rows, groups);
+    scale.append(groups, 1);
+    scales.defer_release();
+    if (!ggml_allspark_cast(ctx, dst,
+            ggml_allspark_bind_aclib_tensor(DataType::kFloat16, data, factors),
+            ggml_allspark_bind_aclib_tensor(DataType::kFloat32, scales.data(), scale))) return false;
+
+    // Each block stores 16 low nibbles followed logically by 16 high nibbles.
+    halves.append(blocks, 32);
+    halves.append(2, 1);
+    halves.append(16, 2);
+    broadcast.append(blocks, 1);
+    broadcast.append(1, 1);
+    broadcast.append(1, 1);
+    decoded.append(blocks, 32);
+    decoded.append(2, 16);
+    decoded.append(16, 1);
+    auto mul = std::make_unique<ggml_allspark_inflight_op>();
+    mul->inputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, pairs.data(), halves),
+                    ggml_allspark_bind_aclib_tensor(DataType::kFloat32, scales.data(), broadcast) };
+    mul->outputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, output, decoded) };
+    mul->op = std::make_unique<MulOp>(mul->inputs, mul->outputs, MulAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(mul))) return false;
+    indices.allow_release();
+    pairs.allow_release();
+    scales.allow_release();
+    return true;
+}
+
+/**
  * @brief Reuses each expanded weight tile across its entire batch group.
  *
  * @param ctx Backend stream and pool.
@@ -2939,9 +3206,11 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
         for (int64_t m = 0; m < a->ne[1]; m += plan.tile_m) {
             const int64_t nm = std::min(plan.tile_m, a->ne[1] - m);
             char * wa = (char *) a->data + a3 * a->nb[3] + a2 * a->nb[2] + m * a->nb[1];
-            if (a->type == GGML_TYPE_Q8_0 ?
-                !ggml_allspark_decode_blocks(ctx, dst, wa, weight.data(), k / 32, nm) :
-                !ggml_allspark_mm_cast(ctx, dst, a, wa, nm, weight.data(), nullptr)) {
+            if (a->type == GGML_TYPE_IQ4_NL) {
+                if (!ggml_allspark_decode_iq4_nl(ctx, dst, wa, weight.data(), nm)) return false;
+            } else if (a->type == GGML_TYPE_Q8_0) {
+                if (!ggml_allspark_decode_blocks(ctx, dst, wa, weight.data(), k / 32, nm)) return false;
+            } else if (!ggml_allspark_mm_cast(ctx, dst, a, wa, nm, weight.data(), nullptr)) {
                 return false;
             }
             ggml_allspark_tensor_layout rhs;
@@ -3188,7 +3457,6 @@ bool ggml_allspark_arange(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 bool ggml_allspark_supports_fill(const ggml_tensor * dst) {
     if (!dst || !dst->src[0] || dst->type != dst->src[0]->type ||
         (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16) ||
-        ggml_is_empty(dst) || ggml_is_empty(dst->src[0]) ||
         !ggml_are_same_shape(dst, dst->src[0]) || !ggml_is_contiguous(dst) ||
         !ggml_is_contiguous(dst->src[0])) return false;
     return true;
@@ -3202,6 +3470,7 @@ bool ggml_allspark_supports_fill(const ggml_tensor * dst) {
  */
 bool ggml_allspark_fill(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     if (!ggml_allspark_supports_fill(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
     ggml_allspark_tensor_layout layout;
     int64_t stride = ggml_nelements(dst);
     for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {

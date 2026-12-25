@@ -233,7 +233,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::RegluOp>, std::unique_ptr<allspark::aclib::GegluOp>,
                  std::unique_ptr<allspark::aclib::GegluErfOp>, std::unique_ptr<allspark::aclib::GegluQuickOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
-                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
+                 std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>,
+                 std::unique_ptr<allspark::aclib::XieluOp>> op;
 };
 
 /**
@@ -246,6 +247,7 @@ struct ggml_backend_allspark_context {
     rtStream_t stream = nullptr;
     allspark::aclib::Context aclib;
     ggml_allspark_pool pool;
+    void * iq4_nl_table = nullptr; // Device-resident pairs of decoded low and high nibbles.
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
 
     // Runtime callbacks also used to test transfer submission and stream waits.

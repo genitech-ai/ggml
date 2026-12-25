@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-allspark/common.h"
 
 #include <cstdio>
 #include <vector>
@@ -85,7 +86,7 @@ static bool check_get_rows(ggml_backend_t device, ggml_backend_t cpu, ggml_type 
             indices_data[(batch * selected + i) * step + step - 1] = pattern[(i + batch) % selected];
         }
     }
-    if (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_F32) {
+    if (ggml_is_quantized(type) || type == GGML_TYPE_F32) {
         // A bad row in the last batch must not leave earlier batches partially written.
         const int32_t last = indices_data.back();
         std::vector<int32_t> sentinel(ggml_nelements(result), 0x12345678);
@@ -192,6 +193,43 @@ static bool check_support(ggml_backend_t device) {
 }
 
 /**
+ * @brief Selects sparse rows without allocating a decoded copy of the table.
+ * @param device AllSpark backend with a fresh temporary pool.
+ * @param type Q4_0 or Q8_0.
+ * @return True if packed payloads survive selection and scratch stays bounded.
+ */
+static bool check_sparse_rows(ggml_backend_t device, ggml_type type) {
+    constexpr int64_t width = 160, rows = 32769;
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * table = ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 3);
+    auto * out = ggml_get_rows(ctx.get(), table, ids);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer || !ggml_backend_supports_op(device, out)) return false;
+
+    const int32_t indices[] = { rows - 1, 0, rows - 1 };
+    ggml_backend_tensor_set(ids, indices, 0, sizeof(indices));
+    std::vector<uint16_t> packed(table->nb[1] / sizeof(uint16_t));
+    std::vector<float> expected(3 * width), actual(expected.size());
+    for (int i = 0; i < 3; ++i) {
+        // Include words that would be NaNs if interpreted as floating-point values.
+        for (size_t j = 0; j < packed.size(); ++j) {
+            packed[j] = j % (table->nb[0] / 2) == 0 ? ggml_fp32_to_fp16(i == 1 ? -0.5f : 0.25f)
+                                                    : uint16_t(0x7c01 + j + (i == 1 ? 0x8000 : 0));
+        }
+        ggml_backend_tensor_set(table, packed.data(), indices[i] * table->nb[1], table->nb[1]);
+        ggml_get_type_traits(type)->to_float(packed.data(), expected.data() + i * width, width);
+    }
+    if (ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
+    const auto & stats = static_cast<ggml_backend_allspark_context *>(device->context)->pool.stats;
+    std::printf("GET_ROWS %s sparse peak: %zu bytes\n", ggml_type_name(type), stats.peak_reserved_bytes);
+    return actual == expected && stats.peak_reserved_bytes < ggml_nbytes(table);
+}
+
+/**
  * @brief Runs GET_ROWS metadata and CPU comparison tests.
  *
  * @return Zero when every case passes.
@@ -204,6 +242,9 @@ int main() {
         return 1;
     }
     bool ok = check_support(device.get());
+    for (auto type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+        ok &= check_sparse_rows(device.get(), type);
+    }
     std::printf("GET_ROWS metadata: %s\n", ok ? "PASS" : "FAIL");
     for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16,
                             GGML_TYPE_F8_E4M3, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q8_0 }) {

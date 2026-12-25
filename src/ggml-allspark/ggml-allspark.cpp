@@ -105,6 +105,9 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
                    ctx->device, ctx->stream, stats.reuse_hits, stats.new_allocations, stats.reserved_bytes,
                    stats.peak_reserved_bytes, stats.trimmed_bytes, stats.oom_retries, stats.oom_retry_successes);
     ctx->pool.clear();
+    if (ctx->iq4_nl_table && !ggml_allspark_check(rtFree(ctx->iq4_nl_table), "rtFree IQ4_NL table", ctx->device)) {
+        GGML_ABORT("AllSpark: cannot free IQ4_NL table on device %d", ctx->device);
+    }
     if (!ggml_allspark_check(rtStreamDestroy(ctx->stream), "rtStreamDestroy", ctx->device)) {
         GGML_ABORT("AllSpark: cannot destroy stream %p on device %d", ctx->stream, ctx->device);
     }
@@ -249,6 +252,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_XIELU:
+                    return ggml_allspark_xielu(ctx, dst);
                 case GGML_UNARY_OP_GELU_QUICK:
                     return ggml_allspark_gelu_quick(ctx, dst);
                 case GGML_UNARY_OP_STEP:
@@ -1232,6 +1237,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_XIELU:
+                    return ggml_allspark_supports_xielu(op);
                 case GGML_UNARY_OP_GELU_QUICK:
                     return ggml_allspark_supports_gelu_quick(op);
                 case GGML_UNARY_OP_SIGMOID:
