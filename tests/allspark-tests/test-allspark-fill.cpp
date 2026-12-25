@@ -53,11 +53,29 @@ static bool check_fill(ggml_backend_t device, ggml_backend_t cpu, ggml_type type
     return std::isfinite(error) && (scale == 0 ? error == 0 : error / scale <= 1e-7);
 }
 
+/**
+ * @brief Checks empty in-place and out-of-place FILL nodes.
+ * @param device AllSpark backend.
+ * @return True if only shape-compatible empty outputs are accepted.
+ */
+static bool check_empty_fill(ggml_backend_t device) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    for (auto type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        auto * src = ggml_new_tensor_2d(ctx.get(), type, 8, 0);
+        auto * out = ggml_fill(ctx.get(), src, 1.0f);
+        if (!ggml_backend_supports_op(device, out) ||
+            !ggml_backend_supports_op(device, ggml_fill_inplace(ctx.get(), src, 1.0f))) return false;
+        out->ne[1] = 1;
+        if (ggml_backend_supports_op(device, out)) return false;
+    }
+    return true;
+}
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_ptr device(ggml_backend_init_by_name("allspark:0", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
-    if (!device || !cpu) return 1;
+    if (!device || !cpu || !check_empty_fill(device.get())) return 1;
     const bool f32 = check_fill(device.get(), cpu.get(), GGML_TYPE_F32, 1.125f, false) &&
                      check_fill(device.get(), cpu.get(), GGML_TYPE_F32, 1.125f, true);
     const bool f16 = check_fill(device.get(), cpu.get(), GGML_TYPE_F16, 1.2345f, false) &&

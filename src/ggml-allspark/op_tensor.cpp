@@ -278,8 +278,15 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
         return false;
     }
     size_t in_span, out_span;
-    if (!ggml_allspark_storage_layout(src, false, in_span) || !ggml_allspark_storage_layout(dst, true, out_span) ||
-        ggml_nelements(src) != ggml_nelements(dst) || target->type != dst->type ||
+    const bool empty = ggml_is_empty(dst);
+    if (empty) {
+        if (!ggml_is_empty(src) || !ggml_allspark_nbytes(src, in_span) || !ggml_allspark_nbytes(dst, out_span)) {
+            return false;
+        }
+    } else if (!ggml_allspark_storage_layout(src, false, in_span) || !ggml_allspark_storage_layout(dst, true, out_span)) {
+        return false;
+    }
+    if (ggml_nelements(src) != ggml_nelements(dst) || target->type != dst->type ||
         !ggml_are_same_shape(target, dst) || !ggml_are_same_stride(target, dst) ||
         (target->data && dst->data && target->data != dst->data)) {
         return false;
@@ -290,7 +297,7 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
     plan.raw = src->type == dst->type;
     plan.count = ggml_nelements(dst) / ggml_blck_size(dst->type);
     plan.bytes = ggml_type_size(dst->type);
-    plan.overlap = src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
+    plan.overlap = !empty && src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
     plan.clamp = !plan.raw && dst->type == GGML_TYPE_F8_E4M3;
     plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
     if (plan.raw) {

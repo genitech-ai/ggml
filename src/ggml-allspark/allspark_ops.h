@@ -318,7 +318,7 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
 /**
  * @brief Checks logical copies, scalar casts and Q4_0/Q8_0 decoding.
  * @param dst Copy node and source tensor.
- * @return True for representable nonempty copies.
+ * @return True for supported copies, including empty views.
  */
 bool ggml_allspark_supports_cpy(const ggml_tensor * dst);
 
@@ -395,7 +395,7 @@ bool ggml_allspark_upscale(ggml_backend_allspark_context & ctx, ggml_tensor * ds
  * @brief Checks GET_ROWS metadata without requiring allocated device buffers.
  *
  * @param dst A dense I32 result for I32 tables, or F32 for F32, F16, BF16,
- * F8_E4M3, Q4_0 and Q8_0 tables. Indices must be I32.
+ * F8_E4M3, Q4_0, Q4_1 and Q8_0 tables. Indices must be I32.
  * @return True if the table, indices and result have compatible layouts.
  */
 bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
@@ -407,7 +407,8 @@ bool ggml_allspark_supports_get_rows(const ggml_tensor * dst);
  * @param dst Supported node with a result separate from both inputs.
  * @return True if all operations were submitted successfully.
  *
- * @note Row indices may repeat and must be in [0, src0->ne[1]).
+ * @note Q4_0 and Q8_0 decode only the selected rows. Indices may repeat
+ * and must be in [0, src0->ne[1]).
  */
 bool ggml_allspark_get_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
