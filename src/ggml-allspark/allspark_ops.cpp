@@ -17,6 +17,222 @@ static bool ggml_allspark_submit_aclib(ggml_backend_allspark_context & ctx, cons
         std::unique_ptr<ggml_allspark_inflight_op> pending);
 
 /**
+ * @brief Checks nonempty tensor dimensions and element strides for ACLIB.
+ * @param tensor Tensor metadata without requiring allocated storage.
+ * @return True if the descriptor is representable.
+ */
+static bool ggml_allspark_descriptor_supported(const ggml_tensor * tensor) {
+    if (!tensor || ggml_allspark_dtype(tensor->type) == allspark::aclib::DataType::kDefault) return false;
+    const size_t size = ggml_type_size(tensor->type);
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (tensor->ne[axis] <= 0 || tensor->nb[axis] % size || tensor->nb[axis] / size > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Binds the requested innermost ggml axes in ACLIB axis order.
+ * @param tensor Tensor whose storage remains owned by the graph.
+ * @param rank Number of ggml axes to include.
+ * @return Descriptor sharing the tensor storage until stream completion.
+ */
+static std::shared_ptr<allspark::aclib::Tensor> ggml_allspark_bind_ranked(const ggml_tensor * tensor, int rank) {
+    ggml_allspark_tensor_layout layout;
+    const size_t size = ggml_type_size(tensor->type);
+    for (int axis = rank - 1; axis >= 0; --axis) layout.append(tensor->ne[axis], tensor->nb[axis] / size);
+    return ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(tensor->type), tensor->data, layout);
+}
+
+/**
+ * @brief Checks ADD_ID types, shapes and row strides.
+ * @param dst Indexed addition node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_add_id(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2]) return false;
+    const auto * a = dst->src[0];
+    const auto * b = dst->src[1];
+    const auto * ids = dst->src[2];
+    return dst->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 &&
+        ids->type == GGML_TYPE_I32 && ggml_allspark_descriptor_supported(dst) &&
+        ggml_allspark_descriptor_supported(a) && ggml_allspark_descriptor_supported(b) &&
+        ggml_allspark_descriptor_supported(ids) && ggml_is_contiguous(dst) &&
+        a->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && ggml_are_same_shape(a, dst) &&
+        a->ne[3] == 1 && b->ne[2] == 1 && b->ne[3] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1 &&
+        a->ne[0] == b->ne[0] && a->ne[1] == ids->ne[0] && a->ne[2] == ids->ne[1];
+}
+
+/**
+ * @brief Enqueues indexed row addition.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported ADD_ID node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 3), ggml_allspark_bind_ranked(dst->src[1], 2),
+                       ggml_allspark_bind_ranked(dst->src[2], 2)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<allspark::aclib::AddIdOp>(pending->inputs, pending->outputs, allspark::aclib::AddIdAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks IM2COL types, contiguous layouts and attributes.
+ * @param dst Window extraction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_im2col(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * kernel = dst->src[0];
+    const auto * input = dst->src[1];
+    const bool is_2d = ggml_get_op_params_i32(dst, 6) != 0;
+    return (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32) && input->type == GGML_TYPE_F32 &&
+        (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) && ggml_allspark_descriptor_supported(kernel) &&
+        ggml_allspark_descriptor_supported(input) && ggml_allspark_descriptor_supported(dst) &&
+        ggml_is_contiguous(kernel) && ggml_is_contiguous(input) && ggml_is_contiguous(dst) &&
+        ggml_get_op_params_i32(dst, 0) > 0 && ggml_get_op_params_i32(dst, 4) > 0 &&
+        ggml_get_op_params_i32(dst, 2) >= 0 && ggml_get_op_params_i32(dst, 3) >= 0 &&
+        (!is_2d || (ggml_get_op_params_i32(dst, 1) > 0 && ggml_get_op_params_i32(dst, 5) > 0)) &&
+        (is_2d ? kernel->ne[2] == input->ne[2] : kernel->ne[1] == input->ne[1] && input->ne[3] == 1);
+}
+
+/**
+ * @brief Enqueues a one- or two-dimensional window extraction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported IM2COL node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 4), ggml_allspark_bind_ranked(dst->src[1], 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    Im2colAttrs attrs(ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1),
+        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 3), ggml_get_op_params_i32(dst, 4),
+        ggml_get_op_params_i32(dst, 5), ggml_get_op_params_i32(dst, 6) != 0, ggml_allspark_dtype(dst->type));
+    pending->op = std::make_unique<Im2colOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks the gated DSV4_HC_PRE path and its descriptors.
+ * @param dst Reduction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_pre(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !ggml_get_op_params_i32(dst, 1)) return false;
+    const auto * input = dst->src[0];
+    const auto * gate = dst->src[1];
+    return dst->type == GGML_TYPE_F32 && input->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+        ggml_allspark_descriptor_supported(input) && ggml_allspark_descriptor_supported(gate) &&
+        ggml_allspark_descriptor_supported(dst) && ggml_is_contiguous(dst) && ggml_are_same_shape(input, gate) &&
+        input->ne[3] == 1 && dst->ne[0] == input->ne[0] && dst->ne[1] == input->ne[2] &&
+        dst->ne[2] == 1 && dst->ne[3] == 1;
+}
+
+/**
+ * @brief Enqueues the gated DSV4_HC_PRE reduction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_PRE node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_pre(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 3), ggml_allspark_bind_ranked(dst->src[1], 3)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 2)};
+    pending->op = std::make_unique<Dsv4HcPreGatedOp>(pending->inputs, pending->outputs,
+        Dsv4HcPreGatedAttrs{ggml_get_op_params_f32(dst, 0)}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks DSV4_HC_POST types and tensor descriptors.
+ * @param dst Residual mixing node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_post(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2] || dst->type != GGML_TYPE_F32 ||
+        !ggml_allspark_descriptor_supported(dst) || !ggml_is_contiguous(dst)) return false;
+    for (int index = 0; index < 4; ++index) {
+        const auto * input = dst->src[index];
+        if (input && (input->type != GGML_TYPE_F32 || !ggml_allspark_descriptor_supported(input))) return false;
+    }
+    const auto * x = dst->src[0];
+    const auto * residual = dst->src[1];
+    const auto * post = dst->src[2];
+    const auto * comb = dst->src[3];
+    return ggml_are_same_shape(dst, residual) && residual->ne[3] == 1 && x->ne[2] == 1 && x->ne[3] == 1 &&
+        x->ne[0] == residual->ne[0] && x->ne[1] == residual->ne[2] && post->ne[0] == residual->ne[1] &&
+        post->ne[1] == residual->ne[2] && post->ne[2] == 1 && post->ne[3] == 1 &&
+        (!comb || (comb->ne[0] == residual->ne[1] && comb->ne[1] == residual->ne[1] &&
+                   comb->ne[2] == residual->ne[2] && comb->ne[3] == 1));
+}
+
+/**
+ * @brief Enqueues DSV4_HC_POST with an optional mixing matrix.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_POST node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_post(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 2), ggml_allspark_bind_ranked(dst->src[1], 3),
+                       ggml_allspark_bind_ranked(dst->src[2], 2)};
+    if (dst->src[3]) pending->inputs.push_back(ggml_allspark_bind_ranked(dst->src[3], 3));
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 3)};
+    pending->op = std::make_unique<Dsv4HcPostOp>(pending->inputs, pending->outputs, Dsv4HcPostAttrs{}, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
+ * @brief Checks GELU_QUICK tensor types and row-contiguous input layouts.
+ * @param dst Unary node with independent or in-place output.
+ * @return True when ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_gelu_quick(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_are_same_shape(dst, dst->src[0]) || (!dst->view_src && !ggml_is_contiguous(dst)) ||
+        (dst->view_src && !ggml_are_same_stride(dst, dst->src[0]))) return false;
+    const size_t size = ggml_type_size(dst->type);
+    if (dst->ne[0] > 1 && dst->src[0]->nb[0] != size) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->nb[axis] % size || dst->src[0]->nb[axis] % size ||
+            dst->nb[axis] / size > INT64_MAX || dst->src[0]->nb[axis] / size > INT64_MAX) return false;
+    }
+    return true;
+}
+
+/**
+ * @brief Enqueues GELU_QUICK with its matching storage variant.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    const auto * src = dst->src[0];
+    const size_t size = ggml_type_size(dst->type);
+    ggml_allspark_tensor_layout input, output;
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) {
+        input.append(src->ne[axis], src->nb[axis] / size);
+        output.append(dst->ne[axis], dst->nb[axis] / size);
+    }
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, src->data, input)};
+    pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, dst->data, output)};
+    if (dst->view_src) {
+        pending->op = std::make_unique<allspark::aclib::GeluQuickOp_>(pending->inputs, pending->outputs, allspark::aclib::GeluQuickAttrs{}, ctx.aclib);
+    } else {
+        pending->op = std::make_unique<allspark::aclib::GeluQuickOp>(pending->inputs, pending->outputs, allspark::aclib::GeluQuickAttrs{}, ctx.aclib);
+    }
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Checks POOL_1D metadata for ACLIB submission.
  * @param dst Pooling node and input.
  * @return True when the descriptors and parameters are representable.
