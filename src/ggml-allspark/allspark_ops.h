@@ -3,6 +3,66 @@
 #include "common.h"
 
 /**
+ * @brief Checks ADD_ID types, shapes and row strides.
+ * @param dst Indexed addition node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_add_id(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues indexed row addition.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported ADD_ID node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks the gated DSV4_HC_PRE path and its descriptors.
+ * @param dst Reduction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_pre(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues the gated DSV4_HC_PRE reduction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_PRE node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_pre(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks DSV4_HC_POST types and tensor descriptors.
+ * @param dst Residual mixing node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_dsv4_hc_post(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues DSV4_HC_POST with an optional mixing matrix.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported DSV4_HC_POST node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_dsv4_hc_post(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
+ * @brief Checks GELU_QUICK tensor types and row-contiguous input layouts.
+ * @param dst Unary node with independent or in-place output.
+ * @return True when ACLIB can represent the node.
+ */
+bool ggml_allspark_supports_gelu_quick(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues GELU_QUICK with its matching storage variant.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported unary node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_gelu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ACC metadata for F32 accumulation into a subview.
  * @param dst The accumulation node and its two inputs.
  * @return True when the ACLIB descriptors are representable.
@@ -160,13 +220,6 @@ bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t in
  * @return True if all rows were submitted.
  */
 bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/** @brief Submits GeGLU rows to ACLIB.
- * @param ctx Backend owning the stream and descriptors.
- * @param dst A supported GLU node.
- * @return True if all rows were submitted.
- */
-bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /** @brief Submits erf GeGLU rows to ACLIB.
  * @param ctx Backend owning the stream and descriptors.
