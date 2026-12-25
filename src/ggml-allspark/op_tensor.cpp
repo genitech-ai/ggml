@@ -206,14 +206,17 @@ bool ggml_allspark_prepare_rope(const ggml_tensor * dst, ggml_allspark_rope_plan
     plan.rotary_dim = ggml_get_op_params_i32(dst, 1);
     plan.mode       = ggml_get_op_params_i32(dst, 2);
     plan.offset     = ggml_get_op_params_i32(dst, 15);
-    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE;
+    const bool vision = plan.mode == GGML_ROPE_TYPE_VISION;
+    const bool multi = plan.mode == GGML_ROPE_TYPE_IMROPE || plan.mode == GGML_ROPE_TYPE_MROPE || vision;
     if ((!multi && plan.mode != GGML_ROPE_TYPE_NORMAL && plan.mode != GGML_ROPE_TYPE_NEOX) ||
+        ((plan.mode == GGML_ROPE_TYPE_MROPE || vision) && dst->type != GGML_TYPE_F32) ||
+        (vision && (plan.offset != 0 || plan.rotary_dim != dim / 2)) ||
         dim % 2 || plan.rotary_dim <= 0 || plan.rotary_dim % 2 || plan.offset < 0 || plan.offset % 2 ||
         plan.offset > dim - plan.rotary_dim || ggml_nelements(x) > INT64_MAX / (int64_t) sizeof(float)) {
         return false;
     }
 
-    const int64_t pairs = plan.rotary_dim / 2;
+    const int64_t pairs = vision ? dim / 2 : plan.rotary_dim / 2;
     if (pos->type != GGML_TYPE_I32 || !ggml_is_vector(pos) || pos->nb[0] != sizeof(int32_t) ||
         pos->ne[0] != tokens * (multi ? 4 : 1) || !ggml_allspark_storage_layout(pos, false, plan.spans[1]) ||
         (freq && (freq->type != GGML_TYPE_F32 || freq->nb[0] != sizeof(float) || freq->ne[0] < pairs ||
@@ -289,7 +292,7 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
     plan.bytes = ggml_type_size(dst->type);
     plan.overlap = src->data && dst->data && ggml_allspark_ranges_overlap(src->data, in_span, dst->data, out_span);
     plan.clamp = !plan.raw && dst->type == GGML_TYPE_F8_E4M3;
-    plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
+    plan.decode = (src->type == GGML_TYPE_Q4_0 || src->type == GGML_TYPE_Q4_1 || src->type == GGML_TYPE_Q8_0) && dst->type == GGML_TYPE_F32;
     if (plan.raw) {
         return true;
     }
@@ -310,23 +313,31 @@ bool ggml_allspark_prepare_cpy(const ggml_tensor * dst, ggml_allspark_cpy_plan &
 /**
  * @brief Checks dot types, grouped batches and disjoint F32 output storage.
  *
- * @param dst Matrix product without external scales.
+ * @param dst Matrix product with an optional F32 left scale.
  * @param plan Broadcast factors, tile limits and activation precision.
  * @return True if the dot product can be submitted as F32 Mm.
  */
 bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & plan) {
-    if (!dst || !dst->src[0] || !dst->src[1] || dst->src[2] || dst->src[3] || dst->type != GGML_TYPE_F32) {
+    if (!dst || !dst->src[0] || !dst->src[1] || dst->src[3] || dst->type != GGML_TYPE_F32) {
         return false;
     }
     const auto * a = dst->src[0];
     const auto * b = dst->src[1];
     size_t out_span;
-    if (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type) ||
+    const bool q8 = a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0;
+    if ((!q8 && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
         (a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F16) ||
         a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type) || ggml_is_transposed(a) ||
         !ggml_allspark_storage_layout(dst, true, out_span) || !ggml_is_contiguous(dst) ||
         a->ne[0] < 0 || a->ne[0] != b->ne[0] || dst->ne[0] != a->ne[1] || dst->ne[1] != b->ne[1]) {
         return false;
+    }
+    if (q8 && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (const auto * scale = dst->src[2]) {
+        size_t scale_span;
+        if (scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) &&
+            (!ggml_is_vector(scale) || scale->ne[0] != a->ne[1])) ||
+            !ggml_allspark_storage_layout(scale, false, scale_span)) return false;
     }
     for (int i = 2; i < GGML_MAX_DIMS; ++i) {
         if (a->ne[i] <= 0 || b->ne[i] != dst->ne[i] || b->ne[i] % a->ne[i]) {
@@ -378,10 +389,6 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
     }
     const ggml_tensor * a = tensor->src[0];
     const ggml_tensor * b = tensor->src[1];
-    // ACLIB Add requires the promoted input type for its output.
-    if (tensor->op == GGML_OP_ADD && tensor->type != (a->type == b->type ? a->type : GGML_TYPE_F32)) {
-        return false;
-    }
     const bool div = tensor->op == GGML_OP_DIV;
     if (div && (tensor->src[2] || !ggml_allspark_is_float(a->type) || tensor->type != a->type ||
                 (b->type != a->type && b->type != GGML_TYPE_F32))) {
@@ -397,7 +404,7 @@ static bool ggml_allspark_validate_binary_layout(const ggml_tensor * tensor, ggm
             return false;
         }
         plan.element_sizes[i] = ggml_type_size(tensors[i]->type);
-        const bool check_overlap = tensor->op == GGML_OP_ADD || (div && i == 2);
+        const bool check_overlap = tensor->op == GGML_OP_ADD || ((div || tensor->op == GGML_OP_MUL) && i == 2);
         if (!ggml_allspark_valid_tensor(tensors[i], plan.element_sizes[i], plan.span_bytes[i], check_overlap)) {
             return false;
         }
@@ -452,7 +459,8 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
     const ggml_tensor * tensors[] = { dst->src[0], dst->src[1], dst };
     for (size_t i = 0; i < spans.size(); ++i) {
         const auto * t = tensors[i];
-        if (!ggml_allspark_tensor_storage(t, device, spans[i]) || (uintptr_t) t->data % ggml_type_size(t->type)) {
+        const size_t alignment = ggml_is_quantized(t->type) ? sizeof(ggml_fp16_t) : ggml_type_size(t->type);
+        if (!ggml_allspark_tensor_storage(t, device, spans[i]) || (uintptr_t) t->data % alignment) {
             GGML_LOG_ERROR("AllSpark: invalid operand %zu for %s on device %d\n", i, dst->name, device);
             return false;
         }
@@ -470,8 +478,8 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
         return dst->buffer == src->buffer && dst->data == src->data && spans[2] == spans[i] &&
             ggml_are_same_layout(dst, src);
     };
-    // Keep the existing left-hand ADD path for strided and broadcast layouts.
-    if (dst->op == GGML_OP_ADD && !overlap1 && exact(0)) {
+    // ACLIB can update the left operand of strided and broadcast layouts.
+    if (exact(0) && (!overlap1 || (dst->op == GGML_OP_MUL && exact(1)))) {
         route = GGML_ALLSPARK_BINARY_SELF_0;
         return true;
     }
@@ -498,21 +506,38 @@ bool ggml_allspark_check_binary_storage(const ggml_tensor * dst, int device, con
  */
 bool ggml_allspark_validate_binary_binding(const ggml_tensor * dst, int device, ggml_allspark_binary_route & route) {
     ggml_allspark_binary_plan plan;
-    return ggml_allspark_validate_binary_layout(dst, plan) &&
-        ggml_allspark_check_binary_storage(dst, device, plan.span_bytes, route);
+    const bool quantized = dst->op == GGML_OP_ADD && dst->src[0] && ggml_is_quantized(dst->src[0]->type);
+    const bool valid = quantized ? ggml_allspark_prepare_binary(dst, plan) : ggml_allspark_validate_binary_layout(dst, plan);
+    return valid && ggml_allspark_check_binary_storage(dst, device, plan.span_bytes, route);
 }
 
 /**
  * @brief Prepares the layouts used to execute a binary element-wise node.
  *
  * After validation, splits repeated non-singleton dimensions into repeat and
- * original axes for ACLIB broadcasting. All strides are in elements.
+ * original axes for ACLIB broadcasting. Quantized ADD binds each batch
+ * separately and only needs byte spans and storage alignment here.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan containing layouts, spans and type information.
  * @return True if the layouts were prepared successfully, false otherwise.
  */
 bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_binary_plan & plan) {
+    if (tensor && tensor->op == GGML_OP_ADD && tensor->src[0] && ggml_is_quantized(tensor->src[0]->type)) {
+        const auto * a = tensor->src[0];
+        const auto * b = tensor->src[1];
+        if (!ggml_allspark_is_float(tensor->type)) return false;
+        // The scale and optional minimum require half alignment.
+        plan.element_sizes = { sizeof(ggml_fp16_t), sizeof(float), ggml_type_size(tensor->type) };
+        return (a->type == GGML_TYPE_Q8_0 || a->type == GGML_TYPE_Q4_0 || a->type == GGML_TYPE_Q4_1) &&
+               b && b->type == GGML_TYPE_F32 && !tensor->src[2] && !tensor->view_src &&
+               ggml_are_same_shape(a, b) && ggml_are_same_shape(a, tensor) &&
+               b->nb[0] == sizeof(float) && ggml_is_contiguous(tensor) &&
+               (a->view_offs | a->nb[1] | a->nb[2] | a->nb[3]) % sizeof(ggml_fp16_t) == 0 &&
+               ggml_allspark_storage_layout(a, true, plan.span_bytes[0]) &&
+               ggml_allspark_storage_layout(b, true, plan.span_bytes[1]) &&
+               ggml_allspark_storage_layout(tensor, true, plan.span_bytes[2]);
+    }
     if (!ggml_allspark_validate_binary_layout(tensor, plan)) {
         return false;
     }
@@ -521,14 +546,9 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
     const std::array<const ggml_tensor *, 3> tensors = { a, b, tensor };
     // All three descriptors use the same axes; the repeated input broadcasts the new axis.
     plan.layouts = {};
-    plan.use_div_true = tensor->op == GGML_OP_DIV && a->type == b->type &&
-        ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(tensor);
     for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
         const int64_t repeats = a->ne[i] / b->ne[i];
         const bool split = repeats > 1 && b->ne[i] > 1;
-        if (split) {
-            plan.use_div_true = false;
-        }
         for (size_t j = 0; j < tensors.size(); ++j) {
             const int64_t stride = tensors[j]->nb[i] / plan.element_sizes[j];
             if (split) {
@@ -541,7 +561,7 @@ bool ggml_allspark_prepare_binary(const ggml_tensor * tensor, ggml_allspark_bina
 }
 
 /**
- * @brief Prepares a supported unary input and a contiguous result descriptor.
+ * @brief Prepares unary input and output descriptors, preserving in-place LOG strides.
  *
  * Row gaps in the original destination are handled during copyback. A valid
  * non-overlapping output span bounds the dense stride products below.
@@ -557,6 +577,22 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     const ggml_tensor * src = tensor->src[0];
     if (tensor->type != src->type || !ggml_are_same_shape(tensor, src)) {
         return false;
+    }
+    if (tensor->op == GGML_OP_LOG && tensor->view_src) {
+        if (!ggml_are_same_stride(tensor, src) ||
+            (tensor->data && src->data && tensor->data != src->data) ||
+            !ggml_allspark_storage_layout(tensor, true, plan.span_bytes[1])) {
+            return false;
+        }
+        plan.element_size = ggml_type_size(tensor->type);
+        plan.dtype = ggml_allspark_dtype(tensor->type);
+        plan.span_bytes[0] = plan.span_bytes[1];
+        plan.layouts = {};
+        for (int i = ggml_n_dims(tensor) - 1; i >= 0; --i) {
+            plan.layouts[0].append(tensor->ne[i], tensor->nb[i] / plan.element_size);
+        }
+        plan.layouts[1] = plan.layouts[0];
+        return true;
     }
     if (tensor->op == GGML_OP_LOG || (tensor->op == GGML_OP_UNARY && ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS)) {
         if (tensor->op == GGML_OP_UNARY) switch (ggml_get_unary_op(tensor)) {
@@ -595,7 +631,9 @@ bool ggml_allspark_prepare_unary(const ggml_tensor * tensor, ggml_allspark_unary
     }
     if (tensor->op == GGML_OP_CLAMP) {
         memcpy(plan.bounds, tensor->op_params, sizeof(plan.bounds));
-        if (!(plan.bounds[0] <= plan.bounds[1])) {
+        if (!(plan.bounds[0] <= plan.bounds[1]) ||
+            (tensor->view_src && (!ggml_are_same_stride(tensor, src) ||
+                (tensor->data && src->data && tensor->data != src->data)))) {
             return false;
         }
     } else if (tensor->op != GGML_OP_UNARY || ggml_get_unary_op(tensor) != GGML_UNARY_OP_ABS) {

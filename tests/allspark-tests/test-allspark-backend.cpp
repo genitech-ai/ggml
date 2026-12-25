@@ -86,7 +86,7 @@ static bool test_capabilities(ggml_backend_dev_t dev) {
     view->view_offs = 32;
     // Metadata-only nodes are always supported.
     return ggml_backend_dev_supports_op(dev, view) &&
-        !ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a)) &&
+        ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), half, a)) &&
         ggml_backend_dev_supports_op(dev, ggml_add(ctx.get(), a, half));
 }
 

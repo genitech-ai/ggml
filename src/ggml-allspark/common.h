@@ -207,24 +207,32 @@ struct ggml_allspark_inflight_op {
     allspark::aclib::MixedInputs mixed_inputs;
     allspark::aclib::Scalars scalars;
     std::variant<std::unique_ptr<allspark::aclib::AddOp>, std::unique_ptr<allspark::aclib::AddOp_>,
-                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>,
-                 std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>,
-                 std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::ClampOp>,
-                 std::unique_ptr<allspark::aclib::NegOp>, std::unique_ptr<allspark::aclib::SignOp>,
+                 std::unique_ptr<allspark::aclib::MulOp>, std::unique_ptr<allspark::aclib::SubOp>, std::unique_ptr<allspark::aclib::SubOp_>,
+                 std::unique_ptr<allspark::aclib::DivOp>, std::unique_ptr<allspark::aclib::DivTrueOp>, std::unique_ptr<allspark::aclib::DivTrueOp_>,
+                 std::unique_ptr<allspark::aclib::AbsOp>, std::unique_ptr<allspark::aclib::AbsOp_>, std::unique_ptr<allspark::aclib::ClampOp>, std::unique_ptr<allspark::aclib::ClampOp_>,
+                 std::unique_ptr<allspark::aclib::NegOp>, std::unique_ptr<allspark::aclib::NegOp_>, std::unique_ptr<allspark::aclib::SignOp>, std::unique_ptr<allspark::aclib::SignOp_>,
                  std::unique_ptr<allspark::aclib::SumOp>, std::unique_ptr<allspark::aclib::RepeatOp>,
-                 std::unique_ptr<allspark::aclib::ContiguousOp>, std::unique_ptr<allspark::aclib::SqrtOp>,
+                 std::unique_ptr<allspark::aclib::ContiguousOp>, std::unique_ptr<allspark::aclib::SqrtOp>, std::unique_ptr<allspark::aclib::SqrtOp_>,
                  std::unique_ptr<allspark::aclib::SigmoidOp>, std::unique_ptr<allspark::aclib::SiluOp>,
+                 std::unique_ptr<allspark::aclib::SigmoidOp_>, std::unique_ptr<allspark::aclib::SiluOp_>,
+                 std::unique_ptr<allspark::aclib::SoftplusOp_>,
                  std::unique_ptr<allspark::aclib::SoftplusOp>, std::unique_ptr<allspark::aclib::GeluOp>,
                  std::unique_ptr<allspark::aclib::GeluOp_>, std::unique_ptr<allspark::aclib::EluOp>,
-                 std::unique_ptr<allspark::aclib::EluOp_>, std::unique_ptr<allspark::aclib::HardswishOp>,
+                 std::unique_ptr<allspark::aclib::EluOp_>, std::unique_ptr<allspark::aclib::HardswishOp>, std::unique_ptr<allspark::aclib::HardswishOp_>,
                  std::unique_ptr<allspark::aclib::TanhOp>, std::unique_ptr<allspark::aclib::TanhOp_>,
                  std::unique_ptr<allspark::aclib::FloorOp>, std::unique_ptr<allspark::aclib::FloorOp_>,
-                 std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::LogOp>,
+                 std::unique_ptr<allspark::aclib::StepOp>, std::unique_ptr<allspark::aclib::StepOp_>,
+                 std::unique_ptr<allspark::aclib::ExpOp>, std::unique_ptr<allspark::aclib::ExpOp_>,
+                 std::unique_ptr<allspark::aclib::LogOp>, std::unique_ptr<allspark::aclib::LogOp_>,
                  std::unique_ptr<allspark::aclib::CosOp>, std::unique_ptr<allspark::aclib::CosOp_>,
                  std::unique_ptr<allspark::aclib::ZerosOp>, std::unique_ptr<allspark::aclib::PadOp>,
+                 std::unique_ptr<allspark::aclib::AvgPool1dOp>, std::unique_ptr<allspark::aclib::AvgPool2dOp>,
+                 std::unique_ptr<allspark::aclib::MaxPool1dOp>, std::unique_ptr<allspark::aclib::MaxPool2dOp>,
+                 std::unique_ptr<allspark::aclib::ClampMinOp_>,
                  std::unique_ptr<allspark::aclib::ArgmaxOp>, std::unique_ptr<allspark::aclib::FullOp>,
                  std::unique_ptr<allspark::aclib::MeanOp>,
                  std::unique_ptr<allspark::aclib::ArangeOp>, std::unique_ptr<allspark::aclib::FullLikeOp>,
+                 std::unique_ptr<allspark::aclib::FillOp>, std::unique_ptr<allspark::aclib::GgmlLightningIndexerOp>,
                  std::unique_ptr<allspark::aclib::EinsumOp>, std::unique_ptr<allspark::aclib::CopyOp>,
                  std::unique_ptr<allspark::aclib::ConcatOp>, std::unique_ptr<allspark::aclib::TopkOp>,
                  std::unique_ptr<allspark::aclib::ArgsortOp>,
@@ -244,6 +252,7 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::LeakyReluOp>, std::unique_ptr<allspark::aclib::LeakyReluOp_>,
                  std::unique_ptr<allspark::aclib::CeilOp>, std::unique_ptr<allspark::aclib::CeilOp_>,
                  std::unique_ptr<allspark::aclib::TruncOp>, std::unique_ptr<allspark::aclib::TruncOp_>,
+                 std::unique_ptr<allspark::aclib::RoundOp>, std::unique_ptr<allspark::aclib::RoundOp_>,
                  std::unique_ptr<allspark::aclib::ReluOp>, std::unique_ptr<allspark::aclib::ReluOp_>,
                  std::unique_ptr<allspark::aclib::HardsigmoidOp>, std::unique_ptr<allspark::aclib::HardsigmoidOp_>,
                  std::unique_ptr<allspark::aclib::Expm1Op>, std::unique_ptr<allspark::aclib::Expm1Op_>,
@@ -388,6 +397,7 @@ struct ggml_allspark_graph_cache {
     size_t capacity;
     int incompatible_node = -1;
     bool launch_failed = false;
+    bool indices_valid = false; // Only for uninterrupted replay of the same pending graph.
     ggml_allspark_graph_resources * preparing = nullptr;
     std::list<ggml_allspark_graph> lru;
     std::vector<ggml_allspark_graph_request_node> scratch;
@@ -450,6 +460,21 @@ struct ggml_backend_allspark_context {
     decltype(&rtMemcpyAsync) memcpy_async = rtMemcpyAsync;
     decltype(&rtStreamSynchronize) synchronize_stream = rtStreamSynchronize;
 };
+
+/**
+ * @brief Checks whether submissions only collect descriptors for capture.
+ *
+ * @param ctx Backend owning the task list.
+ * @return True while preparing a graph after all input checks.
+ */
+static inline bool ggml_allspark_preparing_graph(const ggml_backend_allspark_context & ctx) {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    return ctx.graph_cache && ctx.graph_cache->preparing;
+#else
+    GGML_UNUSED(ctx);
+    return false;
+#endif
+}
 
 /**
  * @brief Manages a temporary pool borrow through RAII.

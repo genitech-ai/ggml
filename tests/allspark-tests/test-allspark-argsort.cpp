@@ -37,8 +37,9 @@ int main() {
     if (!device || !cpu) return 1;
     ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, true}));
     auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 5, 2);
-    auto * output = ggml_argsort(ctx.get(), input, GGML_SORT_ORDER_DESC);
-    auto * invalid = ggml_argsort(ctx.get(), input, GGML_SORT_ORDER_ASC);
+    auto * output = ggml_argsort(ctx.get(), input, GGML_SORT_ORDER_ASC);
+    auto * invalid_input = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 5);
+    auto * invalid = ggml_argsort(ctx.get(), invalid_input, GGML_SORT_ORDER_ASC);
     if (!ggml_backend_supports_op(device.get(), output) || ggml_backend_supports_op(device.get(), invalid)) return 1;
     auto * graph = ggml_new_graph(ctx.get());
     ggml_build_forward_expand(graph, output);

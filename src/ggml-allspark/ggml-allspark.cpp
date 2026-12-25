@@ -162,6 +162,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_swiglu(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_swiglu_oai(ctx, dst);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_swiglu_clamp(ctx, dst);
                 default:
                     return false;
             }
@@ -175,6 +179,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_arange(ctx, dst);
         case GGML_OP_FILL:
             return ggml_allspark_fill(ctx, dst);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_lightning_indexer(ctx, dst);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_ssm_conv(ctx, dst);
         case GGML_OP_SET:
@@ -217,6 +223,10 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_top_k(ctx, dst);
         case GGML_OP_ARGSORT:
             return ggml_allspark_argsort(ctx, dst);
+        case GGML_OP_POOL_1D:
+            return ggml_allspark_pool_1d(ctx, dst);
+        case GGML_OP_POOL_2D:
+            return ggml_allspark_pool_2d(ctx, dst);
         case GGML_OP_UPSCALE:
             return ggml_allspark_upscale(ctx, dst);
         case GGML_OP_SUM_ROWS:
@@ -243,6 +253,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_step(ctx, dst);
                 case GGML_UNARY_OP_ABS:
                     return ggml_allspark_abs(ctx, dst);
                 case GGML_UNARY_OP_NEG:
@@ -267,6 +279,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
                     return ggml_allspark_gelu_erf(ctx, dst);
                 case GGML_UNARY_OP_FLOOR:
                     return ggml_allspark_floor(ctx, dst);
+                case GGML_UNARY_OP_ROUND:
+                    return ggml_allspark_round(ctx, dst);
                 case GGML_UNARY_OP_EXP:
                     return ggml_allspark_exp(ctx, dst);
                 case GGML_UNARY_OP_RELU:
@@ -391,6 +405,7 @@ static void ggml_allspark_graph_prune(ggml_allspark_graph_cache & cache) {
  */
 void ggml_allspark_graph_cache::complete(ggml_backend_allspark_context & ctx) {
     launch_failed = false;
+    indices_valid = false;
     for (auto & resources : ctx.inflight_graphs) {
         resources->pending = false;
     }
@@ -417,8 +432,12 @@ static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspar
         case GGML_OP_ADD:
         case GGML_OP_MUL:
             return route != GGML_ALLSPARK_BINARY_STAGED && ggml_allspark_dense_f32_binary(dst);
-        case GGML_OP_UNARY:
         case GGML_OP_GLU:
+            if (!ggml_allspark_supports_glu(dst, true)) {
+                return false;
+            }
+            break;
+        case GGML_OP_UNARY:
         case GGML_OP_SUB:
         case GGML_OP_DIV:
         case GGML_OP_SQR:
@@ -465,12 +484,12 @@ static bool ggml_allspark_graph_compatible(const ggml_tensor * dst, ggml_allspar
             }
             break;
         case GGML_OP_ROLL: {
-            // The contiguous single-axis kernel loses its period on replay.
+            // Keep identity and contiguous single-axis rolls on the direct path.
             int axes = 0;
             for (int i = 0; i < GGML_MAX_DIMS; ++i) {
                 axes += ggml_get_op_params_i32(dst, i) % dst->ne[i] != 0;
             }
-            if (axes == 1 && ggml_is_contiguous(dst->src[0])) {
+            if (!axes || (axes == 1 && ggml_is_contiguous(dst->src[0]))) {
                 return false;
             }
             break;
@@ -689,6 +708,8 @@ static bool ggml_allspark_graph_launch(ggml_backend_allspark_context & ctx, ggml
 static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_context & ctx, ggml_cgraph * graph) {
     auto & cache = *ctx.graph_cache;
     GGML_ASSERT(ctx.stream == ctx.aclib.stream && ctx.stream == ctx.pool.stream && ctx.device == ctx.pool.device);
+    const bool uninterrupted = cache.indices_valid;
+    cache.indices_valid = false;
     if (cache.incompatible_node >= 0) {
         return std::nullopt;
     }
@@ -697,7 +718,34 @@ static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_
     }
     try {
         ggml_allspark_graph_prune(cache);
-        auto it = std::find_if(cache.lru.begin(), cache.lru.end(), [&](const auto & entry) {
+        // A pending launch owns its inputs until synchronization. Reuse the
+        // index checks only across consecutive launches with no intervening writes.
+        const bool repeat = uninterrupted && !cache.lru.empty() && cache.lru.front().resources->pending &&
+            cache.lru.front().matches(cache.scratch);
+        if (!repeat) {
+            for (const auto & request : cache.scratch) {
+                if (request.key.op != GGML_OP_GET_ROWS && request.key.op != GGML_OP_SET_ROWS) {
+                    continue;
+                }
+                const auto * node = graph->nodes[request.index];
+                const auto * ids = node->src[1];
+                // Computed or recycled indices require validation at the node itself.
+                for (const auto & writer : cache.scratch) {
+                    const auto * out = graph->nodes[writer.index];
+                    if (ggml_allspark_ranges_overlap(ids->data, ggml_nbytes(ids), out->data, ggml_nbytes(out))) {
+                        return std::nullopt;
+                    }
+                }
+                bool ordered;
+                if (!ggml_allspark_validate_rows(ctx, node, &ordered)) {
+                    return GGML_STATUS_FAILED;
+                }
+                if (ordered) {
+                    return std::nullopt;
+                }
+            }
+        }
+        auto it = repeat ? cache.lru.begin() : std::find_if(cache.lru.begin(), cache.lru.end(), [&](const auto & entry) {
             return entry.matches(cache.scratch);
         });
         ggml_allspark_pool_alloc borrow(ctx);
@@ -738,6 +786,7 @@ static std::optional<ggml_status> ggml_allspark_try_graph(ggml_backend_allspark_
         if (!ggml_allspark_graph_launch(ctx, candidate.front(), borrow)) {
             return GGML_STATUS_FAILED;
         }
+        cache.indices_valid = true;
         cache.lru.splice(cache.lru.begin(), candidate);
         if (cache.lru.size() > cache.capacity) {
             cache.lru.pop_back();
@@ -861,7 +910,8 @@ static enum ggml_status ggml_backend_allspark_graph_compute(ggml_backend_t backe
             if (!ok) {
                 GGML_LOG_ERROR("AllSpark: compute failed for %s (%s) on device %d, stream %p\n",
                                node->name, ggml_op_name(node->op), ctx.device, ctx.stream);
-                if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL) {
+                if (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL ||
+                    node->op == GGML_OP_GET_ROWS || node->op == GGML_OP_SET_ROWS) {
                     return GGML_STATUS_FAILED;
                 }
             }
@@ -1316,6 +1366,11 @@ static void ggml_allspark_check_async_access(const ggml_backend_allspark_context
  */
 static void ggml_allspark_submit_copy(ggml_backend_allspark_context & ctx, void * dst, const void * src,
         size_t size, rtMemcpyKind kind, const char * operation) {
+#ifdef GGML_ALLSPARK_USE_GRAPH
+    if (ctx.graph_cache && kind != rtMemcpyDeviceToHost) {
+        ctx.graph_cache->indices_valid = false;
+    }
+#endif
     if (!ggml_allspark_check(rtSetDevice(ctx.device), "rtSetDevice", ctx.device) ||
         !ggml_allspark_check(ctx.memcpy_async(dst, src, size, kind, ctx.stream), operation, ctx.device)) {
         GGML_ABORT("AllSpark: %s submission failed on device %d, size %zu", operation, ctx.device, size);
@@ -1695,6 +1750,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_supports_swiglu(op);
+                case GGML_GLU_OP_SWIGLU_OAI:
+                    return ggml_allspark_supports_glu(op, true);
+                case GGML_GLU_OP_SWIGLU_CLAMP:
+                    return ggml_allspark_supports_glu(op, false);
                 default:
                     return false;
             }
@@ -1706,6 +1765,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_arange(op);
         case GGML_OP_FILL:
             return ggml_allspark_supports_fill(op);
+        case GGML_OP_LIGHTNING_INDEXER:
+            return ggml_allspark_supports_lightning_indexer(op);
         case GGML_OP_SSM_CONV:
             return ggml_allspark_supports_ssm_conv(op);
         case GGML_OP_SET:
@@ -1747,6 +1808,10 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_top_k(op);
         case GGML_OP_ARGSORT:
             return ggml_allspark_supports_argsort(op);
+        case GGML_OP_POOL_1D:
+            return ggml_allspark_supports_pool_1d(op);
+        case GGML_OP_POOL_2D:
+            return ggml_allspark_supports_pool_2d(op);
         case GGML_OP_UPSCALE:
             return ggml_allspark_supports_upscale(op);
         case GGML_OP_SUM_ROWS:
@@ -1764,12 +1829,50 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_SIGMOID:
+                case GGML_UNARY_OP_SILU:
+                case GGML_UNARY_OP_SOFTPLUS:
+                case GGML_UNARY_OP_GELU: {
+                    if (op->view_src) return ggml_allspark_supports_unary_inplace(op);
+                    ggml_allspark_unary_plan plan;
+                    return ggml_allspark_prepare_unary(op, plan);
+                }
+                case GGML_UNARY_OP_STEP:
+                    return ggml_allspark_supports_step(op);
+                case GGML_UNARY_OP_EXP:
+                case GGML_UNARY_OP_ABS:
+                case GGML_UNARY_OP_SGN:
+                case GGML_UNARY_OP_NEG: {
+                    if (!op->view_src) {
+                        ggml_allspark_unary_plan plan;
+                        return ggml_allspark_prepare_unary(op, plan);
+                    }
+                    const ggml_tensor * src = op->src[0];
+                    if (!src || op->src[1] || op->type != src->type ||
+                        (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_BF16) ||
+                        !ggml_are_same_shape(op, src) || !ggml_are_same_stride(op, src)) {
+                        return false;
+                    }
+                    const size_t unit = ggml_type_size(op->type);
+                    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+                        if (op->ne[axis] <= 0 || op->nb[axis] % unit || op->nb[axis] / unit > INT64_MAX) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
                 case GGML_UNARY_OP_TANH:
                 case GGML_UNARY_OP_ELU:
                 case GGML_UNARY_OP_GELU_ERF:
                 case GGML_UNARY_OP_FLOOR:
                 case GGML_UNARY_OP_HARDSWISH:
                     return ggml_allspark_supports_cos(op);
+                case GGML_UNARY_OP_ROUND: {
+                    size_t span;
+                    return ggml_allspark_supports_cos(op) && op->src[0]->nb[0] == ggml_type_size(op->type) &&
+                           (!op->view_src || ggml_are_same_stride(op, op->src[0])) &&
+                           ggml_allspark_storage_layout(op->src[0], op->view_src != nullptr, span);
+                }
                 case GGML_UNARY_OP_RELU:
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_CEIL:
@@ -1799,10 +1902,6 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             if (!ggml_allspark_prepare_binary(op, plan)) {
                 return false;
             }
-            if (op->op == GGML_OP_MUL &&
-                (!ggml_is_contiguous(op->src[0]) || !ggml_is_contiguous(op->src[1]) || !ggml_is_contiguous(op))) {
-                return false;
-            }
             const ggml_type left = op->src[0]->type;
             const ggml_type right = op->src[1]->type;
             ggml_type common = left;
@@ -1819,7 +1918,13 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
                     common = ggml_type_size(left) >= ggml_type_size(right) ? left : right;
                 }
             }
-            return common == op->type;
+            if (op->op == GGML_OP_SUB) {
+                const bool left_float = left == GGML_TYPE_F32 || left == GGML_TYPE_F16 || left == GGML_TYPE_BF16;
+                const bool common_float = common == GGML_TYPE_F32 || common == GGML_TYPE_F16 || common == GGML_TYPE_BF16;
+                return op->type == left && (left_float || !common_float);
+            }
+            return common == op->type || (op->op == GGML_OP_MUL &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_BF16) && common == GGML_TYPE_F32);
         }
 
         default:

@@ -106,15 +106,47 @@ static void test_replay(ggml_backend_t backend, ggml_backend_t eager, ggml_conte
     // No transfers or host waits between consecutive launches.
     constexpr size_t burst = 128;
     ggml_backend_tensor_set(output, poison.data(), 0, size);
-    for (size_t i = 0; i < burst; ++i) {
+    // The first submission may read indices. A continuous replay must not wait.
+    GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
+    const auto wait = state.synchronize_stream;
+    state.synchronize_stream = [](rtStream_t) { return rtErrorInvalidValue; };
+    for (size_t i = 1; i < burst; ++i) {
         GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
     }
+    state.synchronize_stream = wait;
     GGML_ASSERT(state.inflight_graphs.size() == 1 && cache.captures == captures + 1);
     GGML_ASSERT(cache.bypasses == bypasses && cache.hits == hits + rounds + burst - 1);
     ggml_backend_synchronize(backend);
     ggml_backend_tensor_get(output, results.front().data(), 0, size);
     GGML_ASSERT(state.pool.stats.new_allocations == allocations);
     GGML_ASSERT(results.front() == expected.back() && state.inflight_graphs.empty());
+    if (output->op == GGML_OP_GET_ROWS || output->op == GGML_OP_SET_ROWS) {
+        auto * ids = output->src[1];
+        const int32_t invalid = -1;
+        const size_t launches = cache.launches;
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS);
+        ggml_backend_tensor_set_async(backend, ids, &invalid, 0, sizeof(invalid));
+        ggml_backend_tensor_set_async(backend, output, poison.data(), 0, size);
+        GGML_ASSERT(ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_FAILED);
+        ggml_backend_synchronize(backend);
+        ggml_backend_tensor_get(output, results.front().data(), 0, size);
+        GGML_ASSERT(results.front() == poison && cache.launches == launches + 1);
+
+        if (output->op == GGML_OP_SET_ROWS) {
+            // The second update must win even after a unique-index scatter was cached.
+            const int32_t repeated[] = { 1, 1 };
+            ggml_backend_tensor_set(ids, repeated, 0, sizeof(repeated));
+            GGML_ASSERT(ggml_backend_graph_compute(backend, graph) == GGML_STATUS_SUCCESS);
+            GGML_ASSERT(cache.bypasses == bypasses + 1 && cache.launches == launches + 1);
+            ggml_backend_tensor_get(output, results.front().data(), 0, size);
+            auto ordered = poison;
+            for (int64_t i = 0; i < output->ne[2]; ++i) {
+                const size_t offset = i * output->nb[2] + output->nb[1];
+                std::memcpy(ordered.data() + offset, expected.back().data() + offset, output->nb[1]);
+            }
+            GGML_ASSERT(results.front() == ordered);
+        }
+    }
     std::fprintf(stderr, "AllSpark graph: %s passed (%zu checked, %zu consecutive)\n", name, rounds, burst);
 }
 
@@ -190,7 +222,7 @@ static void test_mixed_graph(ggml_backend_t backend) {
         }
     }
     GGML_ASSERT(cache.captures == captures + 1 && cache.hits == hits + 2);
-    GGML_ASSERT(cache.lru.front().nodes.size() == 3 && cache.lru.front().resources->ops.size() == 5);
+    GGML_ASSERT(cache.lru.front().nodes.size() == 3 && cache.lru.front().resources->ops.size() == 3);
     std::puts("AllSpark graph: mixed operators and intermediate reuse passed");
 }
 
@@ -262,12 +294,14 @@ static void test_temporary_reuse() {
     auto * table = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q4_0, 32, 4);
     auto * weights = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, 32, 2);
     ggml_cgraph * graphs[2];
-    ggml_tensor * ids[2];
+    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2);
     ggml_tensor * outputs[2];
     for (int i = 0; i < 2; ++i) {
         graphs[i] = ggml_new_graph(ctx.get());
-        ids[i] = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 2);
-        outputs[i] = ggml_mul_mat(ctx.get(), weights, ggml_get_rows(ctx.get(), table, ids[i]));
+        // The second graph must not synchronize to read fresh indices before eviction.
+        auto * input = i == 0 ? ggml_get_rows(ctx.get(), table, ids) :
+            ggml_cast(ctx.get(), ggml_view_2d(ctx.get(), table, 32, 2, table->nb[1], 2 * table->nb[1]), GGML_TYPE_F32);
+        outputs[i] = ggml_mul_mat(ctx.get(), weights, input);
         ggml_build_forward_expand(graphs[i], outputs[i]);
     }
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
@@ -283,9 +317,7 @@ static void test_temporary_reuse() {
     ones.fill(ggml_fp32_to_fp16(1.0f));
     ggml_backend_tensor_set(weights, ones.data(), 0, sizeof(ones));
     const int32_t rows[2][2] = { { 0, 1 }, { 2, 3 } };
-    for (int i = 0; i < 2; ++i) {
-        ggml_backend_tensor_set(ids[i], rows[i], 0, sizeof(rows[i]));
-    }
+    ggml_backend_tensor_set(ids, rows[0], 0, sizeof(rows[0]));
     for (auto * graph : graphs) {
         for (int i = 0; i < 4; ++i) {
             GGML_ASSERT(ggml_backend_graph_compute_async(backend.get(), graph) == GGML_STATUS_SUCCESS);

@@ -168,7 +168,7 @@ static bool test_support(ggml_backend_dev_t device) {
         return rejected;
     };
     if (!rejects(1, 7) || !rejects(1, 14) || !rejects(2, GGML_ROPE_TYPE_VISION) ||
-        !rejects(2, GGML_ROPE_TYPE_MROPE) || !rejects(11, -1) || !rejects(15, 1) || !rejects(15, 6)) {
+        !rejects(11, -1) || !rejects(15, 1) || !rejects(15, 6)) {
         return false;
     }
     node.positions->type = GGML_TYPE_F32;
@@ -247,6 +247,41 @@ static bool test_failure_cleanup(ggml_backend_t backend) {
     return true;
 }
 
+static bool test_multi_f32(ggml_backend_t device, ggml_backend_t cpu, int mode, bool inplace) {
+    ggml_context_ptr ctx(ggml_init({ 1024 * 1024, nullptr, true }));
+    auto * input = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, 16, 2, 2);
+    auto * positions = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 8);
+    int sections[] = { 2, 1, 1, 0 };
+    auto build = inplace ? ggml_rope_multi_inplace : ggml_rope_multi;
+    auto * result = build(ctx.get(), input, positions, nullptr, 8, sections, mode,
+                          512, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+    if (!ggml_backend_supports_op(device, result)) return false;
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, result);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    if (!buffer) return false;
+    std::vector<float> values(64);
+    for (size_t index = 0; index < values.size(); ++index) values[index] = (int(index) - 31) / 9.0f;
+    const int32_t pos[] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    ggml_backend_tensor_set(input, values.data(), 0, values.size() * sizeof(float));
+    ggml_backend_tensor_set(positions, pos, 0, sizeof(pos));
+    auto reference = ggml_backend_graph_copy(cpu, graph);
+    if (!reference.buffer) return false;
+    const bool cpu_ok = ggml_backend_graph_compute(cpu, reference.graph) == GGML_STATUS_SUCCESS;
+    std::vector<float> expected(values.size()), actual(values.size());
+    if (cpu_ok) ggml_backend_tensor_get(ggml_graph_node(reference.graph, ggml_graph_n_nodes(reference.graph) - 1), expected.data(), 0, expected.size() * sizeof(float));
+    ggml_backend_graph_copy_free(reference);
+    if (!cpu_ok || ggml_backend_graph_compute(device, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(result, actual.data(), 0, actual.size() * sizeof(float));
+    double error = 0, norm = 0;
+    for (size_t index = 0; index < actual.size(); ++index) {
+        const double delta = actual[index] - expected[index];
+        error += delta * delta;
+        norm += double(expected[index]) * expected[index];
+    }
+    return norm > 0 && error / norm <= 1e-7;
+}
+
 int main() {
     auto * device = ggml_backend_dev_by_name("allspark:0");
     auto * cpu_device = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -262,6 +297,12 @@ int main() {
     if (!test_failure_cleanup(backend.get())) {
         fprintf(stderr, "ROPE failure cleanup checks failed\n");
         return 1;
+    }
+    for (int mode : { GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION }) for (bool inplace : { false, true }) {
+        if (!test_multi_f32(backend.get(), cpu.get(), mode, inplace)) {
+            fprintf(stderr, "ROPE multi mode=%d inplace=%d failed\n", mode, inplace);
+            return 1;
+        }
     }
     const rope_case cases[] = {
         { GGML_ROPE_TYPE_NORMAL, 0 },

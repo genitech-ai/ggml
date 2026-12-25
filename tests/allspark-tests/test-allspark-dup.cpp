@@ -6,6 +6,37 @@
 #include <cstring>
 #include <vector>
 
+static bool run_quantized(ggml_backend_t device, ggml_backend_t cpu, bool inplace, bool overlap = false) {
+    ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
+    if (!ctx) return false;
+    ggml_tensor * root = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_0, 64, 2);
+    ggml_tensor * input = ggml_view_2d(ctx, root, 32, 2, root->nb[1], 0);
+    ggml_tensor * output = inplace ? ggml_dup_inplace(ctx, input) : ggml_dup(ctx, input);
+    if (overlap) {
+        output->view_src = root;
+        output->view_offs = ggml_row_size(root->type, 32);
+    }
+    if (!ggml_backend_supports_op(device, output)) { ggml_free(ctx); return false; }
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, output);
+    ggml_backend_buffer_t buffer = ggml_backend_alloc_ctx_tensors(ctx, device);
+    if (!buffer) { ggml_free(ctx); return false; }
+    std::vector<unsigned char> bytes(ggml_nbytes(root));
+    for (size_t index = 0; index < bytes.size(); ++index) bytes[index] = static_cast<unsigned char>(index);
+    ggml_backend_tensor_set(root, bytes.data(), 0, bytes.size());
+    auto copy = ggml_backend_graph_copy(cpu, graph);
+    bool ok = copy.buffer && ggml_backend_graph_compute(cpu, copy.graph) == GGML_STATUS_SUCCESS;
+    std::vector<unsigned char> expected(ggml_nbytes(output)), actual(expected.size());
+    if (ok) ggml_backend_tensor_get(ggml_graph_node(copy.graph, ggml_graph_n_nodes(copy.graph) - 1), expected.data(), 0, expected.size());
+    if (copy.buffer) ggml_backend_graph_copy_free(copy);
+    ok = ok && ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS;
+    if (ok) ggml_backend_tensor_get(output, actual.data(), 0, actual.size());
+    ok = ok && actual == expected;
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    return ok;
+}
+
 static bool run(ggml_backend_t backend, std::vector<float> & output, bool check_support) {
     ggml_context * ctx = ggml_init({ 1024 * 1024, nullptr, true });
     if (!ctx) return false;
@@ -45,7 +76,9 @@ int main() {
         error += delta * delta;
         norm += double(expected[index]) * expected[index];
     }
-    ok = ok && std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0;
+    ok = ok && std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0 &&
+        run_quantized(device, cpu, false) && run_quantized(device, cpu, true) &&
+        run_quantized(device, cpu, false, true);
     std::printf("AllSpark dup CPU comparison: %s\n", ok ? "PASS" : "FAIL");
     ggml_backend_free(cpu);
     ggml_backend_free(device);

@@ -82,7 +82,6 @@ struct ggml_allspark_binary_plan {
     std::array<allspark::aclib::DataType, 3> dtypes{};
     std::array<size_t, 3> element_sizes{};
     ggml_allspark_binary_route route = GGML_ALLSPARK_BINARY_DIRECT;
-    bool use_div_true = false; // Cleared before staging an overlapping output.
 };
 
 /**
@@ -165,6 +164,7 @@ bool ggml_allspark_storage_layout(const ggml_tensor * tensor, bool write, size_t
  *
  * Maps each representable scalar operand type independently.
  * Src1 must repeat to src0, and dst must have the shape of src0.
+ * Block-quantized ADD requires equal shapes and binds layouts at submission.
  *
  * @param tensor The binary destination tensor with its two sources.
  * @param plan The output plan, usable only on success.
