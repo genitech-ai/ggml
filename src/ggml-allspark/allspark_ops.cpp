@@ -862,38 +862,61 @@ bool ggml_allspark_cumsum(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 }
 
 /**
- * @brief Checks an unmasked, unscaled F32 softmax node.
+ * @brief Checks a continuous F32 softmax node and optional mask.
  * @param dst The softmax node and input.
  * @return True when the node can be represented by ACLIB.
  */
 bool ggml_allspark_supports_soft_max(const ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || dst->src[1] || dst->src[2] || dst->view_src ||
+    if (!dst || !dst->src[0] || dst->src[2] ||
         dst->type != GGML_TYPE_F32 || dst->src[0]->type != GGML_TYPE_F32 ||
-        ggml_get_op_params_f32(dst, 0) != 1.0f || ggml_get_op_params_f32(dst, 1) != 0.0f ||
+        !std::isfinite(ggml_get_op_params_f32(dst, 0)) || !std::isfinite(ggml_get_op_params_f32(dst, 1)) ||
         !ggml_is_contiguous(dst->src[0]) || !ggml_is_contiguous(dst)) return false;
     for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
         if (dst->ne[axis] <= 0 || dst->ne[axis] != dst->src[0]->ne[axis]) return false;
     }
+    const auto * mask = dst->src[1];
+    if (ggml_get_op_params_f32(dst, 1) > 0 && !mask) return false;
+    if (mask && ((mask->type != GGML_TYPE_F16 && mask->type != GGML_TYPE_F32) ||
+        !ggml_is_contiguous(mask) || mask->ne[0] != dst->ne[0] || mask->ne[1] < dst->ne[1] ||
+        mask->ne[2] <= 0 || mask->ne[3] <= 0 || dst->ne[2] % mask->ne[2] || dst->ne[3] % mask->ne[3])) return false;
     return true;
 }
 
 /**
- * @brief Enqueues an unmasked F32 row-wise softmax.
+ * @brief Enqueues F32 softmax with optional mask and in-place output.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported softmax node.
  * @return True if the operation was submitted.
  */
 bool ggml_allspark_soft_max(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     ggml_allspark_tensor_layout layout;
-    layout.append(ggml_nrows(dst), dst->ne[0]);
-    layout.append(dst->ne[0], 1);
+    for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) layout.append(dst->ne[axis], dst->nb[axis] / sizeof(float));
     auto pending = std::make_unique<ggml_allspark_inflight_op>();
     pending->inputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->src[0]->data, layout)};
     pending->outputs = {ggml_allspark_bind_aclib_tensor(allspark::aclib::DataType::kFloat32, dst->data, layout)};
-    pending->op = std::make_unique<allspark::aclib::SoftmaxOp>(pending->inputs, pending->outputs,
-        allspark::aclib::SoftmaxAttrs(-1), ctx.aclib);
+    const auto * mask = dst->src[1];
+    if (mask) {
+        ggml_allspark_tensor_layout mask_layout;
+        const size_t unit = ggml_type_size(mask->type);
+        for (int axis = GGML_MAX_DIMS - 1; axis >= 0; --axis) mask_layout.append(mask->ne[axis], mask->nb[axis] / unit);
+        pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(mask->type), mask->data, mask_layout));
+    }
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const float max_bias = ggml_get_op_params_f32(dst, 1);
+    const bool inplace = dst->view_src || dst->data == dst->src[0]->data;
+    if (inplace && !mask && scale == 1.0f && max_bias == 0.0f) {
+        pending->op = std::make_unique<allspark::aclib::SoftMaxInplaceOp>(pending->inputs, pending->outputs,
+            allspark::aclib::SoftMaxInplaceAttrs{}, ctx.aclib);
+    } else if (inplace) {
+        pending->op = std::make_unique<allspark::aclib::SoftMaxExtInplaceOp>(pending->inputs, pending->outputs,
+            allspark::aclib::SoftMaxExtInplaceAttrs{scale, max_bias}, ctx.aclib);
+    } else {
+        pending->op = std::make_unique<allspark::aclib::SoftMaxExtOp>(pending->inputs, pending->outputs,
+            allspark::aclib::SoftMaxExtAttrs{scale, max_bias}, ctx.aclib);
+    }
     return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
 }
+
 
 /**
  * @brief Checks a packed or split SwiGLU node.
@@ -1079,6 +1102,98 @@ bool ggml_allspark_swiglu_oai(ggml_backend_allspark_context & ctx, ggml_tensor *
  */
 bool ggml_allspark_swiglu_clamp(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
     return ggml_allspark_glu_submit(ctx, dst, allspark::aclib::ActAndMulAttrs{ggml_get_op_params_f32(dst, 3), "swiglu"}, false);
+}
+
+/** @brief Checks elementwise inputs for row-wise ACLIB submission.
+ * @param dst The node and its one or two inputs.
+ * @param input_divisor Ratio between input and output row widths.
+ * @return True if its type, shape and row strides are representable.
+ */
+bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t input_divisor) {
+    if (!dst || !dst->src[0] || dst->src[2] || input_divisor <= 0 || dst->type != dst->src[0]->type ||
+        (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        !ggml_is_contiguous(dst)) return false;
+    const auto * input = dst->src[0];
+    const auto * other = dst->src[1];
+    const size_t unit = ggml_type_size(dst->type);
+    if ((input->ne[0] != 1 && input->nb[0] != unit) || input->nb[1] % unit || input->nb[1] / unit > INT64_MAX ||
+        dst->ne[0] <= 0 || dst->ne[0] != input->ne[0] / input_divisor) return false;
+    if (other && (other->type != input->type || !ggml_are_same_shape(input, other) ||
+        (other->ne[0] != 1 && other->nb[0] != unit) || other->nb[1] % unit || other->nb[1] / unit > INT64_MAX)) return false;
+    for (int axis = 1; axis < GGML_MAX_DIMS; ++axis) {
+        if (dst->ne[axis] <= 0 || dst->ne[axis] != input->ne[axis]) return false;
+    }
+    return true;
+}
+
+/** @brief Submits elementwise row slices with an ACLIB operator and attributes.
+ * Inputs and output remain owned by the backend until stream completion.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported elementwise node.
+ * @param attrs Attributes for the selected ACLIB operator.
+ * @return True if every slice was submitted.
+ */
+template <typename Op, typename Attrs>
+static bool ggml_allspark_submit_elementwise_rows(ggml_backend_allspark_context & ctx, ggml_tensor * dst, const Attrs & attrs) {
+    const auto * input = dst->src[0];
+    const auto * other = dst->src[1];
+    const size_t unit = ggml_type_size(dst->type);
+    const auto dtype = ggml_allspark_dtype(dst->type);
+    const bool single_row = input->nb[1] / unit < size_t(input->ne[0]) ||
+        (other && other->nb[1] / unit < size_t(other->ne[0]));
+    for (int64_t index3 = 0; index3 < input->ne[3]; ++index3) {
+        for (int64_t index2 = 0; index2 < input->ne[2]; ++index2) {
+            for (int64_t index1 = 0; index1 < input->ne[1]; index1 += single_row ? 1 : input->ne[1]) {
+                const int64_t rows = single_row ? 1 : input->ne[1];
+                ggml_allspark_tensor_layout input_layout, output_layout, other_layout;
+                input_layout.append(rows, rows == 1 ? input->ne[0] : input->nb[1] / unit);
+                input_layout.append(input->ne[0], 1);
+                output_layout.append(rows, rows == 1 ? dst->ne[0] : dst->nb[1] / unit);
+                output_layout.append(dst->ne[0], 1);
+                auto * input_data = static_cast<char *>(input->data) + index1 * input->nb[1] + index2 * input->nb[2] + index3 * input->nb[3];
+                auto * output_data = static_cast<char *>(dst->data) + index1 * dst->nb[1] + index2 * dst->nb[2] + index3 * dst->nb[3];
+                auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                pending->inputs = {ggml_allspark_bind_aclib_tensor(dtype, input_data, input_layout)};
+                if (other) {
+                    other_layout.append(rows, rows == 1 ? other->ne[0] : other->nb[1] / unit);
+                    other_layout.append(other->ne[0], 1);
+                    auto * other_data = static_cast<char *>(other->data) + index1 * other->nb[1] + index2 * other->nb[2] + index3 * other->nb[3];
+                    pending->inputs.push_back(ggml_allspark_bind_aclib_tensor(dtype, other_data, other_layout));
+                }
+                pending->outputs = {ggml_allspark_bind_aclib_tensor(dtype, output_data, output_layout)};
+                pending->op = std::make_unique<Op>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+                if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+/** @brief Submits ReGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::RegluOp>(ctx, dst, allspark::aclib::RegluAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
+/** @brief Submits erf GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_erf(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluErfOp>(ctx, dst, allspark::aclib::GegluErfAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
+/** @brief Submits quick GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu_quick(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluQuickOp>(ctx, dst, allspark::aclib::GegluQuickAttrs(ggml_get_op_params_i32(dst, 1) != 0));
 }
 
 /**
