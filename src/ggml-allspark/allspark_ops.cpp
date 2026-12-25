@@ -78,6 +78,44 @@ bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst
 }
 
 /**
+ * @brief Checks IM2COL types, contiguous layouts and attributes.
+ * @param dst Window extraction node and its inputs.
+ * @return True if the ACLIB descriptors are representable.
+ */
+bool ggml_allspark_supports_im2col(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return false;
+    const auto * kernel = dst->src[0];
+    const auto * input = dst->src[1];
+    const bool is_2d = ggml_get_op_params_i32(dst, 6) != 0;
+    return (kernel->type == GGML_TYPE_F16 || kernel->type == GGML_TYPE_F32) && input->type == GGML_TYPE_F32 &&
+        (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) && ggml_allspark_descriptor_supported(kernel) &&
+        ggml_allspark_descriptor_supported(input) && ggml_allspark_descriptor_supported(dst) &&
+        ggml_is_contiguous(kernel) && ggml_is_contiguous(input) && ggml_is_contiguous(dst) &&
+        ggml_get_op_params_i32(dst, 0) > 0 && ggml_get_op_params_i32(dst, 4) > 0 &&
+        ggml_get_op_params_i32(dst, 2) >= 0 && ggml_get_op_params_i32(dst, 3) >= 0 &&
+        (!is_2d || (ggml_get_op_params_i32(dst, 1) > 0 && ggml_get_op_params_i32(dst, 5) > 0)) &&
+        (is_2d ? kernel->ne[2] == input->ne[2] : kernel->ne[1] == input->ne[1] && input->ne[3] == 1);
+}
+
+/**
+ * @brief Enqueues a one- or two-dimensional window extraction.
+ * @param ctx Backend context owning the stream and pool.
+ * @param dst Supported IM2COL node.
+ * @return True if submission succeeds.
+ */
+bool ggml_allspark_im2col(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    using namespace allspark::aclib;
+    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+    pending->inputs = {ggml_allspark_bind_ranked(dst->src[0], 4), ggml_allspark_bind_ranked(dst->src[1], 4)};
+    pending->outputs = {ggml_allspark_bind_ranked(dst, 4)};
+    Im2colAttrs attrs(ggml_get_op_params_i32(dst, 0), ggml_get_op_params_i32(dst, 1),
+        ggml_get_op_params_i32(dst, 2), ggml_get_op_params_i32(dst, 3), ggml_get_op_params_i32(dst, 4),
+        ggml_get_op_params_i32(dst, 5), ggml_get_op_params_i32(dst, 6) != 0, ggml_allspark_dtype(dst->type));
+    pending->op = std::make_unique<Im2colOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+    return ggml_allspark_submit_aclib(ctx, dst, std::move(pending));
+}
+
+/**
  * @brief Checks the gated DSV4_HC_PRE path and its descriptors.
  * @param dst Reduction node and its inputs.
  * @return True if the ACLIB descriptors are representable.
