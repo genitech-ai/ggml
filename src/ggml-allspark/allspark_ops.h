@@ -236,6 +236,13 @@ bool ggml_allspark_supports_elementwise_rows(const ggml_tensor * dst, int64_t in
  */
 bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
+/** @brief Submits GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
 /** @brief Submits erf GeGLU rows to ACLIB.
  * @param ctx Backend owning the stream and descriptors.
  * @param dst A supported GLU node.

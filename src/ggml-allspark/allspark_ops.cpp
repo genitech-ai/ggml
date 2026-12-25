@@ -1178,6 +1178,15 @@ bool ggml_allspark_reglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst)
     return ggml_allspark_submit_elementwise_rows<allspark::aclib::RegluOp>(ctx, dst, allspark::aclib::RegluAttrs(ggml_get_op_params_i32(dst, 1) != 0));
 }
 
+/** @brief Submits GeGLU rows to ACLIB.
+ * @param ctx Backend owning the stream and descriptors.
+ * @param dst A supported GLU node.
+ * @return True if all rows were submitted.
+ */
+bool ggml_allspark_geglu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    return ggml_allspark_submit_elementwise_rows<allspark::aclib::GegluOp>(ctx, dst, allspark::aclib::GegluAttrs(ggml_get_op_params_i32(dst, 1) != 0));
+}
+
 /** @brief Submits erf GeGLU rows to ACLIB.
  * @param ctx Backend owning the stream and descriptors.
  * @param dst A supported GLU node.

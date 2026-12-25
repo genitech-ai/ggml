@@ -150,6 +150,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_REGLU:
                     return ggml_allspark_reglu(ctx, dst);
+                case GGML_GLU_OP_GEGLU:
+                    return ggml_allspark_geglu(ctx, dst);
                 case GGML_GLU_OP_GEGLU_ERF:
                     return ggml_allspark_geglu_erf(ctx, dst);
                 case GGML_GLU_OP_GEGLU_QUICK:
@@ -1140,6 +1142,7 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(op)) {
                 case GGML_GLU_OP_REGLU:
+                case GGML_GLU_OP_GEGLU:
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
                     return (!op->src[1] || ggml_get_op_params_i32(op, 1) == 0) &&
