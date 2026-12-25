@@ -3,6 +3,21 @@
 #include "common.h"
 
 /**
+ * @brief Checks XIELU metadata and recoverable raw attributes.
+ * @param dst XIELU output and input metadata.
+ * @return True when the node can be submitted.
+ */
+bool ggml_allspark_supports_xielu(const ggml_tensor * dst);
+
+/**
+ * @brief Enqueues XIELU with conversion and bounded tiles as needed.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported XIELU output and input.
+ * @return True if all work was submitted.
+ */
+bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
+
+/**
  * @brief Checks ADD_ID types, shapes and row strides.
  * @param dst Indexed addition node and its inputs.
  * @return True if the ACLIB descriptors are representable.

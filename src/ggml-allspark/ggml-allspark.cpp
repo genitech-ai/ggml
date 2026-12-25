@@ -249,6 +249,8 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_group_norm(ctx, dst);
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(dst)) {
+                case GGML_UNARY_OP_XIELU:
+                    return ggml_allspark_xielu(ctx, dst);
                 case GGML_UNARY_OP_GELU_QUICK:
                     return ggml_allspark_gelu_quick(ctx, dst);
                 case GGML_UNARY_OP_STEP:
@@ -1232,6 +1234,8 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
 
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {
+                case GGML_UNARY_OP_XIELU:
+                    return ggml_allspark_supports_xielu(op);
                 case GGML_UNARY_OP_GELU_QUICK:
                     return ggml_allspark_supports_gelu_quick(op);
                 case GGML_UNARY_OP_SIGMOID:

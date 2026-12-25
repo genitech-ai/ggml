@@ -2007,6 +2007,167 @@ static bool ggml_allspark_cast(ggml_backend_allspark_context & ctx, const ggml_t
 }
 
 /**
+ * @brief Recovers an attribute whose F32 softplus reproduces a stored value.
+ * @param value Stored transformed value.
+ * @param bias Bias added after softplus in ggml.
+ * @param raw Recovered raw attribute on success.
+ * @return True only when the F32 forward transform matches exactly.
+ */
+static bool ggml_allspark_inverse_softplus(float value, float bias, float & raw) {
+    if (std::isnan(value)) {
+        raw = std::numeric_limits<float>::quiet_NaN();
+        return true;
+    }
+    if (std::isinf(bias)) {
+        raw = 0.0f;
+        return value == bias;
+    }
+    if (std::isnan(bias)) return false;
+    if (value == std::numeric_limits<float>::infinity()) {
+        raw = value;
+        return true;
+    }
+    const float target = value - bias;
+    if (target == 0.0f && value == bias) {
+        raw = -std::numeric_limits<float>::infinity();
+        return true;
+    }
+    if (!std::isfinite(value) || !(target > 0.0f)) return false;
+    const float center = target > 20.0f ? target : std::log(std::expm1(target));
+    if (!std::isfinite(center)) return false;
+    float low = center;
+    float high = center;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        for (float candidate : { low, high }) {
+            const float transformed = candidate > 20.0f ? candidate : std::log1p(std::exp(candidate));
+            if (bias + transformed == value) {
+                raw = candidate;
+                return true;
+            }
+        }
+        low = std::nextafter(low, -std::numeric_limits<float>::infinity());
+        high = std::nextafter(high, std::numeric_limits<float>::infinity());
+    }
+    return false;
+}
+
+/**
+ * @brief Checks XIELU metadata and recoverable raw attributes.
+ * @param dst XIELU output and input metadata.
+ * @return True when the node can be submitted.
+ */
+bool ggml_allspark_supports_xielu(const ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || dst->src[1] || dst->view_src) return false;
+    const ggml_tensor * src = dst->src[0];
+    if ((dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_F16 && dst->type != GGML_TYPE_BF16) ||
+        src->type != dst->type || !ggml_are_same_shape(src, dst) || !ggml_is_contiguous(dst)) return false;
+    const size_t unit = ggml_type_size(src->type);
+    if (src->nb[0] != unit) return false;
+    size_t input_span = 0;
+    size_t output_span = 0;
+    if (!ggml_allspark_nbytes(src, input_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    for (int axis = 0; axis < GGML_MAX_DIMS; ++axis) {
+        if (src->ne[axis] < 0 || src->nb[axis] % unit || src->nb[axis] / unit > INT64_MAX) return false;
+    }
+    if (ggml_is_empty(dst)) return true;
+    float alpha_n, alpha_p;
+    return ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 1), ggml_get_op_params_f32(dst, 3), alpha_n) &&
+        ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 2), 0.0f, alpha_p);
+}
+
+/**
+ * @brief Enqueues XIELU with conversion and bounded tiles as needed.
+ * @param ctx Backend context owning the stream and temporary pool.
+ * @param dst Supported XIELU output and input.
+ * @return True if all work was submitted.
+ */
+bool ggml_allspark_xielu(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
+    if (!ggml_allspark_supports_xielu(dst)) return false;
+    if (ggml_is_empty(dst)) return true;
+    using namespace allspark::aclib;
+    const ggml_tensor * src = dst->src[0];
+    float alpha_n, alpha_p;
+    if (!ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 1), ggml_get_op_params_f32(dst, 3), alpha_n) ||
+        !ggml_allspark_inverse_softplus(ggml_get_op_params_f32(dst, 2), 0.0f, alpha_p)) return false;
+    const XieluAttrs attrs(alpha_n, alpha_p, ggml_get_op_params_f32(dst, 3), ggml_get_op_params_f32(dst, 4));
+    const bool bf16 = src->type == GGML_TYPE_BF16;
+    const bool convert = bf16 || !ggml_is_contiguous(src);
+    const size_t unit = ggml_type_size(src->type);
+    size_t input_span = 0;
+    size_t output_span = 0;
+    if (!ggml_allspark_nbytes(src, input_span) || !ggml_allspark_nbytes(dst, output_span)) return false;
+    const size_t count = output_span / unit;
+    if (input_span <= INT32_MAX && output_span <= INT32_MAX && count <= INT32_MAX / sizeof(float)) {
+        const int rank = ggml_n_dims(src);
+        auto input = ggml_allspark_bind_ranked(src, rank);
+        auto output = ggml_allspark_bind_ranked(dst, rank);
+        auto compute_input = input;
+        auto compute_output = output;
+        ggml_allspark_pool_alloc temporary(ctx);
+        const size_t compute_unit = bf16 ? sizeof(float) : unit;
+        if (convert && !temporary.alloc(count * compute_unit * (bf16 ? 2 : 1), GGML_ALLSPARK_ALIGNMENT)) return false;
+        if (convert) {
+            temporary.defer_release();
+            ggml_allspark_tensor_layout dense;
+            for (int axis = rank - 1; axis >= 0; --axis) dense.append(dst->ne[axis], dst->nb[axis] / unit);
+            const auto dtype = bf16 ? DataType::kFloat32 : ggml_allspark_dtype(src->type);
+            compute_input = ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), dense);
+            if (!ggml_allspark_cast(ctx, dst, input, compute_input)) return false;
+            if (bf16) {
+                compute_output = ggml_allspark_bind_aclib_tensor(dtype,
+                        (char *) temporary.data() + count * sizeof(float), dense);
+            }
+        }
+        auto pending = std::make_unique<ggml_allspark_inflight_op>();
+        pending->inputs = { compute_input };
+        pending->outputs = { compute_output };
+        pending->op = std::make_unique<XieluOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+        if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+        if (bf16 && !ggml_allspark_cast(ctx, dst, compute_output, output)) return false;
+        if (convert) temporary.allow_release();
+        return true;
+    }
+    const size_t tile = std::min<size_t>((size_t) src->ne[0], 1024 * 1024);
+    ggml_allspark_pool_alloc temporary(ctx);
+    if (convert && !temporary.alloc(tile * (bf16 ? 2 * sizeof(float) : unit), GGML_ALLSPARK_ALIGNMENT)) return false;
+    if (convert) temporary.defer_release();
+    for (int64_t i3 = 0; i3 < src->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < src->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < src->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < src->ne[0]; i0 += tile) {
+                    const size_t count = std::min<size_t>(tile, (size_t) (src->ne[0] - i0));
+                    ggml_allspark_tensor_layout layout;
+                    layout.append(count, 1);
+                    const size_t src_offset = i3 * src->nb[3] + i2 * src->nb[2] + i1 * src->nb[1] + i0 * unit;
+                    const size_t dst_offset = i3 * dst->nb[3] + i2 * dst->nb[2] + i1 * dst->nb[1] + i0 * unit;
+                    auto input = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(src->type), (char *) src->data + src_offset, layout);
+                    auto output = ggml_allspark_bind_aclib_tensor(ggml_allspark_dtype(dst->type), (char *) dst->data + dst_offset, layout);
+                    auto compute_input = input;
+                    auto compute_output = output;
+                    if (convert) {
+                        const auto dtype = bf16 ? DataType::kFloat32 : ggml_allspark_dtype(src->type);
+                        compute_input = ggml_allspark_bind_aclib_tensor(dtype, temporary.data(), layout);
+                        if (!ggml_allspark_cast(ctx, dst, input, compute_input)) return false;
+                    }
+                    if (bf16) {
+                        compute_output = ggml_allspark_bind_aclib_tensor(DataType::kFloat32,
+                                (char *) temporary.data() + tile * sizeof(float), layout);
+                    }
+                    auto pending = std::make_unique<ggml_allspark_inflight_op>();
+                    pending->inputs = { compute_input };
+                    pending->outputs = { compute_output };
+                    pending->op = std::make_unique<XieluOp>(pending->inputs, pending->outputs, attrs, ctx.aclib);
+                    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(pending))) return false;
+                    if (bf16 && !ggml_allspark_cast(ctx, dst, compute_output, output)) return false;
+                }
+            }
+        }
+    }
+    if (convert) temporary.allow_release();
+    return true;
+}
+
+/**
  * @brief Checks the same node metadata used for RoPE submission.
  *
  * @param dst Forward RoPE node.
