@@ -299,7 +299,12 @@ static struct buffer_address ggml_dyn_tallocr_alloc(struct ggml_dyn_tallocr * al
     }
 #endif
 
+    // A chunk containing only empty tensors still needs a non-null base for views
+    // and for distinguishing allocated tensors from unallocated ones.
     chunk->max_size = MAX(chunk->max_size, addr.offset + size);
+    if (chunk->max_size == 0) {
+        chunk->max_size = alloc->alignment;
+    }
 
     return addr;
 
