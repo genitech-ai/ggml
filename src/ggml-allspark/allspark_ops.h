@@ -18,21 +18,6 @@ bool ggml_allspark_supports_add_id(const ggml_tensor * dst);
 bool ggml_allspark_add_id(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks IM2COL types, contiguous layouts and attributes.
- * @param dst Window extraction node and its inputs.
- * @return True if the ACLIB descriptors are representable.
- */
-bool ggml_allspark_supports_im2col(const ggml_tensor * dst);
-
-/**
- * @brief Enqueues a one- or two-dimensional window extraction.
- * @param ctx Backend context owning the stream and pool.
- * @param dst Supported IM2COL node.
- * @return True if submission succeeds.
- */
-bool ggml_allspark_im2col(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
-
-/**
  * @brief Checks the gated DSV4_HC_PRE path and its descriptors.
  * @param dst Reduction node and its inputs.
  * @return True if the ACLIB descriptors are representable.
