@@ -301,14 +301,14 @@ bool ggml_allspark_supports_top_k(const ggml_tensor * dst);
 bool ggml_allspark_top_k(ggml_backend_allspark_context & ctx, ggml_tensor * dst);
 
 /**
- * @brief Checks floating-point dot types, batch ratios and matrix layouts.
+ * @brief Checks floating-point, Q8_0 x Q8_0 and Q8_0 or IQ4_NL x F32 products.
  * @param dst Matrix multiplication node.
  * @return True for supported matrix pairs with a contiguous F32 result.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst);
 
 /**
- * @brief Enqueues batched Mm with stream-local operand conversion.
+ * @brief Enqueues batched F32 Mm with stream-local conversion of quantized or floating operands.
  * @param ctx Backend context owning the stream and pool.
  * @param dst A supported matrix multiplication node.
  * @return True if every batch was submitted.

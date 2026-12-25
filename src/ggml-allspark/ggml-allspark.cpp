@@ -105,6 +105,9 @@ static void ggml_backend_allspark_free(ggml_backend_t backend) {
                    ctx->device, ctx->stream, stats.reuse_hits, stats.new_allocations, stats.reserved_bytes,
                    stats.peak_reserved_bytes, stats.trimmed_bytes, stats.oom_retries, stats.oom_retry_successes);
     ctx->pool.clear();
+    if (ctx->iq4_nl_table && !ggml_allspark_check(rtFree(ctx->iq4_nl_table), "rtFree IQ4_NL table", ctx->device)) {
+        GGML_ABORT("AllSpark: cannot free IQ4_NL table on device %d", ctx->device);
+    }
     if (!ggml_allspark_check(rtStreamDestroy(ctx->stream), "rtStreamDestroy", ctx->device)) {
         GGML_ABORT("AllSpark: cannot destroy stream %p on device %d", ctx->stream, ctx->device);
     }

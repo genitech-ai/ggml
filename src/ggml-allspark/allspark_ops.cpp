@@ -1,5 +1,9 @@
 #include "allspark_ops.h"
 
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -2926,7 +2930,7 @@ bool ggml_allspark_cpy(ggml_backend_allspark_context & ctx, ggml_tensor * dst) {
 /**
  * @brief Checks the same matrix plan used for execution.
  * @param dst Matrix product.
- * @return True for supported floating-point layouts and precisions.
+ * @return True for supported floating-point and block-quantized matrix pairs.
  */
 bool ggml_allspark_supports_mul_mat(const ggml_tensor * dst) {
     ggml_allspark_mm_plan plan;
@@ -3047,6 +3051,105 @@ bool ggml_allspark_out_prod(ggml_backend_allspark_context & ctx, ggml_tensor * d
 }
 
 /**
+ * @brief Uploads the IQ4_NL codebook once per backend, indexed by packed byte.
+ * @param ctx Backend owning the device allocation until stream teardown.
+ * @return True when the table is ready for lookup.
+ */
+static bool ggml_allspark_init_iq4_nl_table(ggml_backend_allspark_context & ctx) {
+    if (ctx.iq4_nl_table) return true;
+    float pairs[256][2];
+    for (int i = 0; i < 256; ++i) {
+        pairs[i][0] = kvalues_iq4nl[i & 15];
+        pairs[i][1] = kvalues_iq4nl[i >> 4];
+    }
+    void * table = nullptr;
+    if (!ggml_allspark_check(rtMalloc(&table, sizeof(pairs)), "rtMalloc IQ4_NL table", ctx.device)) return false;
+    if (!ggml_allspark_check(rtMemcpy(table, pairs, sizeof(pairs), rtMemcpyHostToDevice), "rtMemcpy IQ4_NL table", ctx.device)) {
+        ggml_allspark_check(rtFree(table), "rtFree IQ4_NL table", ctx.device);
+        return false;
+    }
+    ctx.iq4_nl_table = table;
+    return true;
+}
+
+/**
+ * @brief Expands strided IQ4_NL blocks into dense F32 rows on the device.
+ * @param ctx Backend owning the stream and table.
+ * @param dst Product with IQ4_NL weights in src[0].
+ * @param data First block of the weight tile, including any view offset.
+ * @param output Dense tile reused by all matching activation batches.
+ * @param rows Number of weight rows in this tile.
+ * @return True if all lookup and scale operations were enqueued.
+ */
+static bool ggml_allspark_decode_iq4_nl(ggml_backend_allspark_context & ctx, const ggml_tensor * dst,
+        char * data, void * output, int64_t rows) {
+    using namespace allspark::aclib;
+    const auto * a = dst->src[0];
+    const int64_t groups = a->ne[0] / QK4_NL;
+    const int64_t blocks = rows * groups;
+    ggml_allspark_pool_alloc indices(ctx), pairs(ctx), scales(ctx);
+    if (!ggml_allspark_init_iq4_nl_table(ctx) ||
+        !indices.alloc(blocks * 16 * sizeof(int32_t), GGML_ALLSPARK_ALIGNMENT) ||
+        !pairs.alloc(blocks * 32 * sizeof(float), GGML_ALLSPARK_ALIGNMENT) ||
+        !scales.alloc(blocks * sizeof(float), GGML_ALLSPARK_ALIGNMENT)) return false;
+
+    ggml_allspark_tensor_layout bytes, dense, table, ids, values, factors, scale, halves, broadcast, decoded;
+    bytes.append(rows, a->nb[1]);
+    bytes.append(groups, sizeof(block_iq4_nl));
+    bytes.append(16, 1);
+    dense.append(rows, groups * 16);
+    dense.append(groups, 16);
+    dense.append(16, 1);
+    indices.defer_release();
+    if (!ggml_allspark_cast(ctx, dst,
+            ggml_allspark_bind_aclib_tensor(DataType::kUint8, data + offsetof(block_iq4_nl, qs), bytes),
+            ggml_allspark_bind_aclib_tensor(DataType::kInt32, indices.data(), dense))) return false;
+
+    table.append(256, 2);
+    table.append(2, 1);
+    ids.append(blocks * 16, 1);
+    values.append(blocks * 16, 2);
+    values.append(2, 1);
+    auto lookup = std::make_unique<ggml_allspark_inflight_op>();
+    lookup->inputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, ctx.iq4_nl_table, table),
+                       ggml_allspark_bind_aclib_tensor(DataType::kInt32, indices.data(), ids) };
+    lookup->outputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, pairs.data(), values) };
+    lookup->op = std::make_unique<IndexSelectOp>(lookup->inputs, lookup->outputs, IndexSelectAttrs{0}, ctx.aclib);
+    pairs.defer_release();
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(lookup))) return false;
+
+    factors.append(rows, a->nb[1] / sizeof(ggml_fp16_t));
+    factors.append(groups, sizeof(block_iq4_nl) / sizeof(ggml_fp16_t));
+    scale.append(rows, groups);
+    scale.append(groups, 1);
+    scales.defer_release();
+    if (!ggml_allspark_cast(ctx, dst,
+            ggml_allspark_bind_aclib_tensor(DataType::kFloat16, data, factors),
+            ggml_allspark_bind_aclib_tensor(DataType::kFloat32, scales.data(), scale))) return false;
+
+    // Each block stores 16 low nibbles followed logically by 16 high nibbles.
+    halves.append(blocks, 32);
+    halves.append(2, 1);
+    halves.append(16, 2);
+    broadcast.append(blocks, 1);
+    broadcast.append(1, 1);
+    broadcast.append(1, 1);
+    decoded.append(blocks, 32);
+    decoded.append(2, 16);
+    decoded.append(16, 1);
+    auto mul = std::make_unique<ggml_allspark_inflight_op>();
+    mul->inputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, pairs.data(), halves),
+                    ggml_allspark_bind_aclib_tensor(DataType::kFloat32, scales.data(), broadcast) };
+    mul->outputs = { ggml_allspark_bind_aclib_tensor(DataType::kFloat32, output, decoded) };
+    mul->op = std::make_unique<MulOp>(mul->inputs, mul->outputs, MulAttrs{}, ctx.aclib);
+    if (!ggml_allspark_submit_aclib(ctx, dst, std::move(mul))) return false;
+    indices.allow_release();
+    pairs.allow_release();
+    scales.allow_release();
+    return true;
+}
+
+/**
  * @brief Reuses each expanded weight tile across its entire batch group.
  *
  * @param ctx Backend stream and pool.
@@ -3100,9 +3203,11 @@ bool ggml_allspark_mul_mat(ggml_backend_allspark_context & ctx, ggml_tensor * ds
         for (int64_t m = 0; m < a->ne[1]; m += plan.tile_m) {
             const int64_t nm = std::min(plan.tile_m, a->ne[1] - m);
             char * wa = (char *) a->data + a3 * a->nb[3] + a2 * a->nb[2] + m * a->nb[1];
-            if (a->type == GGML_TYPE_Q8_0 ?
-                !ggml_allspark_decode_blocks(ctx, dst, wa, weight.data(), k / 32, nm) :
-                !ggml_allspark_mm_cast(ctx, dst, a, wa, nm, weight.data(), nullptr)) {
+            if (a->type == GGML_TYPE_IQ4_NL) {
+                if (!ggml_allspark_decode_iq4_nl(ctx, dst, wa, weight.data(), nm)) return false;
+            } else if (a->type == GGML_TYPE_Q8_0) {
+                if (!ggml_allspark_decode_blocks(ctx, dst, wa, weight.data(), k / 32, nm)) return false;
+            } else if (!ggml_allspark_mm_cast(ctx, dst, a, wa, nm, weight.data(), nullptr)) {
                 return false;
             }
             ggml_allspark_tensor_layout rhs;

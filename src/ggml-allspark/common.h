@@ -247,6 +247,7 @@ struct ggml_backend_allspark_context {
     rtStream_t stream = nullptr;
     allspark::aclib::Context aclib;
     ggml_allspark_pool pool;
+    void * iq4_nl_table = nullptr; // Device-resident pairs of decoded low and high nibbles.
     std::vector<std::unique_ptr<ggml_allspark_inflight_op>> inflight;
 
     // Runtime callbacks also used to test transfer submission and stream waits.

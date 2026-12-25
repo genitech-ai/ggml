@@ -324,15 +324,24 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
     const auto * a = dst->src[0];
     const auto * b = dst->src[1];
     size_t out_span;
-    const bool q8 = a->type == GGML_TYPE_Q8_0 && b->type == GGML_TYPE_Q8_0;
-    if ((!q8 && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
+    const bool iq4 = a->type == GGML_TYPE_IQ4_NL;
+    const bool q8 = a->type == GGML_TYPE_Q8_0 && (b->type == GGML_TYPE_Q8_0 || b->type == GGML_TYPE_F32);
+    const bool quantized = q8 || (iq4 && b->type == GGML_TYPE_F32);
+    if ((!quantized && (!ggml_allspark_is_float(a->type) || !ggml_allspark_is_float(b->type))) ||
         (a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F16) ||
         a->nb[0] != ggml_type_size(a->type) || b->nb[0] != ggml_type_size(b->type) || ggml_is_transposed(a) ||
         !ggml_allspark_storage_layout(dst, true, out_span) || !ggml_is_contiguous(dst) ||
         a->ne[0] < 0 || a->ne[0] != b->ne[0] || dst->ne[0] != a->ne[1] || dst->ne[1] != b->ne[1]) {
         return false;
     }
-    if (q8 && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (quantized && (a->ne[0] <= 0 || a->ne[0] % 32)) return false;
+    if (quantized) {
+        // Every quantized row starts with an F16 block scale.
+        for (const auto * src : { a, b }) {
+            if (src->type == GGML_TYPE_F32) continue;
+            if ((uintptr_t(src->data) | src->view_offs | src->nb[1] | src->nb[2] | src->nb[3]) % sizeof(ggml_fp16_t)) return false;
+        }
+    }
     if (const auto * scale = dst->src[2]) {
         size_t scale_span;
         if (scale->type != GGML_TYPE_F32 || (!ggml_is_scalar(scale) &&
@@ -366,8 +375,10 @@ bool ggml_allspark_prepare_mm(const ggml_tensor * dst, ggml_allspark_mm_plan & p
     plan.r2 = b->ne[2] / a->ne[2];
     plan.r3 = b->ne[3] / a->ne[3];
     plan.round_bf16 = a->type == GGML_TYPE_BF16 && b->type == GGML_TYPE_F32 && prec != GGML_PREC_F32;
-    // Limit each conversion to 8 MiB or one complete dot product.
-    const int64_t rows = std::max<int64_t>(1, (8 * 1024 * 1024 / sizeof(float)) / a->ne[0]);
+    // IQ4_NL needs 16 indices, 32 lookup values, one scale and 32 outputs per block.
+    const int64_t tile_floats = 8 * 1024 * 1024 / sizeof(float);
+    const int64_t rows = std::max<int64_t>(1, iq4 ? tile_floats / (16 + 32 + 1 + 32) / (a->ne[0] / 32)
+                                                  : tile_floats / a->ne[0]);
     plan.tile_m = a->type == GGML_TYPE_F32 ? a->ne[1] : std::min(a->ne[1], rows);
     plan.tile_n = b->type == GGML_TYPE_F32 && !plan.round_bf16 ? b->ne[1] : std::min(b->ne[1], rows);
     return a->ne[0] <= INT64_MAX / 4 / std::max(plan.tile_m, plan.tile_n);
