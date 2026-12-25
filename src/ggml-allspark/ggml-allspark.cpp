@@ -146,6 +146,12 @@ static bool ggml_allspark_compute_forward(ggml_backend_allspark_context & ctx, g
             return ggml_allspark_soft_max(ctx, dst);
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(dst)) {
+                case GGML_GLU_OP_REGLU:
+                    return ggml_allspark_reglu(ctx, dst);
+                case GGML_GLU_OP_GEGLU_ERF:
+                    return ggml_allspark_geglu_erf(ctx, dst);
+                case GGML_GLU_OP_GEGLU_QUICK:
+                    return ggml_allspark_geglu_quick(ctx, dst);
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_swiglu(ctx, dst);
                 case GGML_GLU_OP_SWIGLU_OAI:
@@ -1129,6 +1135,11 @@ static bool ggml_backend_allspark_device_supports_op(ggml_backend_dev_t dev, con
             return ggml_allspark_supports_soft_max(op);
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(op)) {
+                case GGML_GLU_OP_REGLU:
+                case GGML_GLU_OP_GEGLU_ERF:
+                case GGML_GLU_OP_GEGLU_QUICK:
+                    return (!op->src[1] || ggml_get_op_params_i32(op, 1) == 0) &&
+                        ggml_allspark_supports_elementwise_rows(op, op->src[1] ? 1 : 2);
                 case GGML_GLU_OP_SWIGLU:
                     return ggml_allspark_supports_swiglu(op);
                 case GGML_GLU_OP_SWIGLU_OAI:
