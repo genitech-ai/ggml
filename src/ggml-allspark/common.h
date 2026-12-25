@@ -214,6 +214,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::GroupNormOp>, std::unique_ptr<allspark::aclib::GroupNormOp_>,
                  std::unique_ptr<allspark::aclib::MmOp>, std::unique_ptr<allspark::aclib::MatmulOp>,
                  std::unique_ptr<allspark::aclib::CumsumOp>, std::unique_ptr<allspark::aclib::SoftmaxOp>,
+                 std::unique_ptr<allspark::aclib::SoftMaxInplaceOp>,
+                 std::unique_ptr<allspark::aclib::SoftMaxExtOp>, std::unique_ptr<allspark::aclib::SoftMaxExtInplaceOp>,
                  std::unique_ptr<allspark::aclib::RollOp>,
                  std::unique_ptr<allspark::aclib::SquareOp>, std::unique_ptr<allspark::aclib::SquareOp_>,
                  std::unique_ptr<allspark::aclib::SinOp>, std::unique_ptr<allspark::aclib::SinOp_>,
@@ -225,6 +227,8 @@ struct ggml_allspark_inflight_op {
                  std::unique_ptr<allspark::aclib::HardsigmoidOp>, std::unique_ptr<allspark::aclib::HardsigmoidOp_>,
                  std::unique_ptr<allspark::aclib::Expm1Op>, std::unique_ptr<allspark::aclib::Expm1Op_>,
                  std::unique_ptr<allspark::aclib::ActAndMulOp>, std::unique_ptr<allspark::aclib::RopeOp>,
+                 std::unique_ptr<allspark::aclib::RegluOp>, std::unique_ptr<allspark::aclib::GegluOp>,
+                 std::unique_ptr<allspark::aclib::GegluErfOp>, std::unique_ptr<allspark::aclib::GegluQuickOp>,
                  std::unique_ptr<allspark::aclib::FusedRecurrentGatedDeltaRuleOp>,
                  std::unique_ptr<allspark::aclib::MulOp_>, std::unique_ptr<allspark::aclib::FmaOp_>> op;
 };
